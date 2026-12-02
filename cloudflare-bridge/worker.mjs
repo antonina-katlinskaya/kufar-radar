@@ -16,11 +16,16 @@ function addYearDifference(old,row,diffs) {
 export function deepPageBudget(profile) {
   return String(profile)==='11093294'?4:2;
 }
-// Repair only the independently verified Anastasia Biyanova profile. Never
-// rewrite one verified numeric profile to another or infer source deletion.
-export function shouldRepairAnastasiaOwner(previousProfile, observedProfile) {
-  return String(observedProfile)==='8517496' &&
+// A numeric profile is authoritative only when the ad is observed in its
+// verified profile feed (scanProfile is called for enabled v7_census rows).
+// Never infer ownership from account_id or overwrite a different numeric profile.
+export function shouldRepairVerifiedOwner(previousProfile, observedProfile) {
+  return /^\d+$/.test(String(observedProfile)) &&
     typeof previousProfile==='string' && previousProfile.startsWith('account:');
+}
+// Raw account IDs in the market feed are not stable public profile identifiers.
+export function marketDiscoveryProfile(accountId) {
+  return `account:${accountId}`;
 }
 const HOUSE_ADDRESS={
  'Дом 4.2':'Николы Теслы ул, 33, Минск','Дом 11.1':'Игоря Лученка ул, 18, Минск','Дом 11.2':'Игоря Лученка ул, 22, Минск',
@@ -77,8 +82,8 @@ async function scanProfile(env,profile) {
   let cursor=state.cursor||newest.next,page=state.cursor?state.page_number:2;
   const all=new Map(newest.ads.map(ad=>[String(ad.ad_id),ad]));seen+=newest.ads.length;
   for(let i=0;i<deepPageBudget(profile)&&cursor;i++) {const d=await fetchPage(profile,cursor);seen+=d.ads.length;for(const ad of d.ads)all.set(String(ad.ad_id),ad);cursor=d.next;page++;}
-  const accountId=newest.ads[0]?.account_id;
-  if(accountId)await db.prepare('UPDATE kufar_profiles SET account_id=?,last_seen=? WHERE profile_id=? AND (account_id IS NULL OR account_id=?)').bind(accountId,now,profile,accountId).run();
+  // Do not infer the profile's account_id from an arbitrary first listing.
+  await db.prepare('UPDATE kufar_profiles SET last_seen=? WHERE profile_id=?').bind(now,profile).run();
   const rows=[...all.values()].filter(claimed).map(ad=>parsed(ad,profile));mw=rows.length;
   for(const r of rows)seenIds.add(r.id);
   const ids=rows.map(x=>x.id);const previous=new Map();
@@ -87,10 +92,14 @@ async function scanProfile(env,profile) {
   for(const r of rows){const old=previous.get(r.id),fields=['price_eur','price_byn','area','rooms','floor','address','title'];
    if(!old){writes.push(db.prepare('INSERT INTO kufar_ads_live(ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)').bind(r.id,profile,now,r.list_time,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,r.raw_json,now,now));writes.push(event(db,r.id,now,scanId,'appeared'));proposalRows.push(r);added++;}
    else {const diffs=fields.filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);const returned=!old.present;
-    // Market discovery can create account:* rows before this verified profile
-    // is crawled. Assign only those currently observed in the 8517496 feed;
-    // this metadata-only repair produces no appeared/changed/returned event.
-    if(shouldRepairAnastasiaOwner(old.profile_id,profile))writes.push(db.prepare("UPDATE kufar_ads_live SET profile_id=? WHERE ad_id=? AND profile_id LIKE 'account:%'").bind(profile,r.id));
+    // Recover synthetic market rows using the same ad ID observed in ANY
+    // verified numeric profile feed. Metadata-only; no artificial ad event.
+    if(shouldRepairVerifiedOwner(old.profile_id,profile))writes.push(db.prepare("UPDATE kufar_ads_live SET profile_id=? WHERE ad_id=? AND profile_id LIKE 'account:%'").bind(profile,r.id));
+    else if(String(old.profile_id)!==String(profile)) {
+      // Conflicting verified profiles require evidence, not silent reassignment.
+      console.warn('KUFAR_VERIFIED_PROFILE_CONFLICT', {ad_id:r.id,stored:old.profile_id,observed:profile});
+      continue;
+    }
     if(diffs.length||returned){writes.push(db.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,r.raw_json,r.id));for(const k of diffs)writes.push(event(db,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(returned)writes.push(event(db,r.id,now,scanId,'returned'));if(returned||diffs.some(k=>['area','rooms','floor','address'].includes(k)))proposalRows.push(r);changed++;}
     /* Unchanged ads are already in the snapshot; avoid one D1 write per ad per scan. */}
   }
@@ -125,11 +134,11 @@ async function scanMarket(env) {
   mw=ads.size;const accounts=await marketAccounts(db,ads);
   const ids=[...ads.keys()],prior=new Map();for(let i=0;i<ids.length;i+=100){const q=await db.prepare(`SELECT ad_id,price_eur,price_byn,area,rooms,floor,address,title,${storedYear} FROM kufar_ads_live WHERE ad_id IN (${ids.slice(i,i+100).map(()=>'?').join(',')})`).bind(...ids.slice(i,i+100)).all();for(const x of q.results)prior.set(x.ad_id,x);}
   const writes=[],proposals=[],newProfiles=new Map();
-  for(const ad of ads.values()){const account=ad.account_id,profile=accounts.get(account)||`account:${account}`,r=parsed(ad,profile),old=prior.get(r.id);if(!accounts.has(account))newProfiles.set(account,ad);
+  for(const ad of ads.values()){const account=ad.account_id,profile=marketDiscoveryProfile(account),r=parsed(ad,profile),old=prior.get(r.id);if(!accounts.has(account))newProfiles.set(account,ad);
    if(!old){writes.push(db.prepare('INSERT INTO kufar_ads_live(ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)').bind(r.id,profile,now,r.list_time,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,r.raw_json,now,now));writes.push(event(db,r.id,now,scanId,'appeared'));proposals.push(r);added++;}
    else {const diffs=['price_eur','price_byn','area','rooms','floor','address','title'].filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);if(diffs.length){writes.push(db.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,r.raw_json,r.id));for(const k of diffs)writes.push(event(db,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(diffs.some(k=>['area','rooms','floor','address'].includes(k)))proposals.push(r);changed++;}}
   }
-  for(const [account,ad] of newProfiles){const p=ad.account_parameters||[];await db.prepare('INSERT OR IGNORE INTO kufar_profiles(profile_id,account_id,company,contact_names,source,enabled,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?)').bind(`account:${account}`,account,param(p,'name'),param(p,'contact_person'),'market_discovery',1,now,now).run();}
+  for(const [account,ad] of newProfiles){const p=ad.account_parameters||[];await db.prepare('INSERT OR IGNORE INTO kufar_profiles(profile_id,account_id,company,contact_names,source,enabled,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?)').bind(marketDiscoveryProfile(account),account,param(p,'name'),param(p,'contact_person'),'market_discovery',1,now,now).run();}
   await batches(db,writes);for(const r of proposals)await propose(db,r,now);
   await db.prepare("INSERT INTO kufar_bridge_state(profile_id,cursor,page_number,last_cycle_at,last_success_at) VALUES('market',?,?,?,?) ON CONFLICT(profile_id) DO UPDATE SET cursor=excluded.cursor,page_number=excluded.page_number,last_cycle_at=excluded.last_cycle_at,last_success_at=excluded.last_success_at").bind(deepCursor,deepPage,deepCursor?null:now,now).run();
   await db.prepare('INSERT INTO kufar_import_scans(scan_id,observed_at,profile_id,api_total,seen_total,mw_total,status,error) VALUES(?,?,?,?,?,?,?,NULL)').bind(scanId,now,'market',total,seen,mw,'ok').run();
