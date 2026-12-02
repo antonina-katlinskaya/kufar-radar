@@ -194,3 +194,24 @@ def test_save_kufar_records_native_price_change():
     save_kufar(db, [listing(price_eur=31000, price_byn=104000, raw=changed)], 'p')
     assert len(db.writes) == 2
     assert any('kufar_versions' in sql for sql, _ in db.writes)
+
+
+def test_no_replay_of_recovered_kufar_listings_before_december_cutoff():
+    from radar.store import _fresh_first_seen_listing
+    checked = '2026-12-02T16:05:00Z'
+    assert not _fresh_first_seen_listing({'list_time':'2026-12-02T13:13:26Z'}, checked)
+    assert not _fresh_first_seen_listing({'list_time':'2026-12-02T15:56:59Z'}, checked)
+    assert _fresh_first_seen_listing({'list_time':'2026-12-02T15:57:00Z'}, checked)
+    assert _fresh_first_seen_listing({'list_time':'2026-12-02T16:01:00Z'}, checked)
+    assert _fresh_first_seen_listing({'list_time':'2026-12-03T08:01:00Z'}, '2026-12-03T08:05:00Z')
+    assert not _fresh_first_seen_listing({'list_time':'2026-12-02T15:30:00Z'}, '2026-12-03T08:05:00Z')
+
+
+def test_post_cutoff_real_edit_of_pre_cutoff_listing_still_audited(monkeypatch):
+    import radar.store as store
+    monkeypatch.setattr(store, 'now', lambda: '2026-12-02T16:05:00Z')
+    raw = {'list_time':'2026-12-02T13:13:26Z'}
+    old = old_row(ad_id='1', fingerprint='old', raw_json=json.dumps(raw))
+    db = RecordingDB(old)
+    changed = store.save_kufar(db, [listing(rooms=2, raw=raw)], 'p')
+    assert [x.ad_id for x in changed] == ['1']
