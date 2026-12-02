@@ -161,6 +161,11 @@ def kufar_change_relevant(old,new):
         return True
     return price_change_relevant(old,new)
 
+# User-approved no-replay boundary: 2026-12-02 18:57 Minsk.
+# Retain historical data and normal subsequent-change detection.
+KUFAR_NO_REPLAY_BEFORE = datetime(2026, 12, 2, 15, 57, 0, tzinfo=timezone.utc)
+
+
 def _fresh_first_seen_listing(raw, checked_at):
     """A first sighting is actionable only when Kufar dates the card today.
 
@@ -180,6 +185,8 @@ def _fresh_first_seen_listing(raw, checked_at):
         if checked.tzinfo is None:
             checked = checked.replace(tzinfo=timezone.utc)
         minsk = ZoneInfo('Europe/Minsk')
+        if checked >= KUFAR_NO_REPLAY_BEFORE and dt < KUFAR_NO_REPLAY_BEFORE:
+            return False
         return dt.astimezone(minsk).date() == checked.astimezone(minsk).date()
     except (ValueError, TypeError, OverflowError):
         return False
