@@ -98,7 +98,7 @@ def test_other_storage_errors_are_not_swallowed(monkeypatch):
     db = SnapshotDB()
     bridge_snapshot(monkeypatch, {'11093294': [None] * 224})
 
-    def fail_to_save(*_args):
+    def fail_to_save(*_args, **_kwargs):
         raise RuntimeError('D1 API error 503')
 
     monkeypatch.setattr(main, 'save_kufar', fail_to_save)
