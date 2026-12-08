@@ -768,7 +768,7 @@ def close_inactive_ad_events(db):
     ts=datetime.now(timezone.utc).isoformat()
     db.execute(
       'UPDATE events SET active=0,resolved_at=? WHERE active=1 AND occurred_at>=? '
-      'AND ad_id IN (SELECT ad_id FROM kufar_ads WHERE active=0)',
+      'AND EXISTS (SELECT 1 FROM kufar_ads k WHERE k.ad_id=events.ad_id AND k.active=0)',
       [ts,settings.live_cutoff_utc]
     )
 
@@ -1244,7 +1244,7 @@ async def run():
     db.batch([('''UPDATE events SET active=0,resolved_at=?
         WHERE active=1 AND field_name='area'
           AND CAST(new_value AS REAL)=44 AND CAST(bir_value AS REAL)=44.11
-          AND ad_id IN (SELECT ad_id FROM kufar_ads WHERE profile_id='11080367')''',
+          AND EXISTS (SELECT 1 FROM kufar_ads k WHERE k.ad_id=events.ad_id AND k.profile_id='11080367')''',
         [datetime.now(timezone.utc).isoformat()])])
     force_chats,show_chats,review_chats,joined_chats=process_updates(db,tg)
     auto_chats=automatic_chat_ids(db)
