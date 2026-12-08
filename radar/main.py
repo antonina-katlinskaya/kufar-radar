@@ -607,8 +607,6 @@ async def collect_bir(db,force=False):
 
 async def collect_kufar(db,profile):
     profile_id=profile['id']
-    rows=db.query('SELECT COUNT(*) AS n FROM kufar_ads WHERE active=1 AND profile_id=?',[profile_id])
-    previous_active=int(rows[0]['n']) if rows else 0
     source=history_db()
     try:
         items,state=load_kufar_profile_snapshot(source,profile_id)
@@ -617,14 +615,15 @@ async def collect_kufar(db,profile):
         # new bridge has completed at least one trustworthy full cycle.
         items=current_kufar(db,profile_id)
         print(f'KUFAR_BRIDGE_PENDING profile={profile_id} detail={exc}')
-        return [],[],previous_active
+        return [],[],len(items)
     try:
-        changed=save_kufar(db,items,profile_id)
+        changed,previous_active=save_kufar(db,items,profile_id,return_previous_count=True)
     except InvalidKufarSnapshot as exc:
         # Preserve the working snapshot and its freshness. Returning no items
         # also excludes this profile from fresh and pending audits this run.
         print(f'::warning::KUFAR_SNAPSHOT_REJECTED profile={profile_id}: {exc}; profile audit skipped')
-        return [],[],previous_active
+        rows=db.query('SELECT COUNT(*) AS n FROM kufar_ads WHERE active=1 AND profile_id=?',[profile_id])
+        return [],[],int(rows[0]['n']) if rows else 0
     checked_at=state.get('last_success_at') or datetime.now(timezone.utc).isoformat()
     db.set_state('last_kufar_success',str(checked_at))
     db.set_state(f'last_kufar_count:{profile_id}',str(len(items)))
