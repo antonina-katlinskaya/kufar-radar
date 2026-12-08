@@ -193,7 +193,16 @@ def _fresh_first_seen_listing(raw, checked_at):
 
 
 def save_kufar(db,items,profile_id):
-    cur=load_current_kufar(db,profile_id); ts=now(); changed=[]; seen=set(); stm=[]
+    # Read active stock plus only historical IDs present in this incoming snapshot.
+    # Preserve the global primary-key lookup within the same profile.
+    cur={r['ad_id']:r for r in _query_paged(db,'kufar_ads','profile_id=? AND active=1',(profile_id,),'ad_id')}
+    missing_ids=list(dict.fromkeys(x.ad_id for x in items if x.ad_id not in cur))
+    for i in range(0,len(missing_ids),75):
+        part=missing_ids[i:i+75]
+        marks=','.join('?' for _ in part)
+        for r in db.query(f'SELECT * FROM kufar_ads WHERE profile_id=? AND active=0 AND ad_id IN ({marks})',[profile_id,*part]):
+            cur[r['ad_id']]=r
+    ts=now(); changed=[]; seen=set(); stm=[]
     prev_active=sum(1 for r in cur.values() if r.get('active'))
     if prev_active>=50 and len(items)<int(prev_active*0.70):
         raise InvalidKufarSnapshot(f'Invalid Kufar snapshot: got {len(items)}, previous active {prev_active}')
