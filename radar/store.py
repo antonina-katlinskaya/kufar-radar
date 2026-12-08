@@ -192,7 +192,7 @@ def _fresh_first_seen_listing(raw, checked_at):
         return False
 
 
-def save_kufar(db,items,profile_id):
+def save_kufar(db,items,profile_id,*,return_previous_count=False):
     # Read active stock plus only historical IDs present in this incoming snapshot.
     # Preserve the global primary-key lookup within the same profile.
     cur={r['ad_id']:r for r in _query_paged(db,'kufar_ads','profile_id=? AND active=1',(profile_id,),'ad_id')}
@@ -230,7 +230,7 @@ def save_kufar(db,items,profile_id):
             stm.append(('UPDATE kufar_ads SET active=0,last_seen_at=? WHERE ad_id=?',[ts,aid]))
 
     for i in range(0,len(stm),75): db.batch(stm[i:i+75])
-    return changed
+    return (changed,prev_active) if return_previous_count else changed
 
 def save_bir(db,items):
     cur={r['object_key']:r for r in _query_paged(db,'bir_objects',order='object_key')}; ts=now(); seen=set(); stm=[]
