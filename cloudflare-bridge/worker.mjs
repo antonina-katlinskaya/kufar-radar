@@ -1,12 +1,12 @@
 const API='https://cre-api.kufar.by/ads-search/v1/engine/v2/search/rendered-paginated';
 const MARKET_PAGES=3;
-const storedYear = "(SELECT CASE json_type(p.value,'$.v') WHEN 'array' THEN json_extract(p.value,'$.v[0]') ELSE json_extract(p.value,'$.v') END FROM json_each(raw_json,'$.ad_parameters') p WHERE json_extract(p.value,'$.p')='year_built' LIMIT 1) AS year_built";
+const storedYear = "raw_json";
 function yearBuilt(raw) {
   const value=param(raw?.ad_parameters,'year_built');
   return value==null ? null : String(value);
 }
 function addYearDifference(old,row,diffs) {
-  old.year_built=old.year_built==null ? null : String(old.year_built);
+  old.year_built=yearBuilt(JSON.parse(old.raw_json));
   row.year_built=yearBuilt(JSON.parse(row.raw_json));
   if(old.year_built!==row.year_built)diffs.push('year_built');
 }
