@@ -2,6 +2,7 @@ import json, os, re
 from html import unescape
 from datetime import datetime, timezone, timedelta
 
+from radar.raw_payload import decode_raw
 from .d1 import D1
 from .models import BirListing, KufarListing
 
@@ -192,7 +193,7 @@ def load_kufar_profile_snapshot(db, profile_id):
     items = []
     for row in rows:
         try:
-            raw = json.loads(row.get('raw_json') or '{}')
+            raw = decode_raw(row.get('raw_json'))
         except (TypeError, ValueError):
             raw = {}
         if row.get('list_time') and not raw.get('list_time'):

@@ -4,6 +4,7 @@ from html import escape
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+from radar.raw_payload import decode_raw
 from radar.d1 import D1
 from radar.telegram import Telegram
 
@@ -43,7 +44,7 @@ def local_time(value):
 
 
 def listing_date(raw, list_time):
-    data = json.loads(raw or '{}')
+    data = decode_raw(raw)
     placed = parse_time(list_time)
     updated = None
     for key in ('update_time', 'last_update_time', 'updated_at', 'modified_at'):
@@ -56,7 +57,7 @@ def listing_date(raw, list_time):
 
 
 def contact(raw, fallback):
-    data = json.loads(raw or '{}')
+    data = decode_raw(raw)
     params = data.get('account_parameters') or []
     for key in ('contact_person', 'name'):
         for item in params:
