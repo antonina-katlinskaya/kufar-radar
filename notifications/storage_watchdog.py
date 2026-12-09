@@ -13,6 +13,15 @@ WORKFLOWS = {
     "Проверка резервной копии Bir": "bir-backup-readback-audit.yml",
     "Сжатие старых записей Bir": "bir-lossless-migration.yml",
 }
+KU_REPO = "katlinskayaantonina-jpg/kufar-novostroyki-radar"
+RE_REPO = "antonina-katlinskaya/realt-collector"
+EXTERNAL_WORKFLOWS = {
+    "Постоянный архив Kufar": (KU_REPO, "permanent-history.yml", 36),
+    "Месячные данные Kufar": (KU_REPO, "monthly-history.yml", 36),
+    "Браузерная проверка Kufar": (KU_REPO, "live-period-performance.yml", 36),
+    "Компактная история Realt": (RE_REPO, "compact-history.yml", 36),
+    "Браузерная проверка Realt": (RE_REPO, "live-period-smoke.yml", 36),
+}
 WARN_BYTES = 480_000_000
 CRITICAL_BYTES = 490_000_000
 
@@ -47,6 +56,39 @@ def main():
                 problems.append(label+": нет успешного запуска за последние 36 часов.")
         except Exception:
             problems.append(label+": успешный запуск не подтверждён.")
+    for label, (repo, filename, hours) in EXTERNAL_WORKFLOWS.items():
+        try:
+            url=f"https://api.github.com/repos/{repo}/actions/workflows/{filename}/runs?status=success&per_page=1"
+            runs=api(url,token=os.environ["GITHUB_TOKEN"])["workflow_runs"]
+            if not runs:raise RuntimeError("No verified run")
+            latest=runs[0]
+            updated=datetime.fromisoformat(latest["updated_at"].replace("Z","+00:00"))
+            report["workflow_success"][label]={"run_id":latest["id"],"updated_at":latest["updated_at"]}
+            if now-updated>timedelta(hours=hours):problems.append(label+": нет успешной проверки за последние 36 часов.")
+        except Exception:
+            problems.append(label+": успешная проверка не подтверждена.")
+    report["source_health"]={}
+    try:
+        h=api("https://radar.katlinskaya-antonina.workers.dev/health")
+        report["source_health"]["Kufar"]={k:h.get(k) for k in ("state","last_run","age_minutes","watchdog_alive")}
+        if h.get("state") not in ("fresh","paused") or not h.get("watchdog_alive"):
+            problems.append("Kufar: свежесть данных или работа контрольного таймера не подтверждена.")
+        last=h.get("last_run")
+        if not last or now-datetime.fromtimestamp(last,timezone.utc)>timedelta(hours=12):
+            problems.append("Kufar: нет подтверждённого сбора за 12 часов.")
+    except Exception:
+        problems.append("Kufar: недоступна независимая диагностика.")
+    try:
+        state=api("https://raw.githubusercontent.com/"+RE_REPO+"/main/data/collection_state.json")
+        stamp=datetime.fromisoformat(state["snapshot_at"].replace("Z","+00:00"))
+        report["source_health"]["Realt"]={"complete":state.get("complete"),"snapshot_at":state["snapshot_at"]}
+        from zoneinfo import ZoneInfo
+        local=now.astimezone(ZoneInfo("Europe/Minsk"))
+        expected=local.hour>=9
+        if state.get("complete") is not True or now-stamp>timedelta(hours=2 if expected else 12):
+            problems.append("Realt: последний полноценный снимок устарел.")
+    except Exception:
+        problems.append("Realt: невозможно подтвердить свежесть.")
     report["problems"] = problems
     print(json.dumps(report, ensure_ascii=False))
     if problems and os.getenv("ALLOW_NOTIFY") == "true" and daytime(now):
