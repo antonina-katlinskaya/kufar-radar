@@ -1,0 +1,48 @@
+name: Bir separate storage proof
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-separate-storage-proof.yml"]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Copy sample of inactive cards without modifying main database
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json,os,urllib.request,urllib.error,hashlib
+          from datetime import datetime,timezone
+          main="d8dd0219-8070-4f48-980d-312eba26209e"
+          archive="fdb1168b-6b59-4c78-8986-8b1b68c36929"
+          def query(db,body):
+              url="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database/"+db+"/query"
+              req=urllib.request.Request(url,data=json.dumps(body,ensure_ascii=False).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["CF_D1_API_TOKEN"]})
+              try:
+                  with urllib.request.urlopen(req,timeout=60) as r:d=json.load(r)
+              except urllib.error.HTTPError as e:raise RuntimeError("D1 HTTP "+str(e.code)) from None
+              assert d["success"] and all(x["success"] for x in d["result"])
+              return d["result"]
+          def rows(db,sql,params=()):
+              return query(db,{"sql":sql,"params":list(params)})[0]["results"]
+          source=rows(main,"SELECT ad_id,raw_json FROM kufar_ads_live WHERE present=0 ORDER BY ad_id LIMIT 100")
+          assert len(source)==100
+          now=datetime.now(timezone.utc).isoformat()
+          size=0;unique=set()
+          for row in source:
+              data=row["raw_json"];b=data.encode("utf-8");sha=hashlib.sha256(b).hexdigest();size+=len(b);unique.add(sha)
+              json.loads(data)
+              query(archive,{"sql":"INSERT OR IGNORE INTO raw_payloads(sha256,payload,payload_bytes,created_at) VALUES(?,?,?,?)","params":[sha,data,len(b),now]})
+              read=rows(archive,"SELECT payload,payload_bytes FROM raw_payloads WHERE sha256=?",[sha])
+              assert len(read)==1 and read[0]["payload"]==data and read[0]["payload_bytes"]==len(b)
+              assert hashlib.sha256(read[0]["payload"].encode()).hexdigest()==sha
+          count=rows(archive,"SELECT COUNT(*) AS n FROM raw_payloads")[0]["n"]
+          assert count>=len(unique)
+          print(json.dumps({"verified":True,"sample_rows":len(source),"unique_payloads":len(unique),"source_bytes":size,"archive_rows":count,"source_writes":0,"deleted_rows":0}))
+          PY
