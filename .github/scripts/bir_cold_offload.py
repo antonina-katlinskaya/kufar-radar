@@ -1,0 +1,119 @@
+"""Lossless cold payload offload. Preserve rows, prices, identities and all events."""
+import os,json,hashlib,gzip,base64,subprocess,tempfile,urllib.request,urllib.error
+from datetime import datetime,timezone
+from pathlib import Path
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+MAIN="d8dd0219-8070-4f48-980d-312eba26209e"
+ARCHIVE="fdb1168b-6b59-4c78-8986-8b1b68c36929"
+ARCHIVE_NAME="bir-raw-history-01"
+TOKEN=os.environ["CF_D1_API_TOKEN"]
+ROOT="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database"
+REPO=os.environ["GITHUB_REPOSITORY"]
+def sha(value):return hashlib.sha256(value).hexdigest()
+def api(path,body=None):
+    req=urllib.request.Request(ROOT+path,data=None if body is None else json.dumps(body,ensure_ascii=False).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+TOKEN})
+    try:
+        with urllib.request.urlopen(req,timeout=90) as r:d=json.load(r)
+    except urllib.error.HTTPError as e:raise RuntimeError("D1 HTTP "+str(e.code)) from None
+    if not d.get("success"):raise RuntimeError("D1 rejected operation")
+    return d["result"]
+def query(db,sql,params=()):
+    r=api("/"+db+"/query",{"sql":sql,"params":list(params)})
+    assert len(r)==1 and r[0]["success"]
+    return r[0]
+def rows(db,sql,params=()):return query(db,sql,params)["results"]
+def batches(db,statements):
+    for i in range(0,len(statements),10):
+        group=statements[i:i+10]
+        result=api("/"+db+"/query",{"batch":group})
+        assert len(result)==len(group) and all(x["success"] for x in result)
+        yield from result
+def gh(*args):return subprocess.check_output(["gh",*args],text=True).strip()
+def projection(value):
+    obj=json.loads(value)
+    assert isinstance(obj,dict) and "_radar_raw_ref" not in obj
+    if obj.get("_radar_raw_v")==1:
+        original=gzip.decompress(base64.b64decode(obj["_radar_raw_gzip"],validate=True))
+        assert sha(original)==obj["_radar_raw_sha256"]
+        full=json.loads(original)
+        assert full.get("category")==obj.get("category")
+        assert [x for x in (full.get("ad_parameters") or []) if isinstance(x,dict) and x.get("p") in ("category","year_built")]==(obj.get("ad_parameters") or [])
+    result={}
+    if "category" in obj:result["category"]=obj["category"]
+    if "ad_parameters" in obj:
+        result["ad_parameters"]=[x for x in (obj["ad_parameters"] or []) if isinstance(x,dict) and x.get("p") in ("category","year_built")]
+    return result
+def derive(salt):return hashlib.scrypt(TOKEN.encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+def unpack(blob):
+    assert blob[:4]==b"BIP1"
+    return json.loads(gzip.decompress(AESGCM(derive(blob[4:20])).decrypt(blob[20:32],blob[32:],b"bir-payload-packet-v1")))
+def main():
+    assert REPO=="antonina-katlinskaya/kufar-radar" and len(TOKEN)>=24
+    limit=int(os.environ.get("OFFLOAD_LIMIT","100"));assert 1<=limit<=500
+    info=api("/"+ARCHIVE)
+    assert info["name"]==ARCHIVE_NAME
+    if info["file_size"]>440_000_000:raise RuntimeError("Archive shard capacity warning; no main data modified")
+    selected=rows(MAIN,"SELECT ad_id,raw_json,observed_at FROM kufar_ads_live WHERE present=0 AND length(raw_json)>1024 AND instr(raw_json,?)=0 ORDER BY ad_id LIMIT ?",['"_radar_raw_ref"',limit])
+    if not selected:
+        print(json.dumps({"verified":True,"offloaded":0,"deleted_rows":0,"reason":"no eligible inactive payloads"}));return
+    now=datetime.now(timezone.utc);stamp=now.isoformat()
+    entries=[];by_hash={}
+    for row in selected:
+        v=row["raw_json"];b=v.encode("utf-8");h=sha(b);proj=projection(v)
+        entries.append({"ad_id":row["ad_id"],"observed_at":row["observed_at"],"sha256":h,"payload":v,"projection":proj})
+        if h in by_hash:assert by_hash[h]==v
+        by_hash[h]=v
+    inserts=[{"sql":"INSERT OR IGNORE INTO raw_payloads(sha256,payload,payload_bytes,created_at) VALUES(?,?,?,?)","params":[h,v,len(v.encode()),stamp]} for h,v in by_hash.items()]
+    list(batches(ARCHIVE,inserts))
+    hashes=list(by_hash)
+    for i in range(0,len(hashes),40):
+        group=hashes[i:i+40]
+        read=rows(ARCHIVE,"SELECT sha256,payload,payload_bytes FROM raw_payloads WHERE sha256 IN ("+",".join("?" for _ in group)+")",group)
+        assert len(read)==len(group)
+        for r in read:
+            assert r["payload"]==by_hash[r["sha256"]] and len(r["payload"].encode())==r["payload_bytes"]
+            assert sha(r["payload"].encode())==r["sha256"]
+    # Independent permanent encrypted packet MUST be downloaded and verified
+    # before any source reference is changed.
+    package={"v":1,"archive":ARCHIVE_NAME,"created":stamp,"entries":entries}
+    salt,nonce=os.urandom(16),os.urandom(12)
+    encrypted=b"BIP1"+salt+nonce+AESGCM(derive(salt)).encrypt(nonce,gzip.compress(json.dumps(package,ensure_ascii=False,separators=(",",":")).encode()),b"bir-payload-packet-v1")
+    assert unpack(encrypted)==package
+    digest=sha(encrypted);tag="bir-payload-"+now.strftime("%Y-%m")
+    name="payload-"+now.strftime("%Y%m%dT%H%M%SZ")+"-"+digest[:16]+".enc"
+    if subprocess.run(["gh","release","view",tag,"-R",REPO],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode!=0:
+        gh("release","create",tag,"-R",REPO,"--target",os.environ["GITHUB_SHA"],"--title","Encrypted Bir payload archive "+now.strftime("%Y-%m"),"--notes","Verified encrypted original payloads. No automatic expiration. No plaintext.","--latest=false")
+    with tempfile.TemporaryDirectory() as d,tempfile.TemporaryDirectory() as r:
+        p=Path(d,name);p.write_bytes(encrypted)
+        gh("release","upload",tag,str(p),"-R",REPO)
+        gh("release","download",tag,"-R",REPO,"-p",name,"-D",r)
+        copy=Path(r,name).read_bytes()
+        assert sha(copy)==digest and unpack(copy)==package
+    pointers={};statements=[]
+    for e in entries:
+        ref={"v":1,"archive":ARCHIVE_NAME,"sha256":e["sha256"],"release":tag,"asset":name,"packet_sha256":digest}
+        pointer=json.dumps({"_radar_raw_ref":ref,**e["projection"]},ensure_ascii=False,separators=(",",":"))
+        assert len(pointer.encode())<len(e["payload"].encode())
+        pointers[e["ad_id"]]=(pointer,e)
+        statements.append({"sql":"UPDATE kufar_ads_live SET raw_json=? WHERE ad_id=? AND present=0 AND raw_json=?","params":[pointer,e["ad_id"],e["payload"]]})
+    count_before=rows(MAIN,"SELECT COUNT(*) AS n FROM kufar_ads_live")[0]["n"]
+    changed=[];saved=0;size_after=None
+    for e,res in zip(entries,batches(MAIN,statements)):
+        m=res["meta"];assert m["changes"] in (0,1)
+        if m["changes"]:
+            changed.append(e["ad_id"]);saved+=len(e["payload"].encode())-len(pointers[e["ad_id"]][0].encode());size_after=m.get("size_after")
+    for i in range(0,len(changed),40):
+        ids=changed[i:i+40]
+        current=rows(MAIN,"SELECT ad_id,raw_json,observed_at,present FROM kufar_ads_live WHERE ad_id IN ("+",".join("?" for _ in ids)+")",ids)
+        assert len(current)==len(ids)
+        for row in current:
+            pointer,e=pointers[row["ad_id"]]
+            if row["raw_json"]==pointer:
+                assert sha(by_hash[e["sha256"]].encode())==e["sha256"]
+            else:
+                assert row["observed_at"]!=e["observed_at"] or row["present"]==1,"Unexpected concurrent change"
+    count_after=rows(MAIN,"SELECT COUNT(*) AS n FROM kufar_ads_live")[0]["n"]
+    assert count_after>=count_before
+    print(json.dumps({"verified":True,"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"before_rows":count_before,"after_rows":count_after,"archive_db":ARCHIVE_NAME,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
+if __name__=="__main__":main()

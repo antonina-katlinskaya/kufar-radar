@@ -1,0 +1,46 @@
+name: Bir verified cold payload offload
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-cold-offload.yml", ".github/scripts/bir_cold_offload.py"]
+  schedule:
+    - cron: "15 1 * * *"
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: bir-cold-payload-offload
+  cancel-in-progress: false
+jobs:
+  offload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt cryptography
+      - name: Verify all existing reader behavior before changing any payload
+        run: python -m pytest -q
+      - name: Require recent verified independent full backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run list -R "$GITHUB_REPOSITORY" -w bir-backup-readback-audit.yml -s success -L 1 --json updatedAt,conclusion > /tmp/backup.json
+          python - <<'PY'
+          import json,datetime
+          runs=json.load(open("/tmp/backup.json"))
+          assert runs and runs[0]["conclusion"]=="success"
+          assert datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(runs[0]["updatedAt"].replace("Z","+00:00"))<datetime.timedelta(days=2)
+          PY
+      - name: Archive exact inactive payloads and verify independent release before source reference updates
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          OFFLOAD_LIMIT: ${{ github.event_name == 'schedule' && '500' || '100' }}
+        run: python .github/scripts/bir_cold_offload.py
