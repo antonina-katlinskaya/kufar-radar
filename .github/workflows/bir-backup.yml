@@ -1,10 +1,16 @@
 name: bir-encrypted-backup
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-backup.yml"]
   schedule:
     - cron: '35 22 9 12 *'
 permissions:
   contents: read
+concurrency:
+  group: bir-encrypted-backup
+  cancel-in-progress: false
 jobs:
   backup:
     runs-on: ubuntu-24.04
