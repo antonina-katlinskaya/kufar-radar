@@ -45,7 +45,7 @@ jobs:
           with urllib.request.urlopen(result["result"]["signed_url"],timeout=180) as r: raw=r.read()
           if raw.startswith(b"\x1f\x8b"): raw=gzip.decompress(raw)
           salt=os.urandom(16); nonce=os.urandom(12)
-          key=hashlib.scrypt(token.encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024)
+          key=hashlib.scrypt(token.encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
           encrypted=b"BIR1"+salt+nonce+AESGCM(key).encrypt(nonce,gzip.compress(raw),b"bir-backup-v1")
           with open("bir-backup.enc","wb") as f: f.write(encrypted)
           with open("bir-backup.enc","rb") as f: saved=f.read()
