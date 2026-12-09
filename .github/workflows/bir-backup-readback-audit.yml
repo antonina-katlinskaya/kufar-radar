@@ -1,6 +1,9 @@
 name: Bir backup readback and storage audit
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/bir-backup-readback-audit.yml']
   workflow_run:
     workflows: ["bir-encrypted-backup"]
     types: [completed]
@@ -75,6 +78,26 @@ jobs:
                           n,total,largest=db.execute("SELECT COUNT("+q(c)+"),COALESCE(SUM(length(CAST("+q(c)+" AS BLOB))),0),COALESCE(MAX(length(CAST("+q(c)+" AS BLOB))),0) FROM "+q(name)).fetchone()
                           sizes.append({"column":c,"non_null":n,"bytes":total,"largest":largest})
                   report["tables"].append({"name":name,"rows":row_count,"columns":cols,"payload_sizes":sizes})
+              def fingerprint(sql):
+                  h=hashlib.sha256()
+                  for row in db.execute(sql):
+                      h.update(json.dumps(row,ensure_ascii=False,separators=(",",":")).encode()+b"\n")
+                  return h.hexdigest()
+              protected={name:fingerprint("SELECT * FROM "+q(name)+" ORDER BY "+",".join(str(i+1) for i in range(len(db.execute("SELECT * FROM "+q(name)+" LIMIT 0").description)))) for name in names if name!="kufar_ads_live"}
+              cols=[r[1] for r in db.execute("PRAGMA table_info(kufar_ads_live)") if r[1]!="raw_json"]
+              sql="SELECT "+",".join(map(q,cols))+" FROM kufar_ads_live ORDER BY ad_id"
+              before=fingerprint(sql)
+              expected=fingerprint("SELECT ad_id,json_remove(raw_json,'$.images','$.calculator') FROM kufar_ads_live ORDER BY ad_id")
+              db.execute("UPDATE kufar_ads_live SET raw_json=json_remove(raw_json,'$.images','$.calculator') WHERE json_valid(raw_json)")
+              db.commit()
+              assert before==fingerprint(sql)
+              assert expected==fingerprint("SELECT ad_id,raw_json FROM kufar_ads_live ORDER BY ad_id")
+              for name,digest in protected.items():
+                  assert digest==fingerprint("SELECT * FROM "+q(name)+" ORDER BY rowid"),name
+              report["compaction_trial"]={"protected_tables":len(protected),"all_protected_fields_identical":True,"before_bytes":report["sqlite_file_bytes"],"free_pages_after_update":db.execute("PRAGMA freelist_count").fetchone()[0]}
+              db.execute("VACUUM")
+              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+              report["compaction_trial"]["after_vacuum_bytes"]=db.execute("PRAGMA page_count").fetchone()[0]*db.execute("PRAGMA page_size").fetchone()[0]
               db.close()
           print(json.dumps(report,ensure_ascii=False))
           with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
