@@ -1,0 +1,45 @@
+name: Bir bounded lossless storage migration
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-lossless-migration.yml", ".github/scripts/bir_lossless_migration.py"]
+  schedule:
+    - cron: "25 0 * * *"
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: kufar-bir-radar
+  cancel-in-progress: false
+jobs:
+  migrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Require recent verified independent backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh run list -R "$GITHUB_REPOSITORY" -w bir-backup-readback-audit.yml -s success -L 1 --json databaseId,updatedAt,conclusion > /tmp/verified-backup.json
+          python - <<'PY'
+          import json, datetime
+          rows=json.load(open("/tmp/verified-backup.json"))
+          assert rows and rows[0]["conclusion"]=="success"
+          when=datetime.datetime.fromisoformat(rows[0]["updatedAt"].replace("Z","+00:00"))
+          assert datetime.datetime.now(datetime.timezone.utc)-when<datetime.timedelta(days=8)
+          print("Recent verified independent backup:",rows[0]["databaseId"])
+          PY
+      - name: Run bounded compare-and-swap migration, verify every changed row
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          MIGRATION_LIMIT: ${{ github.event_name == 'schedule' && '2000' || '250' }}
+        run: python .github/scripts/bir_lossless_migration.py
