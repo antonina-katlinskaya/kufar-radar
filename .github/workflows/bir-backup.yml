@@ -1,0 +1,57 @@
+name: bir-encrypted-backup
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Export and verify encrypted backup
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          BIR_D1_DATABASE_ID: ${{ secrets.BIR_D1_DATABASE_ID }}
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request,time,sqlite3,gzip,hashlib
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          assert os.environ["BIR_D1_DATABASE_ID"]=="d8dd0219-8070-4f48-980d-312eba26209e"
+          token=os.environ["CF_D1_API_TOKEN"]
+          assert len(token)>=24
+          url="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database/"+os.environ["BIR_D1_DATABASE_ID"]+"/export"
+          body={"output_format":"polling","dump_options":{"compatibility":"sqlite3_cli_only"}}
+          for _ in range(180):
+              req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=60) as r: d=json.load(r)
+              assert d["success"]
+              result=d["result"]
+              if result["status"]=="complete": break
+              assert result["status"]=="active"
+              body["current_bookmark"]=result["at_bookmark"]
+              time.sleep(3)
+          else: raise RuntimeError("Export timed out")
+          with urllib.request.urlopen(result["result"]["signed_url"],timeout=180) as r: raw=r.read()
+          if raw.startswith(b"\x1f\x8b"): raw=gzip.decompress(raw)
+          salt=os.urandom(16); nonce=os.urandom(12)
+          key=hashlib.scrypt(token.encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024)
+          encrypted=b"BIR1"+salt+nonce+AESGCM(key).encrypt(nonce,gzip.compress(raw),b"bir-backup-v1")
+          with open("bir-backup.enc","wb") as f: f.write(encrypted)
+          with open("bir-backup.enc","rb") as f: saved=f.read()
+          restored=gzip.decompress(AESGCM(key).decrypt(saved[20:32],saved[32:],b"bir-backup-v1"))
+          assert restored==raw
+          db=sqlite3.connect(":memory:")
+          db.executescript(restored.decode("utf-8"))
+          assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+          for table in ("bir_objects","bir_events","bir_scans","kufar_ads_live","kufar_bridge_events"):
+              count=db.execute("SELECT COUNT(*) FROM "+table).fetchone()[0]
+              assert count>0
+              print(table,count)
+          print("Encrypted backup restored and integrity verified")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bir-encrypted-backup
+          path: bir-backup.enc
+          retention-days: 7
