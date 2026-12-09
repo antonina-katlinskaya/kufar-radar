@@ -39,7 +39,7 @@ jobs:
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
           raw=Path("backup/bir-backup.enc").read_bytes()
           assert raw[:4]==b"BIR1"
-          key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024)
+          key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
           dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"bir-backup-v1"))
           def q(s):return '"'+s.replace('"','""')+'"'
           with tempfile.TemporaryDirectory() as tmp:
