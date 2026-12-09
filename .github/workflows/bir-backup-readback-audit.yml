@@ -1,0 +1,71 @@
+name: Bir backup readback and storage audit
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["bir-encrypted-backup"]
+    types: [completed]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bir-backup-readback-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install encryption dependency
+        run: python -m pip install cryptography
+      - name: Download stored encrypted backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -eu
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" -w bir-encrypted-backup -s success -L 1 --json databaseId --jq '.[0].databaseId')
+          fi
+          [ -n "$RUN_ID" ]
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+      - name: Verify and measure isolated restored SQLite database
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os,sqlite3,gzip,hashlib,json,tempfile
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          raw=Path("backup/bir-backup.enc").read_bytes()
+          assert raw[:4]==b"BIR1"
+          key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024)
+          dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"bir-backup-v1"))
+          def q(s):return '"'+s.replace('"','""')+'"'
+          with tempfile.TemporaryDirectory() as tmp:
+              db=sqlite3.connect(str(Path(tmp)/"restored.sqlite"))
+              db.executescript(dump.decode("utf-8"))
+              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+              names=[r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+              for name in ("bir_objects","bir_events","bir_scans","kufar_ads_live","kufar_bridge_events"):
+                  assert name in names and db.execute("SELECT COUNT(*) FROM "+q(name)).fetchone()[0]>0
+              report={"verified":True,"encrypted_bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"dump_bytes":len(dump),"sqlite_file_bytes":db.execute("PRAGMA page_count").fetchone()[0]*db.execute("PRAGMA page_size").fetchone()[0],"free_pages":db.execute("PRAGMA freelist_count").fetchone()[0],"production_writes":0,"tables":[]}
+              try:
+                  report["page_bytes_by_table_or_index"]=[{"name":n,"bytes":b} for n,b in db.execute("SELECT name,SUM(pgsize) FROM dbstat GROUP BY name ORDER BY SUM(pgsize) DESC")]
+              except sqlite3.Error:
+                  report["page_bytes_by_table_or_index"]="dbstat unavailable"
+              for name in names:
+                  row_count=db.execute("SELECT COUNT(*) FROM "+q(name)).fetchone()[0]
+                  cols=[{"name":r[1],"type":r[2]} for r in db.execute("PRAGMA table_info("+q(name)+")")]
+                  sizes=[]
+                  for col in cols:
+                      c=col["name"]
+                      if any(s in c.lower() for s in ("json","payload","raw","old_value","new_value")):
+                          n,total,largest=db.execute("SELECT COUNT("+q(c)+"),COALESCE(SUM(length(CAST("+q(c)+" AS BLOB))),0),COALESCE(MAX(length(CAST("+q(c)+" AS BLOB))),0) FROM "+q(name)).fetchone()
+                          sizes.append({"column":c,"non_null":n,"bytes":total,"largest":largest})
+                  report["tables"].append({"name":name,"rows":row_count,"columns":cols,"payload_sizes":sizes})
+              db.close()
+          print(json.dumps(report,ensure_ascii=False))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("### Verified backup readback and local-only storage audit\n\n```json\n"+json.dumps(report,indent=2)+"\n```\n")
+          PY
