@@ -9,7 +9,7 @@ def pack(raw):
     obj = json.loads(raw)
     if not isinstance(obj, dict):
         raise ValueError("Expected listing object")
-    if obj.get("_radar_raw_v") == 1:
+    if obj.get("_radar_raw_v") == 1 or "_radar_raw_ref" in obj:
         return raw
     source = raw.encode("utf-8")
     compressed = gzip.compress(source, compresslevel=6, mtime=0)

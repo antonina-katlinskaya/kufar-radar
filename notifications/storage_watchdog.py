@@ -5,6 +5,7 @@ from notifications.radar_technical import api, send, daytime, REPO
 
 DATABASES = {
     "Bir History": "d8dd0219-8070-4f48-980d-312eba26209e",
+    "Bir отдельный архив": "fdb1168b-6b59-4c78-8986-8b1b68c36929",
     "Kufar/Bir violations": "43422bcb-fce7-4ddc-adc7-e9bf457f2837",
 }
 WORKFLOWS = {
@@ -12,6 +13,7 @@ WORKFLOWS = {
     "Постоянный архив Bir": "bir-permanent-backup.yml",
     "Проверка резервной копии Bir": "bir-backup-readback-audit.yml",
     "Сжатие старых записей Bir": "bir-lossless-migration.yml",
+    "Перенос неактивных карточек Bir": "bir-cold-offload.yml",
 }
 KU_REPO = "katlinskayaantonina-jpg/kufar-novostroyki-radar"
 RE_REPO = "antonina-katlinskaya/realt-collector"
