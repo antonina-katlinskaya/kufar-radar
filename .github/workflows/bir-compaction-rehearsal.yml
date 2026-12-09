@@ -1,0 +1,96 @@
+name: Bir lossless raw payload compaction rehearsal
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-compaction-rehearsal.yml"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install restoration engine
+        run: python -m pip install cryptography pysqlite3==0.6.0
+      - name: Download verified backup, not production
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          id=$(gh run list -R "$GITHUB_REPOSITORY" -w bir-encrypted-backup -s success -L 1 --json databaseId --jq '.[0].databaseId')
+          [ -n "$id" ]
+          gh run download "$id" -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+      - name: Simulate lossless compression and measure local database
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os,json,gzip,base64,hashlib,tempfile
+          import pysqlite3 as sqlite3
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          raw=Path("backup/bir-backup.enc").read_bytes()
+          assert raw[:4]==b"BIR1"
+          key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+          dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"bir-backup-v1"))
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def param(obj,key):
+              for item in obj.get("ad_parameters") or []:
+                  if isinstance(item,dict) and item.get("p")==key:
+                      val=item.get("v")
+                      return val[0] if isinstance(val,list) and val else val
+              return None
+          def signature(obj):
+              return (obj.get("category"),param(obj,"category"),param(obj,"year_built"))
+          def db_size(db):return db.execute("PRAGMA page_count").fetchone()[0]*db.execute("PRAGMA page_size").fetchone()[0]
+          with tempfile.TemporaryDirectory() as tmp:
+              db=sqlite3.connect(str(Path(tmp)/"test.sqlite"))
+              db.executescript(dump.decode("utf-8"))
+              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+              before=db_size(db)
+              counts_before=dict(db.execute("SELECT name,0 FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"))
+              for name in counts_before:counts_before[name]=db.execute('SELECT COUNT(*) FROM "'+name.replace('"','""')+'"').fetchone()[0]
+              hashes={};signature_map={};summary={};changed=0;original_bytes=0;new_bytes=0
+              batch=[]
+              for ad_id,present,value in db.execute("SELECT ad_id,present,raw_json FROM kufar_ads_live ORDER BY ad_id"):
+                  source=value.encode("utf-8")
+                  digest=sha(source);hashes[ad_id]=digest
+                  original_bytes+=len(source)
+                  obj=json.loads(value)
+                  signature_map[ad_id]=signature(obj)
+                  compressed=gzip.compress(source,compresslevel=6,mtime=0)
+                  envelope={"_radar_raw_v":1,"_radar_raw_gzip":base64.b64encode(compressed).decode()," _radar_raw_sha256".strip():digest}
+                  if "category" in obj:envelope["category"]=obj["category"]
+                  if "ad_parameters" in obj:envelope["ad_parameters"]=[x for x in (obj["ad_parameters"] or []) if isinstance(x,dict) and x.get("p") in ("category","year_built")]
+                  assert signature(envelope)==signature(obj)
+                  assert gzip.decompress(base64.b64decode(envelope["_radar_raw_gzip"],validate=True))==source
+                  packed=json.dumps(envelope,ensure_ascii=False,separators=(",",":"))
+                  if len(packed.encode("utf-8"))<len(source):
+                      batch.append((packed,ad_id));changed+=1;size=len(packed.encode("utf-8"))
+                  else:size=len(source)
+                  new_bytes+=size
+                  group=summary.setdefault(str(present),{"rows":0,"before":0,"after":0})
+                  group["rows"]+=1;group["before"]+=len(source);group["after"]+=size
+              db.executemany("UPDATE kufar_ads_live SET raw_json=? WHERE ad_id=?",batch)
+              db.commit()
+              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+              for ad_id,value in db.execute("SELECT ad_id,raw_json FROM kufar_ads_live"):
+                  obj=json.loads(value)
+                  assert signature(obj)==signature_map[ad_id]
+                  if obj.get("_radar_raw_v")==1:
+                      decoded=gzip.decompress(base64.b64decode(obj["_radar_raw_gzip"],validate=True))
+                      assert sha(decoded)==obj["_radar_raw_sha256"]==hashes[ad_id]
+                  else:assert sha(value.encode("utf-8"))==hashes[ad_id]
+              for name,count in counts_before.items():assert db.execute('SELECT COUNT(*) FROM "'+name.replace('"','""')+'"').fetchone()[0]==count
+              after_update=db_size(db)
+              free_after=db.execute("PRAGMA freelist_count").fetchone()[0]
+              db.execute("VACUUM")
+              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+              after=db_size(db)
+              print(json.dumps({"rows":len(hashes),"changed":changed,"raw_before_bytes":original_bytes,"raw_after_bytes":new_bytes,"raw_saved_bytes":original_bytes-new_bytes,"local_db_before_bytes":before,"local_db_after_update_bytes":after_update,"local_db_free_pages_after_update":free_after,"local_db_after_vacuum_bytes":after,"groups":summary,"exact_recovery":True,"year_and_category_preserved":True,"all_table_counts_preserved":True,"production_writes":0}))
+          PY
