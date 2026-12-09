@@ -20,3 +20,12 @@ class RawPayloadTests(unittest.TestCase):
         self.assertEqual(kufar_year(decode_raw(raw)),kufar_year(decode_raw(env)))
         corrupt=json.loads(env);corrupt['_radar_raw_sha256']='0'*64
         with self.assertRaises(ValueError):decode_raw(json.dumps(corrupt))
+
+    def test_archive_reference_restores_exact_payload_and_rejects_mismatch(self):
+        raw=json.dumps({'category':1010,'ad_parameters':[{'p':'year_built','v':2027}],'nested':{'data':[1,2,3]}},ensure_ascii=False)
+        sha=hashlib.sha256(raw.encode()).hexdigest()
+        ref=json.dumps({'_radar_raw_ref':{'v':1,'archive':'bir-raw-history-01','sha256':sha},'category':1010,'ad_parameters':[{'p':'year_built','v':2027}]})
+        self.assertEqual(decode_raw(ref,lambda _:raw),decode_raw(raw))
+        with self.assertRaises(ValueError):decode_raw(ref,lambda _:raw+' ')
+        bad=json.loads(ref);bad['_radar_raw_ref']['archive']='unknown'
+        with self.assertRaises(ValueError):decode_raw(json.dumps(bad),lambda _:raw)

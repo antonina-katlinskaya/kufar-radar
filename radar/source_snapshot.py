@@ -196,7 +196,7 @@ def load_kufar_profile_snapshot(db, profile_id):
             raw = decode_raw(row.get('raw_json'))
         except (TypeError, ValueError) as exc:
             # Never convert an invalid compressed payload to an empty listing.
-            if '_radar_raw_v' in str(row.get('raw_json') or ''):
+            if any(marker in str(row.get('raw_json') or '') for marker in ('_radar_raw_v', '_radar_raw_ref')):
                 raise RuntimeError('Invalid compressed bridge payload') from exc
             raw = {}
         if row.get('list_time') and not raw.get('list_time'):
