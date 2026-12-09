@@ -1,0 +1,79 @@
+name: Bir permanent verified encrypted history
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-permanent-backup.yml"]
+  workflow_run:
+    workflows: ["bir-encrypted-backup"]
+    types: [completed]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: bir-permanent-history
+  cancel-in-progress: false
+jobs:
+  archive:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install independent restoration engine
+        run: python -m pip install cryptography pysqlite3==0.6.0
+      - name: Get the exact completed encrypted backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -eu
+          id="$RUN_ID"
+          if [ -z "$id" ]; then
+            id=$(gh run list -R "$GITHUB_REPOSITORY" -w bir-encrypted-backup -s success -L 1 --json databaseId --jq '.[0].databaseId')
+          fi
+          [ -n "$id" ]
+          gh run download "$id" -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+          echo "BACKUP_RUN_ID=$id" >> "$GITHUB_ENV"
+      - name: Decrypt and restore independently; publish and read back immutable ciphertext
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import os,json,gzip,hashlib,subprocess,tempfile
+          from datetime import datetime,timezone
+          from pathlib import Path
+          import pysqlite3 as sqlite3
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          repo=os.environ["GITHUB_REPOSITORY"];rid=os.environ["BACKUP_RUN_ID"]
+          def gh(*args):return subprocess.check_output(["gh",*args],text=True).strip()
+          raw=Path("backup/bir-backup.enc").read_bytes()
+          assert raw[:4]==b"BIR1"
+          digest=hashlib.sha256(raw).hexdigest()
+          key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+          dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"bir-backup-v1"))
+          db=sqlite3.connect(":memory:")
+          db.executescript(dump.decode("utf-8"))
+          assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+          counts={t:db.execute("SELECT COUNT(*) FROM "+t).fetchone()[0] for t in ("bir_objects","bir_events","bir_scans","kufar_ads_live","kufar_bridge_events")}
+          assert all(counts.values());db.close()
+          run=json.loads(gh("run","view",rid,"-R",repo,"--json","createdAt,conclusion"))
+          assert run["conclusion"]=="success"
+          date=datetime.fromisoformat(run["createdAt"].replace("Z","+00:00")).astimezone(timezone.utc)
+          tag="bir-history-"+date.strftime("%Y-%m")
+          name="bir-"+date.strftime("%Y%m%dT%H%M%SZ")+"-"+rid+"-"+digest[:16]+".enc"
+          exists=subprocess.run(["gh","release","view",tag,"-R",repo],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
+          if not exists:
+              gh("release","create",tag,"-R",repo,"--target",os.environ["GITHUB_SHA"],"--title","Encrypted Bir history "+date.strftime("%Y-%m"),"--notes","Verified encrypted backups; no plaintext and no automatic expiration.","--latest=false")
+          assets=json.loads(gh("release","view",tag,"-R",repo,"--json","assets"))["assets"]
+          with tempfile.TemporaryDirectory() as d,tempfile.TemporaryDirectory() as restored:
+              p=Path(d,name);p.write_bytes(raw)
+              if not any(x["name"]==name for x in assets):gh("release","upload",tag,str(p),"-R",repo)
+              gh("release","download",tag,"-R",repo,"-p",name,"-D",restored)
+              readback=Path(restored,name).read_bytes()
+              assert readback==raw and hashlib.sha256(readback).hexdigest()==digest
+          print(json.dumps({"verified":True,"release":tag,"asset":name,"encrypted_bytes":len(raw),"sha256":digest,"table_counts":counts,"production_writes":0}))
+          PY

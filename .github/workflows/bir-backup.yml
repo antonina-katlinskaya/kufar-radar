@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths: [".github/workflows/bir-backup.yml"]
   schedule:
-    - cron: '35 22 9 12 *'
+    - cron: '5 0 * * *'
 permissions:
   contents: read
 concurrency:
@@ -75,4 +75,4 @@ jobs:
         with:
           name: bir-encrypted-backup
           path: bir-backup.enc
-          retention-days: 90
+          retention-days: 7
