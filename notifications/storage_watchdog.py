@@ -8,7 +8,7 @@ DATABASES = {
     "Kufar/Bir violations": "43422bcb-fce7-4ddc-adc7-e9bf457f2837",
 }
 WORKFLOWS = {
-    "Резервирование Bir": "bir-encrypted-backup.yml",
+    "Резервирование Bir": "bir-backup.yml",
     "Постоянный архив Bir": "bir-permanent-backup.yml",
     "Проверка резервной копии Bir": "bir-backup-readback-audit.yml",
     "Сжатие старых записей Bir": "bir-lossless-migration.yml",
