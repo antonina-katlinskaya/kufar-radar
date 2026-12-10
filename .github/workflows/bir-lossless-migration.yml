@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths: [".github/workflows/bir-lossless-migration.yml", ".github/scripts/bir_lossless_migration.py"]
   schedule:
-    - cron: "25 0 * * *"
+    - cron: "25 * * * *"
 permissions:
   contents: read
   actions: read
@@ -41,5 +41,5 @@ jobs:
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
-          MIGRATION_LIMIT: ${{ github.event_name == 'schedule' && '2000' || '250' }}
+          MIGRATION_LIMIT: ${{ github.event_name == 'schedule' && '250' || '250' }}
         run: python .github/scripts/bir_lossless_migration.py
