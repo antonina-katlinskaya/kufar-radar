@@ -1,0 +1,49 @@
+{
+  "repo": "antonina-katlinskaya/kufar-radar",
+  "sources": [
+    "Bir history scan",
+    "Radar"
+  ],
+  "targets": [
+    [
+      "bir-backup.yml",
+      "backup",
+      3,
+      5
+    ],
+    [
+      "bir-permanent-backup.yml",
+      "archive",
+      4,
+      0,
+      "bir-backup.yml"
+    ],
+    [
+      "bir-backup-readback-audit.yml",
+      "audit",
+      4,
+      0,
+      "bir-backup.yml"
+    ],
+    [
+      "bir-lossless-migration.yml",
+      "migrate",
+      4,
+      30,
+      "bir-backup-readback-audit.yml"
+    ],
+    [
+      "bir-cold-offload.yml",
+      "offload",
+      5,
+      0,
+      "bir-backup-readback-audit.yml"
+    ],
+    [
+      "storage-watchdog.yml",
+      "check",
+      8,
+      15
+    ]
+  ]
+}

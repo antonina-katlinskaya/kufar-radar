@@ -1,0 +1,35 @@
+name: Maintenance schedule recovery
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/maintenance-recovery.yml",".github/scripts/maintenance_recovery.py",".github/scripts/maintenance-recovery.json"]
+  workflow_run:
+    workflows: ["Bir history scan","Radar"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "56 5,11,17,23 * * *"
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: maintenance-schedule-recovery
+  cancel-in-progress: false
+jobs:
+  recover:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Verify completed jobs and dispatch only overdue maintenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/maintenance_recovery.py
