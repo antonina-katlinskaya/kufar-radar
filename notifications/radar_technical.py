@@ -222,37 +222,23 @@ def main():
             'Контроль проверяет обновления остатков, очередь Telegram и утреннюю сводку. '
             'Подтверждённые технические проблемы направляются только вам в этот бот; сестре — рабочие уведомления Bir.')
         store.save()
+    try:
+        from notifications.incident_lifecycle import reconcile
+    except ModuleNotFoundError:
+        from incident_lifecycle import reconcile
     incidents = store.data['incidents']
-    active_keys={key for key,_ in problems}
-    # A first failed health check is not a recovery; preserve an existing incident.
+    active_keys = {key for key, _ in problems}
     if observed: active_keys.add(observed[0])
     if pipeline_observed: active_keys.add(pipeline_observed[0])
+    pipeline_keys = {'bir_database', 'kufar_source', 'radar'}
     if not pipeline_verified:
-        active_keys.update(k for k in ('bir_database','kufar_source','radar') if incidents.get(k,{}).get('active'))
-    changed=False
-    for key,incident in incidents.items():
-        if key not in active_keys and incident.get('active'):
-            incident['active']=False
-            incident['recovered_at']=now.isoformat()
-            changed=True
-    if changed: store.save()
-    for key,explanation in problems:
-        previous=incidents.get(key,{})
-        if not previous.get('active'):
-            previous={}
-        previous['active']=True
-        previous['text']=explanation
-        previous['run_url']=url
-        last=previous.get('claimed_at')
-        due=not last  # One notification per incident; no periodic repeats.
-        incidents[key]=previous
-        if daytime(now) and due:
-            previous['claimed_at']=now.isoformat()
-            store.save()
-            previous['receipt']=send('⚠️ Техническая проблема радара\n'+explanation+'\nЖурнал: '+url)
-            store.save()
-        elif not last:
-            store.save()
+        active_keys.update(k for k in pipeline_keys if incidents.get(k, {}).get('active'))
+    recoverable = set()
+    if pipeline_verified and not pipeline_observed:
+        recoverable.update(pipeline_keys)
+    if snapshot and not observed and 7 <= now.astimezone(ZoneInfo('Europe/Minsk')).hour < 21:
+        recoverable.update(k for k in incidents if k.startswith('bir_bot_'))
+    reconcile(store, dict(problems), active_keys, recoverable, now, daytime, send, url)
     print(json.dumps({'checked':True,'problems':[key for key,_ in problems],
                       'delivery_window_open':daytime(now),'uses_d1_for_delivery':False}))
 
