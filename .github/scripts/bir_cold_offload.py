@@ -52,8 +52,33 @@ def unpack(blob):
 def main():
     assert REPO=="antonina-katlinskaya/kufar-radar" and len(TOKEN)>=24
     limit=int(os.environ.get("OFFLOAD_LIMIT","100"));assert 1<=limit<=500
-    selected=rows(MAIN,"SELECT ad_id,raw_json,observed_at FROM kufar_ads_live WHERE present=0 AND length(raw_json)>1024 AND instr(raw_json,?)=0 ORDER BY ad_id LIMIT ?",['"_radar_raw_ref"',limit])
+    # Bound physical reads using the primary-key index, even when no candidates remain.
+    # Advance only after successful verification; wrap on the next run at end of table.
+    key="bir_cold_offload_cursor_v1"
+    state=rows(MAIN,"SELECT value FROM service_state WHERE key=?",[key])
+    cursor=state[0]["value"] if state else ""
+    selected=[]; scanned=0; next_cursor=cursor
+    for _ in range(10):
+        page=query(MAIN,"SELECT ad_id,raw_json,observed_at,present FROM kufar_ads_live WHERE ad_id>? ORDER BY ad_id LIMIT ?",[next_cursor,100])
+        assert page["meta"]["rows_read"]<=110, "Unexpected selection read amplification"
+        scanned+=page["meta"]["rows_read"]
+        if not page["results"]:
+            next_cursor=""
+            break
+        for row in page["results"]:
+            next_cursor=row["ad_id"]
+            if row["present"]==0 and len(row["raw_json"])>1024 and '"_radar_raw_ref"' not in row["raw_json"]:
+                selected.append(row)
+                if len(selected)==limit:break
+        if len(selected)==limit:break
+        if len(page["results"])<100:
+            next_cursor=""
+            break
+    def save_cursor():
+        query(MAIN,"INSERT INTO service_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[key,next_cursor,datetime.now(timezone.utc).isoformat()])
+    print(json.dumps({"selection_rows_read":scanned,"selected":len(selected),"selection_read_cap":1100}))
     if not selected:
+        save_cursor()
         print(json.dumps({"verified":True,"offloaded":0,"deleted_rows":0,"reason":"no eligible inactive payloads"}));return
     now=datetime.now(timezone.utc);stamp=now.isoformat()
     entries=[];by_hash={}
@@ -119,5 +144,6 @@ def main():
                 assert row["observed_at"]!=e["observed_at"] or row["present"]==1,"Unexpected concurrent change"
     count_after=rows(MAIN,"SELECT COUNT(*) AS n FROM kufar_ads_live")[0]["n"]
     assert count_after>=count_before
+    save_cursor()
     print(json.dumps({"verified":True,"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"before_rows":count_before,"after_rows":count_after,"archive_db":ARCHIVE_NAME,"archive_created":created,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
 if __name__=="__main__":main()
