@@ -35,3 +35,20 @@ class ArchiveShardTests(unittest.TestCase):
                 self.assertEqual(decode_raw(json.dumps({"_radar_raw_ref":{"v":1,"archive":name,"sha256":digest}})),json.loads(value))
                 reader.assert_called_once_with(digest,name)
         for name in ("other","bir-raw-history-00","bir-raw-history-11"):self.assertFalse(valid_name(name))
+
+    def test_inventory_resolution_uses_same_api_for_old_and_new(self):
+        from radar.archive_shards import resolve_archive
+        from unittest.mock import MagicMock
+        from radar.archive_shards import inventory
+        rows=[db("bir-raw-history-01",100,FIRST_ID),db("bir-raw-history-02",200,"second")]
+        response=MagicMock()
+        response.json.return_value={"success":True,"result":rows,"result_info":{"total_pages":1}}
+        resolve_archive.cache_clear()
+        try:
+            with patch("httpx.Client") as client:
+                client.return_value.__enter__.return_value.get.return_value=response
+                self.assertEqual(resolve_archive("bir-raw-history-01"),FIRST_ID)
+                self.assertEqual(resolve_archive("bir-raw-history-02"),"second")
+                self.assertEqual(client.return_value.__enter__.return_value.get.call_count,2)
+                with self.assertRaises(RuntimeError):resolve_archive("bir-raw-history-03")
+        finally:resolve_archive.cache_clear()

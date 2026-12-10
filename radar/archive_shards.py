@@ -67,7 +67,6 @@ def provision(list_page,create,describe,initialize,batch_bytes):
 @lru_cache(maxsize=10)
 def resolve_archive(name):
     if not valid_name(name):raise ValueError("Invalid archive name")
-    if name==PREFIX+"01":return FIRST_ID
     import httpx
     from .config import settings
     url=f"https://api.cloudflare.com/client/v4/accounts/{settings.cf_account_id}/d1/database"
@@ -78,4 +77,5 @@ def resolve_archive(name):
             return response.json()
         matches=[d for d in inventory(page) if d["name"]==name]
     if len(matches)!=1:raise RuntimeError("Archive database not found")
+    if name==PREFIX+"01" and matches[0]["uuid"]!=FIRST_ID:raise RuntimeError("Legacy archive identity changed")
     return matches[0]["uuid"]
