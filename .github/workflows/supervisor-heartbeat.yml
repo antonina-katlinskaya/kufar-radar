@@ -1,0 +1,60 @@
+name: Supervisor verified heartbeat
+on:
+  workflow_run:
+    workflows: ["Radar", "Realt scheduled owner", "Storage watchdog"]
+    types: [completed]
+  schedule:
+    - cron: "12,42 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/supervisor-heartbeat.yml"]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: supervisor-heartbeat
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Publish only sanitized technical heartbeat
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json, os, subprocess, datetime, base64
+          repo=os.environ["GITHUB_REPOSITORY"]
+          assert repo=="antonina-katlinskaya/kufar-radar"
+          def gh(path, *args):
+              return json.loads(subprocess.check_output(["gh","api",path,*args],text=True))
+          checks={}
+          for file,step in [("radar.yml","Deliver owner-only technical faults independently of D1"),("realt-scheduled-owner.yml","Report migration success or a paused check to owner"),("storage-watchdog.yml",None)]:
+              try:
+                  runs=gh(f"repos/{repo}/actions/workflows/{file}/runs?status=completed&per_page=20")["workflow_runs"]
+                  runs=[r for r in runs if r["head_branch"]=="main" and r["event"]!="pull_request" and r["conclusion"] not in ("cancelled","skipped")]
+                  if not runs:
+                      checks[file]={"ok":False,"updated_at":None}
+                      continue
+                  r=runs[0]
+                  ok=r["conclusion"]=="success"
+                  if step:
+                      jobs=gh(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=50")["jobs"]
+                      ok=any(s["name"]==step and s["conclusion"]=="success" for j in jobs for s in j.get("steps",[]))
+                  checks[file]={"ok":ok,"updated_at":r["updated_at"]}
+              except Exception:
+                  checks[file]={"ok":False,"updated_at":None}
+          doc={"schema":1,"generated_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"checks":checks}
+          # Dedicated path in existing state branch, no source changes or private data.
+          path=f"repos/{repo}/contents/technical_monitor/public_heartbeat.json"
+          args=["--method","PUT","-f","branch=realt-state","-f","message=Update sanitized supervisor heartbeat","-f","content="+base64.b64encode(json.dumps(doc).encode()).decode()]
+          try:
+              old=gh(path+"?ref=realt-state")
+              args+=["-f","sha="+old["sha"]]
+          except subprocess.CalledProcessError:
+              pass
+          gh(path,*args)
+          print(json.dumps(doc))
+          PY
