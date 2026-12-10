@@ -133,7 +133,9 @@ def main():
         assert len(pointer.encode())<len(e["payload"].encode())
         pointers[e["ad_id"]]=(pointer,e)
         statements.append({"sql":"UPDATE kufar_ads_live SET raw_json=? WHERE ad_id=? AND present=0 AND raw_json=?","params":[pointer,e["ad_id"],e["payload"]]})
-    count_before=rows(MAIN,"SELECT COUNT(*) AS n FROM kufar_ads_live")[0]["n"]
+    # Full-table COUNT scans consume the shared free D1 read quota.
+    # Every affected identity is verified below; statements are UPDATE-only.
+    # Global row counts remain part of the independent full backup audit.
     changed=[];saved=0;size_after=None
     for e,res in zip(entries,batches(MAIN,statements)):
         m=res["meta"];assert m["changes"] in (0,1)
@@ -149,8 +151,8 @@ def main():
                 assert sha(by_hash[e["sha256"]].encode())==e["sha256"]
             else:
                 assert row["observed_at"]!=e["observed_at"] or row["present"]==1,"Unexpected concurrent change"
-    count_after=rows(MAIN,"SELECT COUNT(*) AS n FROM kufar_ads_live")[0]["n"]
-    assert count_after>=count_before
+    assert len(changed)<=len(entries)
+    assert len(set(changed))==len(changed)
     save_cursor()
-    print(json.dumps({"verified":True,"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"before_rows":count_before,"after_rows":count_after,"archive_db":ARCHIVE_NAME,"archive_created":created,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
+    print(json.dumps({"verified":True,"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"changed_identities_verified":len(changed),"global_count_check":"independent_backup_audit","archive_db":ARCHIVE_NAME,"archive_created":created,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
 if __name__=="__main__":main()
