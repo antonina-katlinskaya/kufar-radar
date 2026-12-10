@@ -19,12 +19,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install encryption and current SQLite restoration engine
         run: |
-          python -m pip install cryptography pysqlite3==0.6.0
+          python -m pip install cryptography pysqlite3==0.6.0 httpx
           python - <<'PY'
           import pysqlite3 as sqlite3
           db=sqlite3.connect(":memory:")
@@ -96,45 +99,50 @@ jobs:
               # Every pointer in the independently restored main database must
               # resolve to the exact original payload in the private archive.
               import urllib.request, urllib.error, re
+              from radar.archive_shards import valid_name, resolve_archive
               refs={}
               pointer_count=0
               for (value,) in db.execute("SELECT raw_json FROM kufar_ads_live"):
                   obj=json.loads(value)
                   if "_radar_raw_ref" not in obj:continue
                   ref=obj["_radar_raw_ref"]
-                  assert ref["v"]==1 and ref["archive"]=="bir-raw-history-01"
+                  assert ref["v"]==1 and valid_name(ref["archive"])
                   assert re.fullmatch(r"[a-f0-9]{64}",ref["sha256"])
                   assert re.fullmatch(r"[a-f0-9]{64}",ref["packet_sha256"])
                   assert re.fullmatch(r"bir-payload-\d{4}-\d{2}",ref["release"])
                   assert re.fullmatch(r"payload-\d{8}T\d{6}Z-[a-f0-9]{16}\.enc",ref["asset"])
-                  refs.setdefault(ref["sha256"],[]).append(obj)
+                  refs.setdefault((ref["archive"],ref["sha256"]),[]).append(obj)
                   pointer_count+=1
-              hashes=list(refs)
-              for i in range(0,len(hashes),40):
-                  group=hashes[i:i+40]
-                  url="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database/fdb1168b-6b59-4c78-8986-8b1b68c36929/query"
-                  body={"sql":"SELECT sha256,payload,payload_bytes FROM raw_payloads WHERE sha256 IN ("+",".join("?" for _ in group)+")","params":group}
-                  req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["CF_D1_API_TOKEN"]})
-                  try:
-                      with urllib.request.urlopen(req,timeout=60) as response:result=json.load(response)
-                  except urllib.error.HTTPError as e:raise RuntimeError("Archive read HTTP "+str(e.code)) from None
-                  assert result["success"] and result["result"][0]["success"]
-                  records=result["result"][0]["results"]
-                  assert len(records)==len(group)
-                  for row in records:
-                      payload=row["payload"].encode()
-                      assert len(payload)==row["payload_bytes"] and hashlib.sha256(payload).hexdigest()==row["sha256"]
-                      original=json.loads(payload)
-                      assert "_radar_raw_ref" not in original
-                      if original.get("_radar_raw_v")==1:
-                          restored=gzip.decompress(base64.b64decode(original["_radar_raw_gzip"],validate=True))
-                          assert hashlib.sha256(restored).hexdigest()==original["_radar_raw_sha256"]
-                          original=json.loads(restored)
-                      for pointer in refs[row["sha256"]]:
-                          assert original.get("category")==pointer.get("category")
-                          assert [x for x in (original.get("ad_parameters") or []) if isinstance(x,dict) and x.get("p") in ("category","year_built")]==(pointer.get("ad_parameters") or [])
+              archives=sorted({name for name,_ in refs})
+              for archive in archives:
+                  dbid=resolve_archive(archive)
+                  hashes=[h for name,h in refs if name==archive]
+                  for i in range(0,len(hashes),40):
+                      group=hashes[i:i+40]
+                      url="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database/"+dbid+"/query"
+                      body={"sql":"SELECT sha256,payload,payload_bytes FROM raw_payloads WHERE sha256 IN ("+",".join("?" for _ in group)+")","params":group}
+                      req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["CF_D1_API_TOKEN"]})
+                      try:
+                          with urllib.request.urlopen(req,timeout=60) as response:result=json.load(response)
+                      except urllib.error.HTTPError as e:raise RuntimeError("Archive read HTTP "+str(e.code)) from None
+                      assert result["success"] and result["result"][0]["success"]
+                      records=result["result"][0]["results"]
+                      assert len(records)==len(group)
+                      for row in records:
+                          payload=row["payload"].encode()
+                          assert len(payload)==row["payload_bytes"] and hashlib.sha256(payload).hexdigest()==row["sha256"]
+                          original=json.loads(payload)
+                          assert "_radar_raw_ref" not in original
+                          if original.get("_radar_raw_v")==1:
+                              restored=gzip.decompress(base64.b64decode(original["_radar_raw_gzip"],validate=True))
+                              assert hashlib.sha256(restored).hexdigest()==original["_radar_raw_sha256"]
+                              original=json.loads(restored)
+                          for pointer in refs[(archive,row["sha256"])]:
+                              assert original.get("category")==pointer.get("category")
+                              assert [x for x in (original.get("ad_parameters") or []) if isinstance(x,dict) and x.get("p") in ("category","year_built")]==(pointer.get("ad_parameters") or [])
               report["archive_pointers_verified"]=pointer_count
-              report["archive_unique_payloads_verified"]=len(hashes)
+              report["archive_unique_payloads_verified"]=len(refs)
+              report["archive_shards_verified"]=archives
               db.close()
           print(json.dumps(report,ensure_ascii=False))
           with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:

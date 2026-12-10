@@ -5,7 +5,6 @@ from notifications.radar_technical import api, send, daytime, REPO
 
 DATABASES = {
     "Bir History": "d8dd0219-8070-4f48-980d-312eba26209e",
-    "Bir отдельный архив": "fdb1168b-6b59-4c78-8986-8b1b68c36929",
     "Kufar/Bir violations": "43422bcb-fce7-4ddc-adc7-e9bf457f2837",
 }
 WORKFLOWS = {
@@ -20,6 +19,7 @@ RE_REPO = "antonina-katlinskaya/realt-collector"
 EXTERNAL_WORKFLOWS = {
     "Постоянный архив Kufar": (KU_REPO, "permanent-history.yml", 36),
     "Месячные данные Kufar": (KU_REPO, "monthly-history.yml", 36),
+    "Ёмкость Kufar": (KU_REPO, "capacity-audit.yml", 36),
     "Браузерная проверка Kufar": (KU_REPO, "live-period-performance.yml", 36),
     "Компактная история Realt": (RE_REPO, "compact-history.yml", 36),
     "Браузерная проверка Realt": (RE_REPO, "live-period-smoke.yml", 36),
@@ -33,14 +33,27 @@ def main():
     now = datetime.now(timezone.utc)
     report = {"database_bytes": {}, "workflow_success": {}, "production_writes": 0}
     problems = []
-    for label, dbid in DATABASES.items():
+    databases=dict(DATABASES)
+    try:
+        from radar.archive_shards import inventory, valid_name, FREE_DB_COUNT, RESERVED_SLOTS, ROLLOVER_BYTES
+        root=f'https://api.cloudflare.com/client/v4/accounts/{os.environ["CF_ACCOUNT_ID"]}/d1/database'
+        all_dbs=inventory(lambda page:api(root+f"?per_page=100&page={page}",token=os.environ["CF_D1_API_TOKEN"]))
+        shards=[d for d in all_dbs if valid_name(d["name"])]
+        if not shards:raise RuntimeError("Archive inventory empty")
+        databases.update({d["name"]:d["uuid"] for d in shards})
+        report["account_capacity"]={"databases":len(all_dbs),"free_slots":max(0,FREE_DB_COUNT-len(all_dbs)),"reserved_slots":RESERVED_SLOTS,"total_bytes":sum(int(d["file_size"]) for d in all_dbs),"archive_shards":len(shards)}
+        if len(all_dbs)>=FREE_DB_COUNT-RESERVED_SLOTS and all(int(d["file_size"])>=ROLLOVER_BYTES-2_000_000 for d in shards):
+            problems.append("Bir: архивы приближаются к лимиту, свободный резерв баз исчерпан; требуется новая бесплатная архитектура.")
+    except Exception:
+        problems.append("Bir: не удалось подтвердить список архивных баз и свободные места.")
+    for label, dbid in databases.items():
         try:
             url = f'https://api.cloudflare.com/client/v4/accounts/{os.environ["CF_ACCOUNT_ID"]}/d1/database/{dbid}'
             result = api(url, token=os.environ["CF_D1_API_TOKEN"])
             assert result["success"]
             size = int(result["result"]["file_size"])
             report["database_bytes"][label] = size
-            if size >= WARN_BYTES:
+            if size >= WARN_BYTES and not label.startswith("bir-raw-history-"):
                 level = "КРИТИЧНО" if size >= CRITICAL_BYTES else "Внимание"
                 problems.append(f"{level}: {label} — {size/1e6:.2f} из 500 МБ. Требуется расширение архитектуры хранения, не удаление истории.")
         except Exception:

@@ -2,22 +2,23 @@
 import os,json,hashlib,gzip,base64,subprocess,tempfile,urllib.request,urllib.error
 from datetime import datetime,timezone
 from pathlib import Path
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+from radar.archive_shards import provision
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MAIN="d8dd0219-8070-4f48-980d-312eba26209e"
-ARCHIVE="fdb1168b-6b59-4c78-8986-8b1b68c36929"
-ARCHIVE_NAME="bir-raw-history-01"
 TOKEN=os.environ["CF_D1_API_TOKEN"]
 ROOT="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database"
 REPO=os.environ["GITHUB_REPOSITORY"]
 def sha(value):return hashlib.sha256(value).hexdigest()
-def api(path,body=None):
+def api(path,body=None,full=False):
     req=urllib.request.Request(ROOT+path,data=None if body is None else json.dumps(body,ensure_ascii=False).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+TOKEN})
     try:
         with urllib.request.urlopen(req,timeout=90) as r:d=json.load(r)
     except urllib.error.HTTPError as e:raise RuntimeError("D1 HTTP "+str(e.code)) from None
     if not d.get("success"):raise RuntimeError("D1 rejected operation")
-    return d["result"]
+    return d if full else d["result"]
 def query(db,sql,params=()):
     r=api("/"+db+"/query",{"sql":sql,"params":list(params)})
     assert len(r)==1 and r[0]["success"]
@@ -51,9 +52,6 @@ def unpack(blob):
 def main():
     assert REPO=="antonina-katlinskaya/kufar-radar" and len(TOKEN)>=24
     limit=int(os.environ.get("OFFLOAD_LIMIT","100"));assert 1<=limit<=500
-    info=api("/"+ARCHIVE)
-    assert info["name"]==ARCHIVE_NAME
-    if info["file_size"]>440_000_000:raise RuntimeError("Archive shard capacity warning; no main data modified")
     selected=rows(MAIN,"SELECT ad_id,raw_json,observed_at FROM kufar_ads_live WHERE present=0 AND length(raw_json)>1024 AND instr(raw_json,?)=0 ORDER BY ad_id LIMIT ?",['"_radar_raw_ref"',limit])
     if not selected:
         print(json.dumps({"verified":True,"offloaded":0,"deleted_rows":0,"reason":"no eligible inactive payloads"}));return
@@ -64,6 +62,12 @@ def main():
         entries.append({"ad_id":row["ad_id"],"observed_at":row["observed_at"],"sha256":h,"payload":v,"projection":proj})
         if h in by_hash:assert by_hash[h]==v
         by_hash[h]=v
+    ARCHIVE_NAME,ARCHIVE,created=provision(
+        lambda page:api("?per_page=100&page="+str(page),full=True),
+        lambda name:api("",{"name":name},full=True),
+        lambda dbid:api("/"+dbid),
+        lambda dbid,schema:query(dbid,schema),
+        sum(len(v.encode("utf-8")) for v in by_hash.values()))
     inserts=[{"sql":"INSERT OR IGNORE INTO raw_payloads(sha256,payload,payload_bytes,created_at) VALUES(?,?,?,?)","params":[h,v,len(v.encode()),stamp]} for h,v in by_hash.items()]
     list(batches(ARCHIVE,inserts))
     hashes=list(by_hash)
@@ -115,5 +119,5 @@ def main():
                 assert row["observed_at"]!=e["observed_at"] or row["present"]==1,"Unexpected concurrent change"
     count_after=rows(MAIN,"SELECT COUNT(*) AS n FROM kufar_ads_live")[0]["n"]
     assert count_after>=count_before
-    print(json.dumps({"verified":True,"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"before_rows":count_before,"after_rows":count_after,"archive_db":ARCHIVE_NAME,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
+    print(json.dumps({"verified":True,"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"before_rows":count_before,"after_rows":count_after,"archive_db":ARCHIVE_NAME,"archive_created":created,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
 if __name__=="__main__":main()
