@@ -52,6 +52,12 @@ def unpack(blob):
 def main():
     assert REPO=="antonina-katlinskaya/kufar-radar" and len(TOKEN)>=24
     limit=int(os.environ.get("OFFLOAD_LIMIT","100"));assert 1<=limit<=500
+    # Increase only within the existing bounded 1100-row selection budget.
+    # No extra scheduled executions; stop on any failed readback or backup gate.
+    main_bytes=int(api("/"+MAIN)["file_size"])
+    if main_bytes>=470_000_000:
+        limit=max(limit,300)
+    print(json.dumps({"main_bytes_before":main_bytes,"effective_offload_limit":limit}))
     # Bound physical reads using the existing inactive/observed index, even when no candidates remain.
     # Advance only after successful verification; wrap on the next run at end of table.
     key="bir_cold_offload_cursor_v2"
