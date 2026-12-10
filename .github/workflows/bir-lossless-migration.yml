@@ -41,5 +41,5 @@ jobs:
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
-          MIGRATION_LIMIT: ${{ github.event_name == 'schedule' && '250' || '250' }}
+          MIGRATION_LIMIT: ${{ github.event_name == 'schedule' && '500' || '500' }}
         run: python .github/scripts/bir_lossless_migration.py
