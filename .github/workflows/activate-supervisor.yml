@@ -1,0 +1,28 @@
+name: Activate independent Cloudflare supervisor
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/activate-supervisor.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  activate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Activate timer and verify first cycle
+        run: |
+          python - <<'PY'
+          import json, time, urllib.request
+          url='https://radar-technical-supervisor.an-katlinskaya.workers.dev/health'
+          for i in range(12):
+              with urllib.request.urlopen(url,timeout=20) as r:
+                  d=json.load(r)
+              print(json.dumps(d,ensure_ascii=False))
+              if d.get('nextAlarm') and d.get('lastCheck'):
+                  break
+              time.sleep(5)
+          else:
+              raise SystemExit('Timer or first cycle not confirmed')
+          PY
