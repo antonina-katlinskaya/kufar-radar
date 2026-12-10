@@ -59,7 +59,14 @@ def main():
     cursor=json.loads(state[0]["value"]) if state else ["",0]
     selected=[]; scanned=0; next_cursor=cursor
     for _ in range(10):
-        page=query(MAIN,"SELECT rowid AS cursor_rowid,ad_id,raw_json,observed_at,present FROM kufar_ads_live INDEXED BY kufar_live_present_observed WHERE present=0 AND (observed_at,rowid)>(?,?) ORDER BY observed_at,rowid LIMIT ?",[*next_cursor,100])
+        # SQLite's tuple inequality rescans equal timestamps. Seek each range separately.
+        prefix="SELECT rowid AS cursor_rowid,ad_id,raw_json,observed_at,present FROM kufar_ads_live INDEXED BY kufar_live_present_observed WHERE present=0 AND "
+        page=query(MAIN,prefix+"observed_at=? AND rowid>? ORDER BY rowid LIMIT ?",[*next_cursor,100])
+        remaining=100-len(page["results"])
+        if remaining:
+            tail=query(MAIN,prefix+"observed_at>? ORDER BY observed_at,rowid LIMIT ?",[next_cursor[0],remaining])
+            page["results"].extend(tail["results"])
+            page["meta"]["rows_read"]+=tail["meta"]["rows_read"]
         assert page["meta"]["rows_read"]<=110, "Unexpected selection read amplification"
         scanned+=page["meta"]["rows_read"]
         if not page["results"]:
