@@ -15,8 +15,10 @@ def stamp(s):
 
 def due_at(now,hour,minute):
     local=now.astimezone(MINSK)
-    due=local.replace(hour=hour,minute=minute,second=0,microsecond=0)
-    if local<due+GRACE:due-=timedelta(days=1)
+    hourly=hour=="hourly"
+    due=local.replace(hour=local.hour if hourly else hour,minute=minute,second=0,microsecond=0)
+    # Only the last due slot matters; never replay a backlog of hourly writes.
+    while local<due+GRACE:due-=timedelta(hours=1) if hourly else timedelta(days=1)
     return due.astimezone(timezone.utc)
 
 def plan(now,runs,success,due,dependency=None,blocked=False):
@@ -48,6 +50,8 @@ def self_test():
     now=datetime(2026,12,10,10,tzinfo=timezone.utc)
     assert due_at(now,3,5)==datetime(2026,12,10,0,5,tzinfo=timezone.utc)
     assert due_at(datetime(2026,12,10,0,15,tzinfo=timezone.utc),3,5)==datetime(2026,12,9,0,5,tzinfo=timezone.utc)
+    assert due_at(now,'hourly',25)==datetime(2026,12,10,8,25,tzinfo=timezone.utc)
+    assert due_at(datetime(2026,12,10,10,10,tzinfo=timezone.utc),'hourly',25)==datetime(2026,12,10,9,25,tzinfo=timezone.utc)
     due=due_at(now,3,5)
     def run(status="completed",conclusion="success",t="2026-12-10T09:00:00Z"):
         return {"status":status,"conclusion":conclusion,"created_at":t,"updated_at":t}
@@ -59,7 +63,7 @@ def self_test():
     assert plan(now,[],None,due,blocked=True)=="collector_active"
     assert plan(now,[run(conclusion="failure",t="2026-12-10T09:45:00Z")],None,due)=="retry_cooldown"
     assert plan(now,[],run(),due,run(t="2026-12-10T09:30:00Z"))=="dispatch"
-    print("Recovery decision tests: 8 passed",flush=True)
+    print("Recovery decision tests: 10 passed",flush=True)
 
 def main():
     self_test()

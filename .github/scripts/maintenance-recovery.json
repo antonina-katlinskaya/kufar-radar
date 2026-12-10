@@ -28,15 +28,15 @@
     [
       "bir-lossless-migration.yml",
       "migrate",
-      4,
-      30,
+      "hourly",
+      25,
       "bir-backup-readback-audit.yml"
     ],
     [
       "bir-cold-offload.yml",
       "offload",
-      5,
-      0,
+      "hourly",
+      45,
       "bir-backup-readback-audit.yml"
     ],
     [
