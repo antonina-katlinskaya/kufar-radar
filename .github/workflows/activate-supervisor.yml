@@ -32,3 +32,5 @@ jobs:
           else:
               raise SystemExit('Timer or first cycle not confirmed')
           PY
+
+# Trigger one-time authorized end-to-end test 2026-12-10.
