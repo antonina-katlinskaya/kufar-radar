@@ -6,11 +6,12 @@ on:
     paths: [".github/workflows/storage-watchdog.yml","notifications/storage_watchdog.py"]
   schedule:
     - cron: "15 5 * * *"
+    - cron: "45 5 * * *"
 permissions:
-  contents: read
+  contents: write
   actions: read
 concurrency:
-  group: storage-watchdog
+  group: kufar-bir-radar
   cancel-in-progress: false
 jobs:
   check:
