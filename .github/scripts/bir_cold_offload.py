@@ -52,30 +52,30 @@ def unpack(blob):
 def main():
     assert REPO=="antonina-katlinskaya/kufar-radar" and len(TOKEN)>=24
     limit=int(os.environ.get("OFFLOAD_LIMIT","100"));assert 1<=limit<=500
-    # Bound physical reads using the primary-key index, even when no candidates remain.
+    # Bound physical reads using the existing inactive/observed index, even when no candidates remain.
     # Advance only after successful verification; wrap on the next run at end of table.
-    key="bir_cold_offload_cursor_v1"
+    key="bir_cold_offload_cursor_v2"
     state=rows(MAIN,"SELECT value FROM service_state WHERE key=?",[key])
-    cursor=state[0]["value"] if state else ""
+    cursor=json.loads(state[0]["value"]) if state else ["",0]
     selected=[]; scanned=0; next_cursor=cursor
     for _ in range(10):
-        page=query(MAIN,"SELECT ad_id,raw_json,observed_at,present FROM kufar_ads_live WHERE ad_id>? ORDER BY ad_id LIMIT ?",[next_cursor,100])
+        page=query(MAIN,"SELECT rowid AS cursor_rowid,ad_id,raw_json,observed_at,present FROM kufar_ads_live INDEXED BY kufar_live_present_observed WHERE present=0 AND (observed_at,rowid)>(?,?) ORDER BY observed_at,rowid LIMIT ?",[*next_cursor,100])
         assert page["meta"]["rows_read"]<=110, "Unexpected selection read amplification"
         scanned+=page["meta"]["rows_read"]
         if not page["results"]:
-            next_cursor=""
+            next_cursor=["",0]
             break
         for row in page["results"]:
-            next_cursor=row["ad_id"]
+            next_cursor=[row["observed_at"],row["cursor_rowid"]]
             if row["present"]==0 and len(row["raw_json"])>1024 and '"_radar_raw_ref"' not in row["raw_json"]:
                 selected.append(row)
                 if len(selected)==limit:break
         if len(selected)==limit:break
         if len(page["results"])<100:
-            next_cursor=""
+            next_cursor=["",0]
             break
     def save_cursor():
-        query(MAIN,"INSERT INTO service_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[key,next_cursor,datetime.now(timezone.utc).isoformat()])
+        query(MAIN,"INSERT INTO service_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[key,json.dumps(next_cursor),datetime.now(timezone.utc).isoformat()])
     print(json.dumps({"selection_rows_read":scanned,"selected":len(selected),"selection_read_cap":1100}))
     if not selected:
         save_cursor()
