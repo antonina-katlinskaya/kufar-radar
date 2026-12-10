@@ -1,0 +1,38 @@
+name: Technical Telegram delivery test
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/technical-delivery-test.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: technical-delivery-test
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test existing technical incident classification
+        run: python -m unittest discover -s tests -p 'test_radar_technical.py' -v
+      - name: Send one explicitly marked test to verified owner only
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os
+          from datetime import datetime, timezone
+          from notifications.radar_technical import send, daytime, REPO
+          assert os.environ['GITHUB_REPOSITORY']==REPO
+          assert os.environ['GITHUB_REF']=='refs/heads/main'
+          if not daytime(datetime.now(timezone.utc)):
+              raise SystemExit('Quiet hours: delivery test not performed')
+          receipt=send('🧪 ТЕСТ технических уведомлений Kufar / Bir / Realt. Имитация сбоя, не реальная авария. Сборщики и история не изменены. Проверка канала связи только для владельца.')
+          assert receipt.get('message_id'), 'Missing Telegram receipt'
+          print('DELIVERY_CONFIRMED')
+          PY
