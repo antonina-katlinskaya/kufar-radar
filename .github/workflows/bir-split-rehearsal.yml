@@ -412,6 +412,67 @@ jobs:
                   index_results.append({"group":group,"queries":len(args_list),"before_steps":before[1],"after_steps":after[1],"before_plan":before[2],"after_plan":after[2],"additional_bytes":size_after-size_before})
                   conn.close()
               report["scan_index_comparison"]=index_results
+              # Synthetic crash/retry model: atomic per-ad bundle plus durable outbox.
+              # Separate disposable databases; no production bindings or network.
+              import itertools
+              crash_results=[]
+              transitions=[("appeared",1,100,"House A"),("field_changed",1,110,"House A"),("disappeared",0,110,"House A"),("returned",1,110,"House A"),("field_changed",1,110,"House B")]
+              for crash_at in ("before_event","before_outbox","after_source_commit","after_target_commit","none"):
+                  src=sqlite3.connect(":memory:")
+                  dst=sqlite3.connect(":memory:")
+                  src.executescript("CREATE TABLE ads(id TEXT PRIMARY KEY,present INTEGER,price INTEGER,house TEXT); CREATE TABLE events(op TEXT PRIMARY KEY,kind TEXT,present INTEGER,price INTEGER,house TEXT); CREATE TABLE outbox(op TEXT PRIMARY KEY,done INTEGER DEFAULT 0);")
+                  dst.executescript("CREATE TABLE applied(op TEXT PRIMARY KEY); CREATE TABLE projection(id TEXT PRIMARY KEY,present INTEGER,price INTEGER,house TEXT);")
+                  for i,(kind,present,price,house) in enumerate(transitions):
+                      op=str(i)
+                      def source_write(fault):
+                          with src:
+                              if src.execute("SELECT 1 FROM events WHERE op=?",(op,)).fetchone():return
+                              src.execute("INSERT INTO ads VALUES('a',?,?,?) ON CONFLICT(id) DO UPDATE SET present=excluded.present,price=excluded.price,house=excluded.house",(present,price,house))
+                              if fault=="before_event":raise RuntimeError("injected")
+                              src.execute("INSERT INTO events VALUES(?,?,?,?,?)",(op,kind,present,price,house))
+                              if fault=="before_outbox":raise RuntimeError("injected")
+                              src.execute("INSERT INTO outbox(op) VALUES(?)",(op,))
+                      def deliver(fault):
+                          for (pending,) in src.execute("SELECT op FROM outbox WHERE done=0 ORDER BY CAST(op AS INTEGER)").fetchall():
+                              payload=src.execute("SELECT present,price,house FROM events WHERE op=?",(pending,)).fetchone()
+                              with dst:
+                                  if dst.execute("INSERT OR IGNORE INTO applied VALUES(?)",(pending,)).rowcount:
+                                      dst.execute("INSERT INTO projection VALUES('a',?,?,?) ON CONFLICT(id) DO UPDATE SET present=excluded.present,price=excluded.price,house=excluded.house",payload)
+                              if fault=="after_target_commit":raise RuntimeError("injected")
+                              with src:src.execute("UPDATE outbox SET done=1 WHERE op=?",(pending,))
+                      try:
+                          source_write(crash_at)
+                          if crash_at=="after_source_commit":raise RuntimeError("injected")
+                          deliver(crash_at)
+                      except RuntimeError:
+                          if crash_at in ("before_event","before_outbox"):
+                              assert src.execute("SELECT COUNT(*) FROM events WHERE op=?",(op,)).fetchone()[0]==0
+                              assert src.execute("SELECT COUNT(*) FROM outbox WHERE op=?",(op,)).fetchone()[0]==0
+                              assert src.execute("SELECT present,price,house FROM ads").fetchone()==(tuple(transitions[i-1][1:]) if i else None)
+                          source_write("none")
+                          deliver("none")
+                      source_write("none");deliver("none")
+                      assert src.execute("SELECT present,price,house FROM ads").fetchone()==dst.execute("SELECT present,price,house FROM projection").fetchone()==(present,price,house)
+                      assert src.execute("SELECT COUNT(*) FROM events").fetchone()[0]==i+1
+                      assert dst.execute("SELECT COUNT(*) FROM applied").fetchone()[0]==i+1
+                      assert src.execute("SELECT COUNT(*) FROM outbox WHERE done=0").fetchone()[0]==0
+                  assert src.execute("SELECT kind,present,price,house FROM events ORDER BY CAST(op AS INTEGER)").fetchall()==transitions
+                  crash_results.append({"fault":crash_at,"transitions":len(transitions),"verified":True})
+                  src.close();dst.close()
+              # Model the existing fixed 35-statement boundary versus whole-ad bundles.
+              bundles=[[(i,j) for j in range(1+i%5)] for i in range(100)]
+              flat=list(itertools.chain.from_iterable(bundles))
+              old=[flat[i:i+35] for i in range(0,len(flat),35)]
+              new=[];batch=[]
+              for bundle in bundles:
+                  if len(batch)+len(bundle)>35:new.append(batch);batch=[]
+                  batch.extend(bundle)
+              if batch:new.append(batch)
+              def split_count(batches):
+                  return sum(sum(any(x[0]==i for x in batch) for batch in batches)>1 for i in range(len(bundles)))
+              assert split_count(new)==0
+              assert list(itertools.chain.from_iterable(new))==flat
+              report["crash_recovery_model"]={"scenarios":crash_results,"old_split_bundles":split_count(old),"new_split_bundles":split_count(new),"old_batches":len(old),"new_batches":len(new),"synthetic_only":True}
               report["schema_dependencies"]=[{"type":t,"name":n,"table":tbl,"sql":sql} for t,n,tbl,sql in db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE type IN ('view','trigger')")]
               report["foreign_keys"]={n:list(db.execute("PRAGMA foreign_key_list("+q(n)+")")) for n in names}
               db.close()
