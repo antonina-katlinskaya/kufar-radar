@@ -300,10 +300,44 @@ jobs:
                   for i in range(0,len(objects),75):
                       part=objects[i:i+75]
                       linked.extend(conns["bridge"].execute("SELECT ad_id FROM kufar_match_proposals INDEXED BY kufar_proposals_bir WHERE proposed_bir_id IN ("+",".join("?" for _ in part)+")",part).fetchall())
-                  candidates=len(set(ev+props+linked))
-                  daily.append({"hour":upper,"event_rows":len(ev),"proposal_rows":len(props),"bir_event_rows":len(be),"linked_rows":len(linked),"candidate_ids":candidates,"discovery_returned_rows":len(ev)+len(props)+len(be)+len(linked)})
+                  candidate_set={x[0] for x in ev+props+linked}
+                  candidates=len(candidate_set)
+                  # Replay the full filtered lookup pipeline using existing key indexes.
+                  metrics={}
+                  def read_keys(group,table,key,keys,condition="",params=(),index=None):
+                      rows=[]
+                      keys=list(keys)
+                      m=metrics.setdefault(table,{"keys":0,"queries":0,"returned":0,"vm_steps":0})
+                      for i in range(0,len(keys),75):
+                          part=keys[i:i+75]
+                          query="SELECT * FROM "+q(table)+(" INDEXED BY "+q(index) if index else "")+" WHERE "+key+" IN ("+",".join("?" for _ in part)+")"+condition
+                          conn=conns[group]
+                          ticks=[0]
+                          def progress():
+                              ticks[0]+=1
+                              return 0
+                          conn.set_progress_handler(progress,1)
+                          try: batch=conn.execute(query,(*part,*params)).fetchall()
+                          finally: conn.set_progress_handler(None,0)
+                          rows.extend(batch)
+                          m["keys"]+=len(part)
+                          m["queries"]+=1
+                          m["returned"]+=len(batch)
+                          m["vm_steps"]+=ticks[0]
+                      return rows
+                  pcols=[x[1] for x in conns["bridge"].execute("PRAGMA table_info(kufar_match_proposals)")]
+                  p=read_keys("bridge","kufar_match_proposals","ad_id",candidate_set," AND level='ADDRESS_UNIQUE'",index="kufar_proposals_level_ad")
+                  bcols=[x[1] for x in conns["bir"].execute("PRAGMA table_info(bir_objects)")]
+                  b=read_keys("bir","bir_objects","id",{x[pcols.index("proposed_bir_id")] for x in p if x[pcols.index("proposed_bir_id")] is not None}," AND present=1 AND json_extract(detail_json,'$.Rassrochka10_cena')>0 AND json_extract(detail_json,'$.status')='Свободен' AND julianday(?)-julianday(detail_fetched_at)<1.0",(upper,), "sqlite_autoindex_bir_objects_1")
+                  valid_b={x[bcols.index("id")] for x in b}
+                  acols=[x[1] for x in conns["ads"].execute("PRAGMA table_info(kufar_ads_live)")]
+                  ads=read_keys("ads","kufar_ads_live","ad_id",{x[pcols.index("ad_id")] for x in p if x[pcols.index("proposed_bir_id")] in valid_b}," AND present=1 AND price_eur>0 AND julianday(?)-julianday(observed_at)<2.0/24",(upper,), "sqlite_autoindex_kufar_ads_live_1")
+                  eligible={x[acols.index("ad_id")] for x in ads}
+                  read_keys("bridge","kufar_reference_snapshot","ad_id",eligible)
+                  read_keys("bridge","kufar_price_alert_state","ad_id",eligible)
+                  daily.append({"lookup_metrics":metrics,"lookup_returned":sum(x["returned"] for x in metrics.values()),"lookup_keys":sum(x["keys"] for x in metrics.values()),"lookup_queries":sum(x["queries"] for x in metrics.values()),"hour":upper,"event_rows":len(ev),"proposal_rows":len(props),"bir_event_rows":len(be),"linked_rows":len(linked),"candidate_ids":candidates,"discovery_returned_rows":len(ev)+len(props)+len(be)+len(linked)})
               for conn in conns.values():conn.close()
-              report["daily_candidate_replay"]={"windows":daily,"total_discovery_rows":sum(x["discovery_returned_rows"] for x in daily),"total_candidates":sum(x["candidate_ids"] for x in daily),"limitation":"Current proposal state only; not historical snapshots or D1 billed reads"}
+              report["daily_candidate_replay"]={"windows":daily,"total_discovery_rows":sum(x["discovery_returned_rows"] for x in daily),"total_candidates":sum(x["candidate_ids"] for x in daily),"total_lookup_returned":sum(x["lookup_returned"] for x in daily),"total_lookup_keys":sum(x["lookup_keys"] for x in daily),"total_lookup_queries":sum(x["lookup_queries"] for x in daily),"total_returned_all_stages":sum(x["lookup_returned"]+x["discovery_returned_rows"] for x in daily),"limitation":"Current proposal state only; not historical snapshots or D1 billed reads"}
               report["schema_dependencies"]=[{"type":t,"name":n,"table":tbl,"sql":sql} for t,n,tbl,sql in db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE type IN ('view','trigger')")]
               report["foreign_keys"]={n:list(db.execute("PRAGMA foreign_key_list("+q(n)+")")) for n in names}
               db.close()
