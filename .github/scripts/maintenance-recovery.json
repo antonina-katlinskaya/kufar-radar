@@ -26,24 +26,14 @@
       "bir-backup.yml"
     ],
     [
-      "bir-lossless-migration.yml",
-      "migrate",
-      "hourly",
-      25,
-      "bir-backup-readback-audit.yml"
-    ],
-    [
-      "bir-cold-offload.yml",
-      "offload",
-      "hourly",
-      45,
-      "bir-backup-readback-audit.yml"
-    ],
-    [
       "storage-watchdog.yml",
       "check",
       8,
       15
     ]
+  ],
+  "paused_targets": [
+    "bir-lossless-migration.yml",
+    "bir-cold-offload.yml"
   ]
 }
