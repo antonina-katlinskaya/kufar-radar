@@ -1,0 +1,112 @@
+name: Bir isolated split rehearsal
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/bir-split-rehearsal.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bir-isolated-split-rehearsal
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install encryption and current SQLite restoration engine
+        run: |
+          python -m pip install cryptography pysqlite3==0.6.0 httpx
+          python - <<'PY'
+          import pysqlite3 as sqlite3
+          db=sqlite3.connect(":memory:")
+          assert db.execute("SELECT unistr('\\0041')").fetchone()[0]=="A"
+          print("SQLite restore engine:",sqlite3.sqlite_version)
+          PY
+      - name: Download stored encrypted backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -eu
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" -w bir-encrypted-backup -s success -L 1 --json databaseId --jq '.[0].databaseId')
+          fi
+          [ -n "$RUN_ID" ]
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+      - name: Verify and measure isolated restored SQLite database
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os,gzip,hashlib,json,tempfile
+          import pysqlite3 as sqlite3
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          raw=Path("backup/bir-backup.enc").read_bytes()
+          assert raw[:4]==b"BIR1"
+          key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+          dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"bir-backup-v1"))
+          def q(s):return '"'+s.replace('"','""')+'"'
+          with tempfile.TemporaryDirectory() as tmp:
+              db=sqlite3.connect(str(Path(tmp)/"restored.sqlite"))
+              db.executescript(dump.decode("utf-8"))
+              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+              names=[r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+              for name in ("bir_objects","bir_events","bir_scans","kufar_ads_live","kufar_bridge_events"):
+                  assert name in names and db.execute("SELECT COUNT(*) FROM "+q(name)).fetchone()[0]>0
+              report={"verified":True,"encrypted_bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"dump_bytes":len(dump),"sqlite_file_bytes":db.execute("PRAGMA page_count").fetchone()[0]*db.execute("PRAGMA page_size").fetchone()[0],"free_pages":db.execute("PRAGMA freelist_count").fetchone()[0],"production_writes":0,"tables":[]}
+              try:
+                  report["page_bytes_by_table_or_index"]=[{"name":n,"bytes":b} for n,b in db.execute("SELECT name,SUM(pgsize) FROM dbstat GROUP BY name ORDER BY SUM(pgsize) DESC")]
+              except sqlite3.Error:
+                  report["page_bytes_by_table_or_index"]="dbstat unavailable"
+              for name in names:
+                  row_count=db.execute("SELECT COUNT(*) FROM "+q(name)).fetchone()[0]
+                  cols=[{"name":r[1],"type":r[2]} for r in db.execute("PRAGMA table_info("+q(name)+")")]
+                  sizes=[]
+                  for col in cols:
+                      c=col["name"]
+                      if any(s in c.lower() for s in ("json","payload","raw","old_value","new_value")):
+                          n,total,largest=db.execute("SELECT COUNT("+q(c)+"),COALESCE(SUM(length(CAST("+q(c)+" AS BLOB))),0),COALESCE(MAX(length(CAST("+q(c)+" AS BLOB))),0) FROM "+q(name)).fetchone()
+                          sizes.append({"column":c,"non_null":n,"bytes":total,"largest":largest})
+                  report["tables"].append({"name":name,"rows":row_count,"columns":cols,"payload_sizes":sizes})
+              groups={"bir":[n for n in names if n.startswith("bir_")],"bridge":[n for n in names if n.startswith("kufar_")],"shared":[n for n in names if not n.startswith(("bir_","kufar_"))]}
+              assert sorted(sum(groups.values(),[]))==sorted(names)
+              def digest(conn,name):
+                  cols=[r[1] for r in conn.execute("PRAGMA table_info("+q(name)+")")]
+                  order=",".join(q(c) for c in cols)
+                  h=hashlib.sha256()
+                  count=0
+                  for row in conn.execute("SELECT * FROM "+q(name)+" ORDER BY "+order):
+                      b=repr(row).encode("utf-8")
+                      h.update(len(b).to_bytes(8,"big"));h.update(b);count+=1
+                  return count,h.hexdigest()
+              report["split"]={}
+              for group,keep in groups.items():
+                  dest=sqlite3.connect(str(Path(tmp)/(group+".sqlite")))
+                  for name in keep:
+                      ddl=db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",(name,)).fetchone()[0]
+                      dest.execute(ddl)
+                      cols=[r[1] for r in db.execute("PRAGMA table_info("+q(name)+")")]
+                      dest.executemany("INSERT INTO "+q(name)+" VALUES("+",".join("?" for _ in cols)+")",db.execute("SELECT * FROM "+q(name)))
+                      assert digest(db,name)==digest(dest,name),name
+                      for (ddl,) in db.execute("SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name=? AND sql IS NOT NULL",(name,)):
+                          dest.execute(ddl)
+                  dest.commit()
+                  assert dest.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+                  report["split"][group]={"tables":keep,"bytes":dest.execute("PRAGMA page_count").fetchone()[0]*dest.execute("PRAGMA page_size").fetchone()[0],"all_rows_hash_verified":True}
+                  dest.close()
+              report["schema_dependencies"]=[{"type":t,"name":n,"table":tbl,"sql":sql} for t,n,tbl,sql in db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE type IN ('view','trigger')")]
+              report["foreign_keys"]={n:list(db.execute("PRAGMA foreign_key_list("+q(n)+")")) for n in names}
+              db.close()
+          print(json.dumps(report,ensure_ascii=False))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("### Isolated split rehearsal (no Cloudflare requests)\n\n"+json.dumps(report,indent=2)+"\n")
+          PY
