@@ -105,6 +105,25 @@ jobs:
                   assert dest.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
                   report["split"][group]={"tables":keep,"bytes":dest.execute("PRAGMA page_count").fetchone()[0]*dest.execute("PRAGMA page_size").fetchone()[0],"all_rows_hash_verified":True}
                   dest.close()
+              # Local SQLite ATTACH is a rehearsal only, not a D1 capability.
+              for group in ("bir","ads","bridge","shared"):
+                  db.execute("ATTACH DATABASE ? AS "+group,(str(Path(tmp)/(group+".sqlite")),))
+              views=[(n,sql) for n,sql in db.execute("SELECT name,sql FROM main.sqlite_schema WHERE type='view' ORDER BY name")]
+              # Rebuild explicitly qualified temporary views to ensure no accidental main-table reads.
+              import re
+              for name,ddl in sorted(views,key=lambda x:x[0]!="bir_current_residential"):
+                  body=re.split(r"\\bAS\\b",ddl,maxsplit=1,flags=re.I)[1]
+                  for group,keep in groups.items():
+                      for table in keep:
+                          body=re.sub(r"(?<![\\w.])"+re.escape(table)+r"(?![\\w])",group+"."+table,body)
+                  body=re.sub(r"\\bbir_current_residential\\b","temp.split_bir_current_residential",body)
+                  db.execute("CREATE TEMP VIEW "+q("split_"+name)+" AS "+body)
+              report["view_equivalence"]={}
+              for name,_ in views:
+                  original=digest(db,name)
+                  copied=digest(db,"split_"+name)
+                  assert original==copied,name
+                  report["view_equivalence"][name]={"rows":original[0],"verified":True}
               report["schema_dependencies"]=[{"type":t,"name":n,"table":tbl,"sql":sql} for t,n,tbl,sql in db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE type IN ('view','trigger')")]
               report["foreign_keys"]={n:list(db.execute("PRAGMA foreign_key_list("+q(n)+")")) for n in names}
               db.close()
