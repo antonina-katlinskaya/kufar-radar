@@ -480,3 +480,42 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
               f.write("### Isolated split rehearsal (no Cloudflare requests)\n\n"+json.dumps(report,indent=2)+"\n")
           PY
+
+      - name: Test actual worker batching function and isolated replacement
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          import vm from 'node:vm';
+          const source=fs.readFileSync('cloudflare-bridge/worker.mjs','utf8');
+          const match=source.match(/^async function batches\(db,statements\).*$/m);
+          assert.ok(match,'worker batching function changed');
+          const old=vm.runInNewContext('('+match[0]+')');
+          // Exercise the real function against a recording D1 batch adapter.
+          const bundles=Array.from({length:100},(_,id)=>Array.from({length:1+id%5},(_,j)=>({id,j})));
+          const flat=bundles.flat();
+          const original=[],replacement=[];
+          await old({batch:async x=>original.push(x)},flat);
+          async function grouped(db,bundles){
+            let batch=[];
+            for(const group of bundles){
+              if(group.length>35)throw Error('oversize atomic group');
+              if(batch.length+group.length>35){await db.batch(batch);batch=[];}
+              batch.push(...group);
+            }
+            if(batch.length)await db.batch(batch);
+          }
+          await grouped({batch:async x=>replacement.push(x)},bundles);
+          const split=xs=>bundles.filter(g=>xs.filter(b=>b.some(x=>x.id===g[0].id)).length>1).length;
+          assert.equal(split(replacement),0);
+          assert.deepEqual(replacement.flat(),flat);
+          assert.ok(replacement.every(b=>b.length<=35));
+          let rejected=false;
+          try{await grouped({batch:async()=>{throw Error('unexpected write')}},[Array(36).fill({})]);}catch(e){rejected=e.message==='oversize atomic group';}
+          assert.ok(rejected);
+          // Inventory real write sites; fail closed if expected call sites change.
+          const calls=source.split('\n').map((line,i)=>({line:i+1,text:line})).filter(x=>x.text.includes('await batches(db,writes)'));
+          assert.equal(calls.length,2);
+          const sites=source.split('\n').map((line,i)=>({line:i+1,text:line})).filter(x=>x.text.includes('writes.push('));
+          console.log(JSON.stringify({actual_worker_batch_function:true,original_split:split(original),replacement_split:split(replacement),original_batches:original.length,replacement_batches:replacement.length,oversize_rejected:rejected,call_sites:calls.map(x=>x.line),write_sites:sites.map(x=>x.line),full_worker_execution:false,production_writes:0}));
+          JS
