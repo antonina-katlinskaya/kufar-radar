@@ -216,12 +216,30 @@ jobs:
                   for group,tables in needed.items():
                       for table in tables:
                           optimized.execute(conns[group].execute("SELECT sql FROM sqlite_schema WHERE name=?",(table,)).fetchone()[0])
+                  plans={}
                   def fetch(group,table,key,keys,condition="",params=()):
                       output=[]
                       keys=list(keys)
                       for i in range(0,len(keys),75):
                           part=keys[i:i+75]
-                          output.extend(conns[group].execute("SELECT * FROM "+q(table)+" WHERE "+key+" IN ("+",".join("?" for _ in part)+")"+condition,(*part,*params)).fetchall())
+                          query="SELECT * FROM "+q(table)+" WHERE "+key+" IN ("+",".join("?" for _ in part)+")"+condition
+                          conn=conns[group]
+                          plan=[x[3] for x in conn.execute("EXPLAIN QUERY PLAN "+query,(*part,*params))]
+                          entry=plans.setdefault(table,{"queries":0,"lookup_keys":0,"vm_steps":0,"plans":[]})
+                          entry["queries"]+=1
+                          entry["lookup_keys"]+=len(part)
+                          for p in plan:
+                              if p not in entry["plans"]:entry["plans"].append(p)
+                          ticks=[0]
+                          def progress():
+                              ticks[0]+=1
+                              return 0
+                          conn.set_progress_handler(progress,1)
+                          try:
+                              output.extend(conn.execute(query,(*part,*params)).fetchall())
+                          finally:
+                              conn.set_progress_handler(None,0)
+                          entry["vm_steps"]+=ticks[0]
                       if output:optimized.executemany("INSERT INTO "+q(table)+" VALUES("+",".join("?" for _ in output[0])+")",output)
                       return len(output)
                   counts={}
@@ -237,6 +255,7 @@ jobs:
                   optimized.executemany("INSERT INTO rehearsal_ids VALUES(?)",[(x,) for x in eligible])
                   assert sorted(map(repr,original))==sorted(map(repr,optimized.execute(independent,(clock,clock)).fetchall())),hours
                   report.setdefault("optimized_alert_reads",[]).append({"hours":hours,"rows_transferred":counts,"total":sum(counts.values()),"baseline":sum(transferred.values()),"verified":True})
+                  report.setdefault("optimized_query_plans",[]).append({"hours":hours,"tables":plans,"lookup_keys":sum(p["lookup_keys"] for p in plans.values()),"queries":sum(p["queries"] for p in plans.values()),"full_scan_tables":[t for t,p in plans.items() if any(x.startswith("SCAN ") for x in p["plans"])]})
                   optimized.close()
                   local.close()
                   for conn in conns.values():conn.close()
