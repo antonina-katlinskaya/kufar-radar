@@ -338,6 +338,33 @@ jobs:
                   daily.append({"lookup_metrics":metrics,"lookup_returned":sum(x["returned"] for x in metrics.values()),"lookup_keys":sum(x["keys"] for x in metrics.values()),"lookup_queries":sum(x["queries"] for x in metrics.values()),"hour":upper,"event_rows":len(ev),"proposal_rows":len(props),"bir_event_rows":len(be),"linked_rows":len(linked),"candidate_ids":candidates,"discovery_returned_rows":len(ev)+len(props)+len(be)+len(linked)})
               for conn in conns.values():conn.close()
               report["daily_candidate_replay"]={"windows":daily,"total_discovery_rows":sum(x["discovery_returned_rows"] for x in daily),"total_candidates":sum(x["candidate_ids"] for x in daily),"total_lookup_returned":sum(x["lookup_returned"] for x in daily),"total_lookup_keys":sum(x["lookup_keys"] for x in daily),"total_lookup_queries":sum(x["lookup_queries"] for x in daily),"total_returned_all_stages":sum(x["lookup_returned"]+x["discovery_returned_rows"] for x in daily),"limitation":"Current proposal state only; not historical snapshots or D1 billed reads"}
+              # Independent read paths used by snapshot consumers and bridge scheduler.
+              conns={g:sqlite3.connect(str(Path(tmp)/(g+".sqlite"))) for g in groups}
+              consumer_checks=[]
+              def compare_read(group,sql,args=()):
+                  expected=db.execute(sql,args).fetchall()
+                  actual=conns[group].execute(sql,args).fetchall()
+                  assert sorted(map(repr,expected))==sorted(map(repr,actual)),sql
+                  consumer_checks.append({"group":group,"sql":sql,"rows":len(actual),"plan":[x[3] for x in conns[group].execute("EXPLAIN QUERY PLAN "+sql,args)]})
+              compare_read("bir","SELECT status,error FROM bir_scans ORDER BY checked_at DESC LIMIT 1")
+              compare_read("bir","SELECT id,house,listing_json,detail_json,detail_fetched_at FROM bir_objects WHERE present=1")
+              profiles=[x[0] for x in db.execute("SELECT DISTINCT profile_id FROM main.kufar_bridge_state")]
+              for profile in profiles:
+                  compare_read("bridge","SELECT cursor,last_cycle_at,last_success_at FROM kufar_bridge_state WHERE profile_id=?",(profile,))
+                  compare_read("bridge","SELECT status,error FROM kufar_import_scans WHERE profile_id=? ORDER BY observed_at DESC LIMIT 1",(profile,))
+                  compare_read("ads","SELECT ad_id,profile_id,area,list_time,price_eur,price_byn,url,raw_json FROM kufar_ads_live WHERE profile_id=? AND present=1",(profile,))
+              scheduler_sql="SELECT p.profile_id,s.last_success_at FROM kufar_profiles p LEFT JOIN kufar_bridge_state s ON s.profile_id=p.profile_id WHERE p.enabled=1 AND p.source='v7_census' ORDER BY p.profile_id"
+              compare_read("bridge",scheduler_sql)
+              # Check sequence high-water marks without exposing records.
+              sequence_checks=[]
+              if db.execute("SELECT 1 FROM main.sqlite_schema WHERE name='sqlite_sequence'").fetchone():
+                  for name,seq in db.execute("SELECT name,seq FROM main.sqlite_sequence"):
+                      group=next(g for g,ts in groups.items() if name in ts)
+                      actual=conns[group].execute("SELECT seq FROM sqlite_sequence WHERE name=?",(name,)).fetchone()
+                      sequence_checks.append({"table":name,"source":seq,"copy":actual[0] if actual else None,"equal":actual is not None and actual[0]==seq})
+              for conn in conns.values():conn.close()
+              report["consumer_read_checks"]={"checks":consumer_checks,"profiles":len(profiles),"verified":True}
+              report["sequence_checks"]=sequence_checks
               report["schema_dependencies"]=[{"type":t,"name":n,"table":tbl,"sql":sql} for t,n,tbl,sql in db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE type IN ('view','trigger')")]
               report["foreign_keys"]={n:list(db.execute("PRAGMA foreign_key_list("+q(n)+")")) for n in names}
               db.close()
