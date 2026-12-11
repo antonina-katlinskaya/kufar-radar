@@ -581,3 +581,63 @@ jobs:
             console.log(JSON.stringify({experiment20:method,ads:live.size,events:events.length,batches,retry_verified:true,adapter_only:true,production_writes:0}));
           }
           JS
+
+      - name: Exercise actual profile transitions on isolated worker copy
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          let code=fs.readFileSync('cloudflare-bridge/worker.mjs','utf8');
+          const old=code;
+          code=code.replace(/^async function batches\(db,statements\).*$/m,`async function batches(db,statements){
+            const groups=[];let group=[];
+            for(const st of statements){
+              const id=st.sql.startsWith('INSERT INTO kufar_bridge_events')?st.args[0]:st.args.at(-1);
+              if(group.length && !st.sql.startsWith('INSERT INTO kufar_bridge_events') && id!==group.id){groups.push(group);group=[];}
+              group.id=id;group.push(st);
+            }
+            if(group.length)groups.push(group);
+            if(groups.some(g=>g.length>35))throw Error('oversize group');
+            let batch=[];for(const g of groups){if(batch.length+g.length>35){await db.batch(batch);batch=[];}batch.push(...g);}
+            if(batch.length)await db.batch(batch);
+          }`);
+          assert.notEqual(code,old);
+          code=code.replace('const KUFAR_PAUSE_MS=2000','const KUFAR_PAUSE_MS=0')+'\nexport {scanProfile};';
+          const worker=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+          const make=(price,address)=>Array.from({length:20},(_,i)=>({ad_id:i+1,account_id:7,company_ad:true,subject:'Минск Мир',calculator:[{currency:'EUR',price:price*100}],ad_parameters:[],account_parameters:[{p:'address',v:address}]}));
+          let ads=make(100,'House A'),live=new Map(),events=[],pending='[]',fail=false,batchNo=0;
+          globalThis.fetch=async()=>Response.json({ads,total:ads.length,pagination:{pages:[]}});
+          const db={
+            prepare(sql){return {sql,args:[],bind(...args){this.args=args;return this;},
+              async first(){return sql.includes('seen_ids_json')?{seen_ids_json:'[]',pending_missing_json:pending}:null;},
+              async all(){if(sql.includes('WHERE ad_id IN'))return {results:this.args.filter(id=>live.has(id)).map(id=>({...live.get(id)}))};if(sql.includes('WHERE profile_id=? AND present=1'))return {results:[...live.values()].filter(x=>x.present)};return {results:[]};},
+              async run(){if(sql.startsWith('INSERT INTO kufar_bridge_seen_state'))pending=this.args[2];return {success:true};}
+            };},
+            async batch(stmts){
+              assert.ok(stmts.length<=35);
+              if(fail&&++batchNo===2)throw Error('injected');
+              const copy=new Map([...live].map(([k,v])=>[k,{...v}])),ev=[];
+              for(const st of stmts){const a=st.args;
+                if(st.sql.startsWith('INSERT INTO kufar_ads_live'))copy.set(a[0],{ad_id:a[0],profile_id:a[1],price_eur:a[4],price_byn:a[5],area:a[6],rooms:a[7],floor:a[8],address:a[9],title:a[10],raw_json:a[12],present:1});
+                else if(st.sql.startsWith('UPDATE kufar_ads_live SET observed_at'))Object.assign(copy.get(a.at(-1)),{price_eur:a[2],price_byn:a[3],area:a[4],rooms:a[5],floor:a[6],address:a[7],title:a[8],raw_json:a[10],present:1});
+                else if(st.sql.startsWith('UPDATE kufar_ads_live SET present=0'))copy.get(a[0]).present=0;
+                else if(st.sql.startsWith('INSERT INTO kufar_bridge_events'))ev.push({id:a[0],kind:a[2],field:a[3],old:a[4],next:a[5]});
+                else throw Error('unexpected batch SQL '+st.sql);
+              }
+              live=copy;events.push(...ev);
+            }
+          };
+          const scan=()=>worker.scanProfile({BIR_DB:db},'123');
+          await scan();
+          async function interrupted(){fail=true;batchNo=0;await assert.rejects(scan,/injected/);fail=false;await scan();}
+          ads=make(110,'House A');await interrupted();
+          ads=[];await scan();await interrupted();
+          ads=make(110,'House A');await interrupted();
+          ads=make(110,'House B');await interrupted();
+          await scan();
+          for(const [id,row] of live){assert.equal(row.present,1);assert.equal(row.price_eur,110);assert.equal(row.address,'House B');
+            const history=events.filter(e=>e.id===id).map(e=>e.kind+(e.field?':'+e.field:''));
+            assert.deepEqual(history,['appeared','field_changed:price_eur','disappeared','returned','field_changed:address']);}
+          assert.equal(live.size,20);assert.equal(events.length,100);
+          console.log(JSON.stringify({experiment21:true,ads:live.size,events:events.length,interrupted_transitions:4,profile_path:true,market_path:false,adapter_only:true,production_writes:0}));
+          JS
