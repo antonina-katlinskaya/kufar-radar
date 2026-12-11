@@ -14,6 +14,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   migrate:
+    if: ${{ false }} # Paused by user on 2026-12-11 to reserve quota for real estate publishing
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
