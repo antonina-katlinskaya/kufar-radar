@@ -146,6 +146,19 @@ jobs:
               assert ad.execute("SELECT COUNT(*) FROM kufar_bridge_events WHERE ad_id=?",(aid,)).fetchone()[0]==before+1
               report["local_atomic_failure_and_retry_verified"]=True
               ad.close()
+              # Identify all repository consumers of the affected schema and bindings.
+              import subprocess
+              pattern=r"bir_objects|bir_events|bir_scans|kufar_ads_live|kufar_bridge_events|kufar_profiles|kufar_match_proposals|kufar_reference_snapshot|bir_kufar_|BIR_DB|service_state"
+              matches=subprocess.run(["git","grep","-n","-E",pattern,"--","*.py","*.mjs","*.js","*.yml","*.yaml","*.sql","*.toml"],capture_output=True,text=True)
+              assert matches.returncode in (0,1)
+              consumers={}
+              for line in matches.stdout.splitlines():
+                  path,lineno,code=line.split(":",2)
+                  if path==".github/workflows/bir-split-rehearsal.yml":continue
+                  item=consumers.setdefault(path,{"lines":0,"tables":[]})
+                  item["lines"]+=1
+                  item["tables"]=sorted(set(item["tables"])|set(re.findall(pattern,code)))
+              report["repository_consumers"]=consumers
               report["schema_dependencies"]=[{"type":t,"name":n,"table":tbl,"sql":sql} for t,n,tbl,sql in db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE type IN ('view','trigger')")]
               report["foreign_keys"]={n:list(db.execute("PRAGMA foreign_key_list("+q(n)+")")) for n in names}
               db.close()
