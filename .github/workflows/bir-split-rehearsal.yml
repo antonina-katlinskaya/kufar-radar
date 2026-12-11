@@ -519,3 +519,65 @@ jobs:
           const sites=source.split('\n').map((line,i)=>({line:i+1,text:line})).filter(x=>x.text.includes('writes.push('));
           console.log(JSON.stringify({actual_worker_batch_function:true,original_split:split(original),replacement_split:split(replacement),original_batches:original.length,replacement_batches:replacement.length,oversize_rejected:rejected,call_sites:calls.map(x=>x.line),write_sites:sites.map(x=>x.line),full_worker_execution:false,production_writes:0}));
           JS
+
+      - name: Execute full isolated worker profile and market paths with batch failure
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          const original=fs.readFileSync('cloudflare-bridge/worker.mjs','utf8');
+          let code=original.replace(/^async function batches\(db,statements\).*$/m,`async function batches(db,statements){
+            let batch=[],group=[];
+            for(const st of statements){
+              if(!st.sql.startsWith('INSERT INTO kufar_bridge_events') && group.length){
+                if(batch.length+group.length>35){await db.batch(batch);batch=[];}
+                batch.push(...group);group=[];
+              }
+              group.push(st);
+            }
+            if(batch.length+group.length>35){await db.batch(batch);batch=[];}
+            batch.push(...group);if(batch.length)await db.batch(batch);
+          }`);
+          assert.notEqual(code,original);
+          // The adapter exposes SQL only for this isolated rehearsal.
+          code=code.replace('const KUFAR_PAUSE_MS=2000','const KUFAR_PAUSE_MS=0');
+          code+='\nexport {scanProfile,scanMarket};';
+          const worker=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+          const ads=Array.from({length:20},(_,i)=>({ad_id:i+1,account_id:7,company_ad:true,subject:'Минск Мир',calculator:[{currency:'EUR',price:10000}],ad_parameters:[],account_parameters:[]}));
+          globalThis.fetch=async()=>Response.json({ads,total:ads.length,pagination:{pages:[]}});
+          for(const method of ['scanProfile','scanMarket']){
+            const live=new Map(),events=[];let fail=true,batches=0;
+            const db={
+              prepare(sql){return {sql,args:[],bind(...args){this.args=args;return this;},
+                async first(){return null;},
+                async all(){if(sql.includes('FROM kufar_ads_live WHERE ad_id IN'))return {results:this.args.filter(id=>live.has(id)).map(id=>live.get(id))};return {results:[]};},
+                async run(){return {success:true};}
+              };},
+              async batch(stmts){
+                batches++;
+                assert.ok(stmts.length<=35);
+                for(let i=0;i<stmts.length;i+=2){
+                  assert.ok(stmts[i].sql.startsWith('INSERT INTO kufar_ads_live'));
+                  assert.ok(stmts[i+1].sql.startsWith('INSERT INTO kufar_bridge_events'));
+                  assert.equal(stmts[i].args[0],stmts[i+1].args[0]);
+                }
+                if(fail&&batches===2)throw Error('injected batch failure');
+                for(const st of stmts){
+                  const a=st.args;
+                  if(st.sql.startsWith('INSERT INTO kufar_ads_live'))live.set(a[0],{ad_id:a[0],profile_id:a[1],price_eur:a[4],price_byn:a[5],area:a[6],rooms:a[7],floor:a[8],address:a[9],title:a[10],raw_json:a[12],present:1});
+                  else events.push(a[0]);
+                }
+              }
+            };
+            let rejected=false;
+            try{await worker[method]({BIR_DB:db},'123');}catch(e){rejected=e.message==='injected batch failure';}
+            assert.ok(rejected);
+            assert.equal(live.size,events.length);
+            fail=false;
+            await worker[method]({BIR_DB:db},'123');
+            assert.equal(live.size,20);
+            assert.equal(events.length,20);
+            assert.equal(new Set(events).size,20);
+            console.log(JSON.stringify({experiment20:method,ads:live.size,events:events.length,batches,retry_verified:true,adapter_only:true,production_writes:0}));
+          }
+          JS
