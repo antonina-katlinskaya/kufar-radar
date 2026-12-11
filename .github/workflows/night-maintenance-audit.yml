@@ -1,0 +1,58 @@
+name: Three-radar night maintenance audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/night-maintenance-audit.yml"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Read actual runs and business steps across all three repositories
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json,subprocess
+          from datetime import datetime,timedelta,timezone
+          from zoneinfo import ZoneInfo
+          mn=ZoneInfo("Europe/Minsk")
+          now=datetime.now(mn)
+          def api(path):
+              return json.loads(subprocess.check_output(["gh","api",path],text=True,stderr=subprocess.DEVNULL))
+          targets={
+            "katlinskayaantonina-jpg/kufar-novostroyki-radar":[("backup.yml","backup",0,43,"Read and verify encrypted snapshot"),("verify-backup.yml","verify",1,15,"Verify actual restore in memory"),("permanent-history.yml","archive",2,18,"Save and independently read back a permanent encrypted packet"),("live-period-performance.yml","browser",7,10,None),("capacity-audit.yml","audit",7,40,"Check real dataset sizes and exact partition reconstruction without production writes")],
+            "antonina-katlinskaya/realt-collector":[("compact-history.yml","build",5,50,"Publish only derived compact files"),("live-period-smoke.yml","browser",7,25,None)],
+            "antonina-katlinskaya/kufar-radar":[("bir-backup.yml","backup",3,5,None),("bir-permanent-backup.yml","archive",4,0,None),("bir-backup-readback-audit.yml","audit",4,0,"Verify and measure isolated restored SQLite database"),("storage-watchdog.yml","check",8,15,"Read capacity and archive status; notify only owner during scheduled daytime")]
+          }
+          def ts(x):return datetime.fromisoformat(x.replace("Z","+00:00")).astimezone(mn)
+          # Last full night and current night so far. A run is counted only if its
+          # actual business job and required step succeeded after the due time.
+          for repo,items in targets.items():
+              for file,job,hour,minute,step in items:
+                  try:
+                      start=(now-timedelta(days=2)).date().isoformat()
+                      runs=api(f"repos/{repo}/actions/workflows/{file}/runs?branch=main&created=%3E%3D{start}&per_page=100")["workflow_runs"]
+                      records=[]
+                      for r in runs:
+                          if r["status"]!="completed":
+                              records.append({"id":r["id"],"event":r["event"],"start":r["created_at"],"end":r["updated_at"],"result":r["status"]});continue
+                          jobs=api(f"repos/{repo}/actions/runs/{r['id']}/jobs?per_page=100")["jobs"]
+                          j=next((x for x in jobs if x["name"]==job),None)
+                          ok=bool(j and j["conclusion"]=="success" and (step is None or any(s["name"]==step and s["conclusion"]=="success" for s in j["steps"])))
+                          records.append({"id":r["id"],"event":r["event"],"start":r["created_at"],"end":r["updated_at"],"result":"verified_job" if ok else (j["conclusion"] if j else r["conclusion"]),"job_id":j["id"] if j else None})
+                      for day in [now.date()-timedelta(days=1),now.date()]:
+                          due=datetime.combine(day,datetime.min.time(),mn).replace(hour=hour,minute=minute)
+                          end=min(now,due+timedelta(days=1))
+                          valid=[r for r in records if r["result"]=="verified_job" and due<=ts(r["end"])<end and ts(r["start"])>=due-timedelta(minutes=30)]
+                          attempts=[r for r in records if due-timedelta(minutes=30)<=ts(r["start"])<end]
+                          first=min(valid,key=lambda r:r["end"]) if valid else None
+                          print(json.dumps({"repo":repo,"file":file,"due_minsk":due.isoformat(),"status":"verified_job" if first else "not_due" if now<due else "missing_or_failed","first":first,"attempts":attempts[:12]}),flush=True)
+                  except Exception as e:
+                      print(json.dumps({"repo":repo,"file":file,"audit_error":type(e).__name__}),flush=True)
+          print("READ_ONLY_AUDIT_COMPLETE",flush=True)
+          PY
