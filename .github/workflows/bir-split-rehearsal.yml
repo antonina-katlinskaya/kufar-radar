@@ -211,6 +211,33 @@ jobs:
                   local.executemany("INSERT INTO rehearsal_ids VALUES(?)",[(x,) for x in ids])
                   independent="WITH c AS (SELECT ad_id FROM rehearsal_ids) SELECT k.ad_id"+sql.split("SELECT k.ad_id",1)[1]
                   assert sorted(map(repr,original))==sorted(map(repr,local.execute(independent,(clock,clock)).fetchall())),hours
+                  # Filter candidates before fetching large raw payloads and reference/state rows.
+                  optimized=sqlite3.connect(":memory:")
+                  for group,tables in needed.items():
+                      for table in tables:
+                          optimized.execute(conns[group].execute("SELECT sql FROM sqlite_schema WHERE name=?",(table,)).fetchone()[0])
+                  def fetch(group,table,key,keys,condition="",params=()):
+                      output=[]
+                      keys=list(keys)
+                      for i in range(0,len(keys),75):
+                          part=keys[i:i+75]
+                          output.extend(conns[group].execute("SELECT * FROM "+q(table)+" WHERE "+key+" IN ("+",".join("?" for _ in part)+")"+condition,(*part,*params)).fetchall())
+                      if output:optimized.executemany("INSERT INTO "+q(table)+" VALUES("+",".join("?" for _ in output[0])+")",output)
+                      return len(output)
+                  counts={}
+                  counts["proposals"]=fetch("bridge","kufar_match_proposals","ad_id",ids," AND level='ADDRESS_UNIQUE'")
+                  proposed={x[0] for x in optimized.execute("SELECT DISTINCT proposed_bir_id FROM kufar_match_proposals WHERE proposed_bir_id IS NOT NULL")}
+                  counts["bir"]=fetch("bir","bir_objects","id",proposed," AND present=1 AND json_extract(detail_json,'$.Rassrochka10_cena')>0 AND json_extract(detail_json,'$.status')='Свободен' AND julianday(?)-julianday(detail_fetched_at)<1.0",(clock,))
+                  eligible={x[0] for x in optimized.execute("SELECT DISTINCT p.ad_id FROM kufar_match_proposals p JOIN bir_objects b ON b.id=p.proposed_bir_id")}
+                  counts["ads"]=fetch("ads","kufar_ads_live","ad_id",eligible," AND present=1 AND price_eur>0 AND julianday(?)-julianday(observed_at)<2.0/24",(clock,))
+                  eligible={x[0] for x in optimized.execute("SELECT ad_id FROM kufar_ads_live")}
+                  counts["reference"]=fetch("bridge","kufar_reference_snapshot","ad_id",eligible)
+                  counts["state"]=fetch("bridge","kufar_price_alert_state","ad_id",eligible)
+                  optimized.execute("CREATE TABLE rehearsal_ids(ad_id PRIMARY KEY)")
+                  optimized.executemany("INSERT INTO rehearsal_ids VALUES(?)",[(x,) for x in eligible])
+                  assert sorted(map(repr,original))==sorted(map(repr,optimized.execute(independent,(clock,clock)).fetchall())),hours
+                  report.setdefault("optimized_alert_reads",[]).append({"hours":hours,"rows_transferred":counts,"total":sum(counts.values()),"baseline":sum(transferred.values()),"verified":True})
+                  optimized.close()
                   local.close()
                   for conn in conns.values():conn.close()
                   report.setdefault("independent_alert_reads",[]).append({"hours":hours,"rows_transferred":transferred,"verified":True})
