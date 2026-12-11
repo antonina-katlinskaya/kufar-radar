@@ -383,7 +383,11 @@ jobs:
               for group,ddl,sql,args_list in [
                   ("bir","CREATE INDEX rehearsal_bir_scan_time ON bir_scans(checked_at DESC)","SELECT status,error FROM bir_scans ORDER BY checked_at DESC LIMIT 1",[()]),
                   ("bridge","CREATE INDEX rehearsal_kufar_scan_profile_time ON kufar_import_scans(profile_id,observed_at DESC)","SELECT status,error FROM kufar_import_scans WHERE profile_id=? ORDER BY observed_at DESC LIMIT 1",[(p,) for p in profiles])]:
-                  conn=sqlite3.connect(str(Path(tmp)/(group+".sqlite")))
+                  # Separate benchmark copy avoids locks held by the attached verification connection.
+                  conn=sqlite3.connect(":memory:")
+                  source=sqlite3.connect(str(Path(tmp)/(group+".sqlite")))
+                  source.backup(conn)
+                  source.close()
                   def measure():
                       results=[];steps=0;plans=[]
                       for args in args_list:
