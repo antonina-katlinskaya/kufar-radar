@@ -112,11 +112,11 @@ jobs:
               # Rebuild explicitly qualified temporary views to ensure no accidental main-table reads.
               import re
               for name,ddl in sorted(views,key=lambda x:x[0]!="bir_current_residential"):
-                  body=re.split(r"\\bAS\\b",ddl,maxsplit=1,flags=re.I)[1]
+                  body=re.split(r"\bAS\b",ddl,maxsplit=1,flags=re.I)[1]
                   for group,keep in groups.items():
                       for table in keep:
-                          body=re.sub(r"(?<![\\w.])"+re.escape(table)+r"(?![\\w])",group+"."+table,body)
-                  body=re.sub(r"\\bbir_current_residential\\b","temp.split_bir_current_residential",body)
+                          body=re.sub(r"(?<![\w.])"+re.escape(table)+r"(?![\w])",group+"."+table,body)
+                  body=re.sub(r"\bbir_current_residential\b","temp.split_bir_current_residential",body)
                   db.execute("CREATE TEMP VIEW "+q("split_"+name)+" AS "+body)
               report["view_equivalence"]={}
               for name,_ in views:
