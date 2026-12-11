@@ -159,6 +159,32 @@ jobs:
                   item["lines"]+=1
                   item["tables"]=sorted(set(item["tables"])|set(re.findall(pattern,code)))
               report["repository_consumers"]=consumers
+              # Compare existing alert SQL with a staged, bounded cross-database read.
+              source=Path("notifications/price_alerts.py").read_text()
+              sql=source.split('rows = db.query("""',1)[1].split('"""',1)[0]
+              clock=db.execute("SELECT MAX(observed_at) FROM main.kufar_ads_live").fetchone()[0]
+              sql=sql.replace("julianday('now')","julianday(?)")
+              report["alert_rehearsal"]=[]
+              for hours in (1,24,168):
+                  since=db.execute("SELECT datetime(?,?)",(clock,f"-{hours} hours")).fetchone()[0].replace(" ","T")
+                  original=db.execute(sql,(since,since,since,clock,clock)).fetchall()
+                  ids=set(x[0] for x in db.execute("SELECT ad_id FROM ads.kufar_bridge_events WHERE observed_at>?",(since,)))
+                  ids.update(x[0] for x in db.execute("SELECT ad_id FROM bridge.kufar_match_proposals WHERE computed_at>?",(since,)))
+                  changed_bir=[x[0] for x in db.execute("SELECT DISTINCT object_id FROM bir.bir_events WHERE observed_at>?",(since,))]
+                  for i in range(0,len(changed_bir),75):
+                      part=changed_bir[i:i+75]
+                      ids.update(x[0] for x in db.execute("SELECT ad_id FROM bridge.kufar_match_proposals WHERE proposed_bir_id IN ("+",".join("?" for _ in part)+")",part))
+                  db.execute("CREATE TEMP TABLE IF NOT EXISTS rehearsal_ids(ad_id PRIMARY KEY)")
+                  db.execute("DELETE FROM rehearsal_ids")
+                  db.executemany("INSERT INTO rehearsal_ids VALUES(?)",[(x,) for x in ids])
+                  staged="WITH c AS (SELECT ad_id FROM rehearsal_ids) SELECT "+sql.split("SELECT k.ad_id",1)[1]
+                  staged=staged.replace("SELECT "+",k.profile_id","SELECT k.ad_id,k.profile_id",1)
+                  for group,keep in groups.items():
+                      for table in keep:
+                          staged=re.sub(r"(?<![\\w.])"+re.escape(table)+r"(?![\\w])",group+"."+table,staged)
+                  result=db.execute(staged,(clock,clock)).fetchall()
+                  assert sorted(map(repr,original))==sorted(map(repr,result)),hours
+                  report["alert_rehearsal"].append({"hours":hours,"candidate_ids":len(ids),"changed_bir":len(changed_bir),"result_rows":len(result),"verified":True})
               report["schema_dependencies"]=[{"type":t,"name":n,"table":tbl,"sql":sql} for t,n,tbl,sql in db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE type IN ('view','trigger')")]
               report["foreign_keys"]={n:list(db.execute("PRAGMA foreign_key_list("+q(n)+")")) for n in names}
               db.close()
