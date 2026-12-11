@@ -641,3 +641,64 @@ jobs:
           assert.equal(live.size,20);assert.equal(events.length,100);
           console.log(JSON.stringify({experiment21:true,ads:live.size,events:events.length,interrupted_transitions:4,profile_path:true,market_path:false,adapter_only:true,production_writes:0}));
           JS
+
+      - name: Experiment 22 market updates and proposal recovery gap
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          let code=fs.readFileSync('cloudflare-bridge/worker.mjs','utf8');
+          code=code.replace(/^async function batches\(db,statements\).*$/m,`async function batches(db,statements){
+            const groups=[];let group=[];
+            for(const st of statements){
+              if(!st.sql.startsWith('INSERT INTO kufar_bridge_events')&&group.length){groups.push(group);group=[];}
+              group.push(st);
+            }
+            if(group.length)groups.push(group);
+            if(groups.some(g=>g.length>35))throw Error('oversize group');
+            let batch=[];for(const g of groups){if(batch.length+g.length>35){await db.batch(batch);batch=[];}batch.push(...g);}
+            if(batch.length)await db.batch(batch);
+          }`);
+          code=code.replace('const KUFAR_PAUSE_MS=2000','const KUFAR_PAUSE_MS=0')+'\nexport {scanMarket,propose};';
+          const worker=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'));
+          const make=(price,address)=>Array.from({length:20},(_,i)=>({ad_id:i+1,account_id:7,company_ad:true,subject:'Минск Мир',calculator:[{currency:'EUR',price:price*100}],ad_parameters:[{p:'size',v:40},{p:'rooms',v:1},{p:'floor',v:2}],account_parameters:[{p:'address',v:address}]}));
+          let ads=make(100,'Николы Теслы ул, 33, Минск'),live=new Map(),events=[],proposals=new Map(),failBatch=false,failProposal=false,batchNo=0;
+          globalThis.fetch=async()=>Response.json({ads,total:ads.length,pagination:{pages:[]}});
+          const db={
+            prepare(sql){return {sql,args:[],bind(...args){this.args=args;return this;},
+              async first(){return null;},
+              async all(){if(sql.includes('WHERE ad_id IN'))return {results:this.args.filter(id=>live.has(id)).map(id=>({...live.get(id)}))};
+                if(sql.includes('FROM bir_objects'))return {results:[{id:'bir-a',house:'Дом 4.2',area:40},{id:'bir-b',house:'Дом 11.1',area:40}]};
+                return {results:[]};},
+              async run(){if(sql.startsWith('INSERT INTO kufar_match_proposals')){if(failProposal)throw Error('proposal failure');proposals.set(this.args[0],this.args[1]);}return {success:true};}
+            };},
+            async batch(stmts){
+              assert.ok(stmts.length<=35);
+              if(failBatch&&++batchNo===2)throw Error('batch failure');
+              const copy=new Map([...live].map(([k,v])=>[k,{...v}])),ev=[];
+              for(const st of stmts){const a=st.args;
+                if(st.sql.startsWith('INSERT INTO kufar_ads_live'))copy.set(a[0],{ad_id:a[0],profile_id:a[1],price_eur:a[4],price_byn:a[5],area:a[6],rooms:a[7],floor:a[8],address:a[9],title:a[10],raw_json:a[12],present:1});
+                else if(st.sql.startsWith('UPDATE kufar_ads_live SET observed_at'))Object.assign(copy.get(a.at(-1)),{price_eur:a[2],price_byn:a[3],area:a[4],rooms:a[5],floor:a[6],address:a[7],title:a[8],raw_json:a[10],present:1});
+                else if(st.sql.startsWith('INSERT INTO kufar_bridge_events'))ev.push({id:a[0],kind:a[2],field:a[3]});
+                else throw Error('unexpected SQL '+st.sql);
+              }
+              live=copy;events.push(...ev);
+            }
+          };
+          const scan=()=>worker.scanMarket({BIR_DB:db});
+          await scan();assert.equal(proposals.size,20);
+          assert.ok([...proposals.values()].every(x=>x==='bir-a'));
+          ads=make(110,'Николы Теслы ул, 33, Минск');
+          failBatch=true;batchNo=0;await assert.rejects(scan,/batch failure/);failBatch=false;await scan();
+          ads=make(110,'Игоря Лученка ул, 18, Минск');
+          failProposal=true;await assert.rejects(scan,/proposal failure/);failProposal=false;await scan();
+          const stale=[...proposals.values()].filter(x=>x!=='bir-b').length;
+          assert.equal(stale,20,'expected existing recovery gap');
+          for(const [id,row] of live){
+            assert.equal(row.price_eur,110);assert.equal(row.address,'Игоря Лученка ул, 18, Минск');
+            assert.deepEqual(events.filter(e=>e.id===id).map(e=>e.kind+(e.field?':'+e.field:'')),['appeared','field_changed:price_eur','field_changed:address']);
+            await worker.propose(db,{id,area:row.area,rooms:row.rooms,floor:row.floor,address:row.address,raw_json:row.raw_json},new Date().toISOString());
+          }
+          assert.equal(events.length,60);assert.ok([...proposals.values()].every(x=>x==='bir-b'));
+          console.log(JSON.stringify({experiment22:true,ads:live.size,events:events.length,stale_proposals_after_normal_retry:stale,repaired_by_explicit_replay:20,durable_replay_not_implemented:true,adapter_only:true,production_writes:0}));
+          JS
