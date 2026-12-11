@@ -702,3 +702,60 @@ jobs:
           assert.equal(events.length,60);assert.ok([...proposals.values()].every(x=>x==='bir-b'));
           console.log(JSON.stringify({experiment22:true,ads:live.size,events:events.length,stale_proposals_after_normal_retry:stale,repaired_by_explicit_replay:20,durable_replay_not_implemented:true,adapter_only:true,production_writes:0}));
           JS
+
+      - name: Experiment 23 durable proposal queue on independent SQLite files
+        run: |
+          python - <<'PY'
+          import sqlite3,tempfile,json
+          from pathlib import Path
+          results=[]
+          for fault in ('before_commit','after_commit','after_target_commit','none'):
+              with tempfile.TemporaryDirectory() as tmp:
+                  p=Path(tmp)
+                  def open_db():
+                      return sqlite3.connect(p/'ads.db'),sqlite3.connect(p/'proposals.db')
+                  a,b=open_db()
+                  a.executescript("CREATE TABLE ads(id INTEGER PRIMARY KEY,house TEXT,version INTEGER); CREATE TABLE events(id INTEGER,version INTEGER,house TEXT,PRIMARY KEY(id,version)); CREATE TABLE pending(id INTEGER PRIMARY KEY,version INTEGER,house TEXT);")
+                  b.executescript("CREATE TABLE proposals(id INTEGER PRIMARY KEY,version INTEGER,house TEXT);")
+                  def write(id,version,house,inject=False):
+                      with a:
+                          a.execute("INSERT INTO ads VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET house=excluded.house,version=excluded.version WHERE excluded.version>ads.version",(id,house,version))
+                          a.execute("INSERT OR IGNORE INTO events VALUES(?,?,?)",(id,version,house))
+                          a.execute("INSERT INTO pending VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version,house=excluded.house WHERE excluded.version>pending.version",(id,version,house))
+                          if inject:raise RuntimeError('injected')
+                  def drain(inject=False):
+                      rows=a.execute("SELECT id,version,house FROM pending ORDER BY id LIMIT 20").fetchall()
+                      for id,version,house in rows:
+                          with b:
+                              b.execute("INSERT INTO proposals VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET version=excluded.version,house=excluded.house WHERE excluded.version>proposals.version",(id,version,house))
+                          if inject:raise RuntimeError('injected')
+                          with a:a.execute("DELETE FROM pending WHERE id=? AND version=?",(id,version))
+                  for i in range(20):write(i,1,'A')
+                  drain()
+                  for i in range(20):
+                      try:write(i,2,'B',fault=='before_commit')
+                      except RuntimeError:
+                          assert a.execute("SELECT version FROM ads WHERE id=?",(i,)).fetchone()==(1,)
+                          write(i,2,'B')
+                  if fault!='after_commit':
+                      try:drain(fault=='after_target_commit')
+                      except RuntimeError:pass
+                  a.close();b.close()
+                  a,b=open_db()
+                  drain();drain()
+                  assert a.execute("SELECT id,version,house FROM ads ORDER BY id").fetchall()==b.execute("SELECT id,version,house FROM proposals ORDER BY id").fetchall()
+                  assert a.execute("SELECT COUNT(*) FROM events").fetchone()==(40,)
+                  assert a.execute("SELECT COUNT(*) FROM pending").fetchone()==(0,)
+                  # A delayed acknowledgement must not erase a newer pending version.
+                  write(0,3,'C')
+                  old=a.execute("SELECT id,version,house FROM pending").fetchone()
+                  write(0,4,'D')
+                  with b:b.execute("UPDATE proposals SET version=?,house=? WHERE id=? AND version<?",(old[1],old[2],old[0],old[1]))
+                  with a:a.execute("DELETE FROM pending WHERE id=? AND version=?",(old[0],old[1]))
+                  assert a.execute("SELECT version FROM pending").fetchone()==(4,)
+                  drain()
+                  assert b.execute("SELECT version,house FROM proposals WHERE id=0").fetchone()==(4,'D')
+                  results.append({"fault":fault,"recovered":20,"history_events":42,"pending":0,"newer_version_preserved":True})
+                  a.close();b.close()
+          print(json.dumps({"experiment23":True,"scenarios":results,"model_only":True,"production_writes":0}))
+          PY
