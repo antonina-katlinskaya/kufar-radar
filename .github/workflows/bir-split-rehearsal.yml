@@ -217,6 +217,7 @@ jobs:
                       for table in tables:
                           optimized.execute(conns[group].execute("SELECT sql FROM sqlite_schema WHERE name=?",(table,)).fetchone()[0])
                   plans={}
+                  forced_comparison={}
                   def fetch(group,table,key,keys,condition="",params=()):
                       output=[]
                       keys=list(keys)
@@ -240,6 +241,26 @@ jobs:
                           finally:
                               conn.set_progress_handler(None,0)
                           entry["vm_steps"]+=ticks[0]
+                          if table in ("bir_objects","kufar_ads_live"):
+                              # Discover an existing single-key index, rather than adding production indexes.
+                              indexes=[x[1] for x in conn.execute("PRAGMA index_list("+q(table)+")") if [c[2] for c in conn.execute("PRAGMA index_info("+q(x[1])+")")]==[key]]
+                              assert indexes,(table,key)
+                              forced=query.replace("FROM "+q(table)+" WHERE","FROM "+q(table)+" INDEXED BY "+q(indexes[0])+" WHERE",1)
+                              forced_plan=[x[3] for x in conn.execute("EXPLAIN QUERY PLAN "+forced,(*part,*params))]
+                              old_ticks=ticks[0]
+                              ticks[0]=0
+                              conn.set_progress_handler(progress,1)
+                              try:
+                                  forced_rows=conn.execute(forced,(*part,*params)).fetchall()
+                              finally:
+                                  conn.set_progress_handler(None,0)
+                              new_ticks=ticks[0]
+                              assert sorted(map(repr,forced_rows))==sorted(map(repr,conn.execute(query,(*part,*params)).fetchall())),table
+                              comparison=forced_comparison.setdefault(table,{"old_steps":0,"new_steps":0,"plans":[]})
+                              comparison["old_steps"]+=old_ticks
+                              comparison["new_steps"]+=new_ticks
+                              for p in forced_plan:
+                                  if p not in comparison["plans"]:comparison["plans"].append(p)
                       if output:optimized.executemany("INSERT INTO "+q(table)+" VALUES("+",".join("?" for _ in output[0])+")",output)
                       return len(output)
                   counts={}
@@ -256,6 +277,7 @@ jobs:
                   assert sorted(map(repr,original))==sorted(map(repr,optimized.execute(independent,(clock,clock)).fetchall())),hours
                   report.setdefault("optimized_alert_reads",[]).append({"hours":hours,"rows_transferred":counts,"total":sum(counts.values()),"baseline":sum(transferred.values()),"verified":True})
                   report.setdefault("optimized_query_plans",[]).append({"hours":hours,"tables":plans,"lookup_keys":sum(p["lookup_keys"] for p in plans.values()),"queries":sum(p["queries"] for p in plans.values()),"full_scan_tables":[t for t,p in plans.items() if any(x.startswith("SCAN ") for x in p["plans"])]})
+                  report.setdefault("forced_index_comparison",[]).append({"hours":hours,"tables":forced_comparison})
                   optimized.close()
                   local.close()
                   for conn in conns.values():conn.close()
