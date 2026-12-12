@@ -62,7 +62,7 @@ try{
  // Update every detail price; one event insert fails after its object update.
  for(const r of inventory)detailPrices.set(r.id,110);
  let once=true;
- fault=(n,item)=>n==='bir'&&item.sql.startsWith('INSERT INTO bir_events')&&item.args[3]==='detail_changed'&&once&&(once=false,true);
+ fault=(n,item)=>n==='bir'&&item.sql.startsWith('INSERT INTO bir_events')&&item.args[2]==='detail_changed'&&once&&(once=false,true);
  result=await tick();assert.equal(result.detailErrors,1);
  assert.equal(rows('bir',"SELECT COUNT(*) n FROM bir_objects WHERE json_extract(detail_json,'$.Rassrochka10_cena')=110")[0].n,23);
  assert.equal(rows('bir',"SELECT COUNT(*) n FROM bir_events WHERE event_type='detail_changed' AND field='Rassrochka10_cena'")[0].n,23);
