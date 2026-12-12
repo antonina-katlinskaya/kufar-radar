@@ -20,6 +20,8 @@ jobs:
         run: |
           node --check rehearsal/stage24/bridge.mjs
           node rehearsal/stage24/bridge.integration.test.mjs
+          node --check rehearsal/stage24/bir.mjs
+          node rehearsal/stage24/bir.integration.test.mjs
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
