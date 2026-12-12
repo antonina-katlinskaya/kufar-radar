@@ -17,8 +17,17 @@ def build(config_path,baseline,destination):
         if len(rows)!=1 or rows[0]["cut_id"]!=cfg["cut_id"]:raise RuntimeError("Wrong baseline seal")
         meta,fingerprint=schema_metadata(db)
         if fingerprint!=cfg["schema_digest"]:raise RuntimeError("Wrong baseline metadata")
-    compact={t:{k:m[k] for k in ("role","cols","pk","base","seq")} for t,m in meta.items()}
-    if any(len(m["pk"])!=1 for m in compact.values()):raise RuntimeError("Native runtime requires verified single-column primary keys")
+    # Restrict native metadata to the actual SQL surface of the two source
+    # collectors. Other historical tables (including composite-PK tables)
+    # remain in physical storage and are handled by the Python consumers.
+    source_dir=Path(__file__).resolve().parents[1]/"stage24"
+    native_tables=set()
+    for name in ("bir.mjs","bridge.mjs"):
+        text=(source_dir/name).read_text()
+        native_tables.update(re.findall(r"\b(?:FROM|JOIN|INTO|UPDATE|ON)\s+((?:bir_|kufar_|pending_proposals|proposal_applied_versions|service_state)\w*)",text,re.I))
+    if not native_tables or not native_tables<=set(meta):raise RuntimeError("Unknown native SQL table")
+    compact={t:{k:m[k] for k in ("role","cols","pk","base","seq")} for t,m in meta.items() if t in native_tables}
+    if any(len(m["pk"])!=1 for m in compact.values()):raise RuntimeError("Native collector uses an unsupported composite key")
     root.mkdir(parents=True)
     (root/"manifest.mjs").write_text("export const config="+json.dumps(cfg,ensure_ascii=True,separators=(",",":"))+";\nexport const meta="+json.dumps(compact,ensure_ascii=True,separators=(",",":"))+";\n")
     src=Path(__file__).with_name("native_schedule.mjs").resolve()
