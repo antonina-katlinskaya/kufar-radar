@@ -73,3 +73,5 @@ jobs:
 # Repeat native integration with actual parent and child scheduler.
 
 # Repeat with exact scheduled-slot assertion.
+
+# Repeat after restricting native metadata to verified collector table keys.
