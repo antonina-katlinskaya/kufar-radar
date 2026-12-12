@@ -7,7 +7,7 @@ import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {NativeBudget,nativeBindings} from './native_overlay.mjs';
 import {scan as birScan} from '../stage24/bir.mjs';
-import {scanProfile,scanMarket,drain} from '../stage24/bridge.mjs';
+import {scanProfile,scanMarket,drain,drainNative,propose} from '../stage24/bridge.mjs';
 import {startRpc} from '../stage28/overlay_node.mjs';
 import {collect} from './collector_entry.mjs';
 import {parseRows} from '../stage24/bir.mjs';
@@ -146,6 +146,33 @@ try{
   ({env,budget}=fresh());await env.ADS_DB.prepare('INSERT INTO pending_proposals(ad_id,version,payload) VALUES(?,?,?)').bind(row.ad_id,now,JSON.stringify(payload)).run();
  }
  ({env,budget}=fresh());const recovery=await drain(env,1);assert.equal(recovery.processed,1);
+ // Compare native grouped matching against the original one-job function
+ // on an independent copy of the exact target state. IDs are synthetic.
+ const clonePath=join(root,'reference-bridge.sqlite');
+ physical.bridge.prepare('VACUUM INTO ?').run(clonePath);
+ const refBridge=new DatabaseSync(clonePath);
+ let batchCalls,referenceCalls=0;
+ try{
+  const fixtures=source.prepare("SELECT ad_id,area,rooms,floor,address FROM kufar_ads_live WHERE present=1 AND area IS NOT NULL AND rooms IS NOT NULL AND floor IS NOT NULL ORDER BY ad_id LIMIT 20").all();
+  assert.equal(fixtures.length,20);
+  const stamp='2000-01-01T00:00:00Z'; // fixtures sort before any current jobs
+  const jobs=fixtures.map((r,i)=>({id:'stage29-native-batch-'+i,area:r.area,rooms:r.rooms,floor:r.floor,address:r.address,raw_json:JSON.stringify({category:i%5===0?'1050':'1010'})}));
+  for(const payload of jobs)physical.ads.prepare("INSERT INTO pending_proposals(ad_id,version,payload) VALUES(?,?,?)").run(payload.id,stamp,JSON.stringify(payload));
+  for(const payload of jobs){
+   const b=new NativeBudget(40),reference=nativeBindings(bb,{...bindings,bridge:binding(refBridge)},meta,b);
+   await propose(reference.BIR_DB,reference.BRIDGE_DB,payload,stamp);referenceCalls+=b.calls;
+  }
+  ({env,budget}=fresh());
+  const grouped=await drainNative(env,20);
+  assert.equal(grouped.processed,20);batchCalls=budget.calls;
+  const query="SELECT ad_id,proposed_bir_id,level,candidate_count,address_count,area,rooms,floor,address,computed_at FROM kufar_match_proposals WHERE ad_id LIKE 'stage29-native-batch-%' ORDER BY ad_id";
+  assert.deepEqual(physical.bridge.prepare(query).all(),refBridge.prepare(query).all());
+  const versionQuery="SELECT ad_id,version FROM proposal_applied_versions WHERE ad_id LIKE 'stage29-native-batch-%' ORDER BY ad_id";
+  assert.deepEqual(physical.bridge.prepare(versionQuery).all(),refBridge.prepare(versionQuery).all());
+  assert.equal(physical.ads.prepare("SELECT COUNT(*) AS n FROM pending_proposals WHERE ad_id LIKE 'stage29-native-batch-%'").get().n,0);
+  assert(batchCalls<referenceCalls&&batchCalls<=40);
+  console.log('STAGE29_NATIVE_MATCH_BATCH '+JSON.stringify({jobs:20,reference_calls:referenceCalls,grouped_calls:batchCalls,exact_proposals:true,exact_versions:true,all_acknowledged:true,production_writes:0}));
+ }finally{refBridge.close();}
  for(const r of roles)assert.equal(physical[r].prepare('PRAGMA integrity_check').get().integrity_check,'ok');
  assert.equal(base.prepare('SELECT price_eur FROM kufar_ads_live WHERE ad_id=?').get(id).price_eur,prior.price_eur);
  console.log('STAGE29_NATIVE_CORE '+JSON.stringify({bir:birMetrics,profiles:runs.length,profile_max_calls:Math.max(...runs.map(r=>r.calls)),profile_total_calls:runs.reduce((a,r)=>a+r.calls,0),profile_source_requests:sourceCalls,market:marketMetrics,one_proposal_calls:budget.calls,original_guard_preserved:true,atomic_seed_rollback:true,baseline_unchanged:true,per_child_budget:40,actual_worker_cpu_verified:false,production_writes:0}));
