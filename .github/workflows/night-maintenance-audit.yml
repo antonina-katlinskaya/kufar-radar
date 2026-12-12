@@ -55,4 +55,5 @@ jobs:
                   except Exception as e:
                       print(json.dumps({"repo":repo,"file":file,"audit_error":type(e).__name__}),flush=True)
           print("READ_ONLY_AUDIT_COMPLETE",flush=True)
+          print("Morning audit: actual operations, no source changes",flush=True)
           PY
