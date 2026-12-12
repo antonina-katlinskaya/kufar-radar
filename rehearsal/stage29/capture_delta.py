@@ -53,7 +53,7 @@ def dump_db(db,target,budget):
             t=row["name"];cols,pk=table_columns(c,t);cursor=None
             order=",".join(q(x) for x in pk)
             # Even sixteen maximum-size D1 rows fit under the 50MB result cap.
-            size=16 if t in ("kufar_ads_live","bir_objects","pending_proposals","service_state","kufar_profile_cycle_seen","kufar_bridge_seen_state") else 75
+            size=16 if t in ("kufar_ads_live","bir_objects","bir_events","kufar_bridge_events","pending_proposals","service_state","kufar_profile_cycle_seen","kufar_bridge_seen_state") else 75
             while True:
                 sql="SELECT * FROM "+q(t)
                 if cursor is not None:
