@@ -1,0 +1,27 @@
+name: Stage 29 manual scan dependencies
+on:
+  push:
+    branches: [rehearsal/stage29-readiness]
+    paths: ['.github/workflows/stage29-scan-dependencies.yml']
+permissions:
+  contents: read
+jobs:
+  callers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          path: live
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          path: candidate
+          persist-credentials: false
+      - name: Locate direct and configured HTTP callers by filename only
+        run: |
+          for tree in live candidate; do
+            echo "TARGET $tree"
+            git -C "$tree" grep -IlEi 'bir_scan_token|bridge_scan_token|bir-history-residential|kufar-bir-bridge|/scan([^a-z]|$)' -- . ':!*.md' ':!*.lock' ':!*.csv' ':!*.html' ':!.github/workflows/stage29-scan-dependencies.yml' | sed 's/^/CALLER /'
+          done
