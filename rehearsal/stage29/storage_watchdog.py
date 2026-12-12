@@ -77,7 +77,7 @@ def main():
     except Exception:
         issue("workflow:Резервирование Bir","Bir: действующая зашифрованная резервная копия и её проверка не подтверждены за 36 часов.")
     try:
-        usage,quota_problems=quota_check(api,os.environ["CF_ACCOUNT_ID"],os.environ["CF_D1_API_TOKEN"],now)
+        usage,quota_problems=quota_check(api,os.environ["CF_ACCOUNT_ID"],os.getenv("CF_D1_ANALYTICS_TOKEN") or os.environ["CF_D1_API_TOKEN"],now)
         report["account_quota"]=usage
         for key,message in quota_problems.items():issue(key,message)
     except Exception:

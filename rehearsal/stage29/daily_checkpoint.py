@@ -61,7 +61,7 @@ def main():
     config,anchor,digest,destination=sys.argv[1:]
     cfg=validate_config(json.loads(Path(config).read_bytes()))
     account=os.environ["CF_ACCOUNT_ID"];token=os.environ["CF_D1_API_TOKEN"]
-    usage=account_usage(account,token)
+    usage=account_usage(account,os.getenv("CF_D1_ANALYTICS_TOKEN") or token)
     allowance(usage,MAX_READS)
     allowed={v["id"] for v in cfg["bindings"].values()}
     # Every physical connection is read-only, including all delta roles.
