@@ -56,7 +56,7 @@ function restart(){for(const n of Object.keys(dbs)){dbs[n].sql.close();dbs[n]=op
 function env(){return {ADS_DB:dbs.ads.adapter,BIR_DB:dbs.bir.adapter,BRIDGE_DB:dbs.bridge.adapter};}
 function rows(n,q,...params){return dbs[n].sql.prepare(q).all(...params);}
 function count(n,t){return rows(n,'SELECT COUNT(*) AS n FROM '+t)[0].n;}
-function eventCounts(prefix){return Object.fromEntries(rows('ads',"SELECT event_type||COALESCE(':'+field,'') AS kind,COUNT(*) AS n FROM kufar_bridge_events WHERE ad_id LIKE ? GROUP BY kind",prefix+'%').map(r=>[r.kind,r.n]));}
+function eventCounts(prefix){return Object.fromEntries(rows('ads',"SELECT event_type||COALESCE(':'||field,'') AS kind,COUNT(*) AS n FROM kufar_bridge_events WHERE ad_id LIKE ? GROUP BY kind",prefix+'%').map(r=>[r.kind,r.n]));}
 function ads(prefix,price=100,address='Николы Теслы ул, 33, Минск'){
  return Array.from({length:20},(_,i)=>({ad_id:prefix+i,account_id:prefix==='p'?1:2,company_ad:true,subject:'Минск Мир',ad_parameters:[{p:'size',v:40},{p:'rooms',v:1},{p:'floor',v:2}],account_parameters:[{p:'address',v:address}],calculator:[{currency:'EUR',price:price*100}],list_time:'2026-12-01T10:00:00Z'}));
 }
