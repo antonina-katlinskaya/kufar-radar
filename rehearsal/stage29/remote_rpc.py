@@ -42,6 +42,7 @@ def serve(runtime,source,sink,kind):
 def main():
     if len(sys.argv)!=3 or sys.argv[2] not in ("bir","bridge","nightly"):raise SystemExit("Specify configuration and collector kind")
     rt=remote_runtime(sys.argv[1])
+    if sys.argv[2]=="nightly":rt.clients["bir"].write_ceiling=25000
     if not serve(rt,sys.stdin,sys.stdout,sys.argv[2]):
         raise SystemExit("Collector exited without confirming successful finish; owner retained")
 if __name__=="__main__":main()
