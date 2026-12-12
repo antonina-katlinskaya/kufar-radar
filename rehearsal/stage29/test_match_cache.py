@@ -31,16 +31,17 @@ def main():
                 ORDER BY k.ad_id,e.scan_id""",(s.isoformat(),e.isoformat())).fetchall()
             if not rows:continue
             # Never give credit for cache reuse between scheduler processes.
-            d.reset_read_cache();d._bir_base_projection=None;windows+=1;largest=max(largest,len(rows))
+            d.reset_read_cache();windows+=1;largest=max(largest,len(rows))
             for _,_,rooms,floor,area in rows:
                 p=[rooms,floor,area-0.11,area+0.11]
                 x=ref.query(sql,p);y=d.query(sql,p)
                 assert equivalent(x,y)
                 jobs+=1
         results={"matching_jobs":jobs,"nonempty_windows":windows,"largest_window":largest,
-                 "legacy":snap([ref]),"optimized_overlay":snap([d.base,d.delta]),"projection_loads":d.metrics["bir_projection_loads"],
-                 "projection_lookups":d.metrics["bir_projection_lookups"],"production_writes":0,"billed_d1_usage":False}
-        assert jobs>0 and d.metrics["bir_projection_lookups"]==jobs
+                 "legacy":snap([ref]),"optimized_overlay":snap([d.base,d.delta]),"indexed_lookups":d.metrics["bir_indexed_lookups"],"production_writes":0,"billed_d1_usage":False}
+        assert jobs>0 and d.metrics["bir_indexed_lookups"]==jobs
+        assert results["optimized_overlay"]["read_proxy"]<187877
+        assert results["optimized_overlay"]["bytes_returned"]<211646409
         # Verify invalidation using a true changed row and the same SQL.
         row=b.execute("SELECT id,house,detail_json FROM bir_objects WHERE present=1 AND json_extract(detail_json,'$.comnat') IS NOT NULL AND json_extract(detail_json,'$.etaj') IS NOT NULL AND json_extract(detail_json,'$.obschPloschad') IS NOT NULL LIMIT 1").fetchone()
         aid,house,raw=row
