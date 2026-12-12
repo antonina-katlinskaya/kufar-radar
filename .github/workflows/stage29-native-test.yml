@@ -21,6 +21,11 @@ jobs:
         with:
           node-version: '24'
       - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Original collector and split regression
+        run: |
+          node rehearsal/stage24/bridge.integration.test.mjs
+          node rehearsal/stage24/bir.integration.test.mjs
+          python -m rehearsal.stage24.test_split_reads
       - name: Fetch exact snapshots
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,3 +53,5 @@ jobs:
 # Retry after batching independent market discoveries.
 
 # Confirm capture revision also covers control-only scheduled jobs.
+
+# Repeat native replay including batched twenty-job proposal drain.
