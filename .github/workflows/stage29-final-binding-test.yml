@@ -39,3 +39,5 @@ jobs:
         if: always()
         run: rm -rf "${RUNNER_TEMP}/stage29-final-binding"
 
+
+# Verify capture revision guards included in the exact inactive role schema.
