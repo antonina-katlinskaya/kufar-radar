@@ -1,0 +1,28 @@
+name: Stage 29 real bounded read-only quota comparison
+on:
+  push:
+    branches: [rehearsal/stage29-readiness]
+    paths: ['.github/workflows/stage29-real-read-canary.yml']
+permissions:
+  contents: read
+concurrency:
+  group: stage29-real-read-canary
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: node --check rehearsal/stage29/real_read_canary.mjs
+      - name: Compare bounded real D1 reads without any data writes
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          STAGE29_READONLY_CANARY: '1'
+        run: node rehearsal/stage29/real_read_canary.mjs
