@@ -1,0 +1,152 @@
+[
+  {
+    "tag": "bir-history-2026-12",
+    "name": "bir-20261209T225327Z-48424949653-9a6eb04ad2b318da.enc",
+    "bytes": 36946549,
+    "sha256": "9a6eb04ad2b318da3a5b48abec02cd4d3981adf19bc838d38a08f778436a69a3"
+  },
+  {
+    "tag": "bir-history-2026-12",
+    "name": "bir-20261209T231931Z-48429345119-e3928b873220ac37.enc",
+    "bytes": 37515217,
+    "sha256": "e3928b873220ac37bc40d8baf479eeec4cac4c391cbd23f65a7fd68220f7dffd"
+  },
+  {
+    "tag": "bir-history-2026-12",
+    "name": "bir-20261210T101625Z-48523260892-ca9d4e907b8b54b3.enc",
+    "bytes": 41870417,
+    "sha256": "ca9d4e907b8b54b3aacd18b1dfcc14714685289177ef32e289b4211c8507984f"
+  },
+  {
+    "tag": "bir-history-2026-12",
+    "name": "bir-20261210T141747Z-48566039925-3d60ff85dc3ddccd.enc",
+    "bytes": 44029859,
+    "sha256": "3d60ff85dc3ddccd0c9841c9f5fdde7624fbb70fe9ff452cf65111360fe6a48b"
+  },
+  {
+    "tag": "bir-history-2026-12",
+    "name": "bir-20261211T010807Z-48687608231-e5e232164773b0de.enc",
+    "bytes": 45785855,
+    "sha256": "e5e232164773b0de169d17485874ddfa05cf5be6beadf77e87db644112efa2c0"
+  },
+  {
+    "tag": "bir-history-2026-12",
+    "name": "bir-20261211T145439Z-48807499998-ea2b2d1123ecaac9.enc",
+    "bytes": 50506086,
+    "sha256": "ea2b2d1123ecaac91a5b5707fac17286de82f6c0d0c0bf5f9d68e1311747e067"
+  },
+  {
+    "tag": "bir-history-2026-12",
+    "name": "bir-20261212T010808Z-48910740964-490a003cc9112ec8.enc",
+    "bytes": 51347182,
+    "sha256": "490a003cc9112ec802fc91d81964226e098bfa9d8613cbfc1c27866a1c8aa409"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261209T234451Z-def09bf5a6ec8564.enc",
+    "bytes": 53406,
+    "sha256": "def09bf5a6ec85647b456b187904b611b33ac201a6e4eb8463f6301b189cb1ad"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261210T085014Z-de0535b3a87a2da7.enc",
+    "bytes": 37127,
+    "sha256": "de0535b3a87a2da73eb564ad92ca761541b466f0c95f22cf1c79dd56ab6fe171"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261210T094936Z-18490a705ce2bc84.enc",
+    "bytes": 82257,
+    "sha256": "18490a705ce2bc84b75033729e5b81fdd4988fe94979e1b7e14e83ce5ee67956"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261210T101519Z-5b00a6b399194050.enc",
+    "bytes": 88387,
+    "sha256": "5b00a6b399194050563a3dfcd9fcf341e93a26b55db6078a95a3380ffd932871"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261210T114222Z-309aeafc3a00dbee.enc",
+    "bytes": 286596,
+    "sha256": "309aeafc3a00dbee04078a2bd04e70b2161dedb8cf7ad66dfc160aa9009903ee"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261210T124304Z-7629bc8a530a57ec.enc",
+    "bytes": 295057,
+    "sha256": "7629bc8a530a57ec9456eba80f4076317241a3e0e46fccc5d237887cc068547e"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261210T145404Z-53fe968138c3fdfc.enc",
+    "bytes": 77290,
+    "sha256": "53fe968138c3fdfc3e22bb73f42038823b80d8f0022d8c44a600971402809798"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261210T152101Z-fa2b74a6c48ca3f5.enc",
+    "bytes": 81739,
+    "sha256": "fa2b74a6c48ca3f51b684bc465b76adf88bff3e3405c771820669ad9babaf995"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261210T154038Z-1e448f23e5cd4746.enc",
+    "bytes": 233746,
+    "sha256": "1e448f23e5cd47467c4488ecf1116b01e4e537c53505858211aebd593153cf52"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261210T162439Z-976645f74dc5ca1b.enc",
+    "bytes": 100865,
+    "sha256": "976645f74dc5ca1b308763ff060f869a61b40d92015ce848f7de850b0f93f18e"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261211T001025Z-bfba4d423aca19b3.enc",
+    "bytes": 271138,
+    "sha256": "bfba4d423aca19b3101ece7522bfd3c84eface76c6cf5828042de93aa47ba93f"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261211T020826Z-fefb40e252798dcc.enc",
+    "bytes": 142488,
+    "sha256": "fefb40e252798dcc94d4e88a851a9d4e50f3bbb197ee9dd1f695952b719ffc9c"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261211T025453Z-5f3eca4abc093931.enc",
+    "bytes": 97668,
+    "sha256": "5f3eca4abc0939317c201666c7987c6cfc948bceb19aa4c3557b5fa65c6cbd91"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261211T044951Z-9f2e1d79adfb12e9.enc",
+    "bytes": 98877,
+    "sha256": "9f2e1d79adfb12e946b14bacfa7260ef1a329619aa90f916cb06485d576101a2"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261211T064317Z-82a9333dff0e1753.enc",
+    "bytes": 115968,
+    "sha256": "82a9333dff0e1753898a152b13fba631a3fab02944c63e437b350b30f6ff8a05"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261211T074111Z-33d8bf8241d8de3a.enc",
+    "bytes": 254609,
+    "sha256": "33d8bf8241d8de3a018e844cf9c3be3b00fe768fc8ef5afe2a906d16d3eb87c4"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261211T084339Z-b54291d5c6fb8323.enc",
+    "bytes": 254576,
+    "sha256": "b54291d5c6fb8323f07a0ab5a895ef45946ecca0d26daa3b573ec7f6a771eb6e"
+  },
+  {
+    "tag": "bir-payload-2026-12",
+    "name": "payload-20261211T094111Z-7954ebf64cd7e5f8.enc",
+    "bytes": 252999,
+    "sha256": "7954ebf64cd7e5f8e9e2f8f05e170a8c22a389c509e59bb75c355fb7b1557604"
+  }
+]
