@@ -24,6 +24,14 @@ function yearBuilt(raw) {
 function listingCategory(raw) {
   return String(raw.category??param(raw.ad_parameters,'category')??'');
 }
+// The existing FX guard suppresses pure BYN recalculation. If a category
+// or year also changes, retain the previous BYN amount for that one update
+// so the guard cannot suppress the genuine raw-payload transition.
+function updateByn(old,row,diffs,returned) {
+  return !returned && diffs.some(k=>k==='category'||k==='year_built') &&
+    diffs.every(k=>['price_byn','category','year_built'].includes(k))
+    ? old.price_byn : row.price_byn;
+}
 function addYearDifference(old,row,diffs) {
   const before=JSON.parse(old.raw_json),after=JSON.parse(row.raw_json);
   old.year_built=yearBuilt(before);
@@ -159,7 +167,7 @@ async function scanProfile(env,profile) {
       console.warn('KUFAR_VERIFIED_PROFILE_CONFLICT', {ad_id:r.id,stored:old.profile_id,observed:profile});
       continue;
     }
-    if(diffs.length||returned){writes.push(adsDb.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));for(const k of diffs)writes.push(event(adsDb,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(returned)writes.push(event(adsDb,r.id,now,scanId,'returned'));if(returned||diffs.some(k=>['area','rooms','floor','address','category'].includes(k)))writes.push(enqueue(adsDb,r,now));changed++;}
+    if(diffs.length||returned){writes.push(adsDb.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,updateByn(old,r,diffs,returned),r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));for(const k of diffs)writes.push(event(adsDb,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(returned)writes.push(event(adsDb,r.id,now,scanId,'returned'));if(returned||diffs.some(k=>['area','rooms','floor','address','category'].includes(k)))writes.push(enqueue(adsDb,r,now));changed++;}
     /* Unchanged ads are already in the snapshot; avoid one D1 write per ad per scan. */}
   }
   let nextPending=[...pendingMissing];
@@ -195,7 +203,7 @@ async function scanMarket(env) {
   const groups=[],newProfiles=new Map();
   for(const ad of ads.values()){const writes=[];groups.push(writes);const account=ad.account_id,profile=marketDiscoveryProfile(account),r=parsed(ad,profile),old=prior.get(r.id);if(!accounts.has(account))newProfiles.set(account,ad);
    if(!old){writes.push(adsDb.prepare('INSERT INTO kufar_ads_live(ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)').bind(r.id,profile,now,r.list_time,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),now,now));writes.push(event(adsDb,r.id,now,scanId,'appeared'));writes.push(enqueue(adsDb,r,now));added++;}
-   else {const diffs=['price_eur','price_byn','area','rooms','floor','address','title'].filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);const returned=!old.present;if(diffs.length||returned){writes.push(adsDb.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));for(const k of diffs)writes.push(event(adsDb,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(returned)writes.push(event(adsDb,r.id,now,scanId,'returned'));if(returned||diffs.some(k=>['area','rooms','floor','address','category'].includes(k)))writes.push(enqueue(adsDb,r,now));changed++;}}
+   else {const diffs=['price_eur','price_byn','area','rooms','floor','address','title'].filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);const returned=!old.present;if(diffs.length||returned){writes.push(adsDb.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,updateByn(old,r,diffs,returned),r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));for(const k of diffs)writes.push(event(adsDb,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(returned)writes.push(event(adsDb,r.id,now,scanId,'returned'));if(returned||diffs.some(k=>['area','rooms','floor','address','category'].includes(k)))writes.push(enqueue(adsDb,r,now));changed++;}}
   }
   for(const [account,ad] of newProfiles){const p=ad.account_parameters||[];await db.prepare('INSERT OR IGNORE INTO kufar_profiles(profile_id,account_id,company,contact_names,source,enabled,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?)').bind(marketDiscoveryProfile(account),account,param(p,'name'),param(p,'contact_person'),'market_discovery',1,now,now).run();}
   await batches(adsDb,groups);
