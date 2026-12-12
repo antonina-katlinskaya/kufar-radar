@@ -9,14 +9,18 @@ const unique=a=>[...new Set(a)];
 const tomb=t=>'overlay_deleted_'+t;
 const S=(sql,params=[])=>({sql,params});
 export class NativeBudget{
- constructor(limit=50){this.limit=limit;this.calls=0;this.reads=0;this.writes=0;}
+ constructor(limit=50){this.limit=limit;this.calls=0;this.reads=0;this.writes=0;this.uncertainWrite=false;}
  async batch(db,items){
   if(!items.length)return [];
   if(this.calls>=this.limit)throw Error('D1 per-invocation budget exhausted');
   if(items.some(x=>x.params.length>100||x.sql.length>100000))throw Error('D1 statement bound');
   this.calls++;
-  const result=await db.batch(items.map(x=>db.prepare(x.sql).bind(...x.params)));
-  if(result.length!==items.length||result.some(x=>x.success===false))throw Error('D1 batch rejected');
+  let result;
+  const mutating=items.some(x=>!/^SELECT\b/i.test(x.sql));
+  try{
+   result=await db.batch(items.map(x=>db.prepare(x.sql).bind(...x.params)));
+   if(result.length!==items.length||result.some(x=>x.success===false))throw Error('D1 batch rejected');
+  }catch(e){if(mutating)this.uncertainWrite=true;throw e;}
   for(const x of result){this.reads+=x.meta?.rows_read||0;this.writes+=x.meta?.rows_written||0;}
   return result.map(x=>x.results||[]);
  }
