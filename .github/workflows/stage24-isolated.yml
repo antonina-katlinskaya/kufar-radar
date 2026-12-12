@@ -20,3 +20,8 @@ jobs:
         run: |
           node --check rehearsal/stage24/bridge.mjs
           node rehearsal/stage24/bridge.integration.test.mjs
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Split read equivalence and notification replay
+        run: python -m rehearsal.stage24.test_split_reads
