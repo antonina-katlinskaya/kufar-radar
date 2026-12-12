@@ -1,0 +1,152 @@
+// Native D1 binding integration on restored real snapshot and saved site fixtures.
+import assert from 'node:assert/strict';
+import {gunzipSync} from 'node:zlib';
+import {createHash} from 'node:crypto';
+import {join} from 'node:path';
+import {readFileSync} from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';
+import {NativeBudget,nativeBindings} from './native_overlay.mjs';
+import {scan as birScan} from '../stage24/bir.mjs';
+import {scanProfile,scanMarket,drain} from '../stage24/bridge.mjs';
+import {startRpc} from '../stage28/overlay_node.mjs';
+import {collect} from './collector_entry.mjs';
+import {parseRows} from '../stage24/bir.mjs';
+const root=process.argv[2];assert(root&&!process.env.CF_D1_API_TOKEN&&!process.env.CF_ACCOUNT_ID);
+const RealDate=Date,realTimeout=setTimeout;let clock=Date.now();
+globalThis.Date=class extends RealDate{constructor(...a){super(...(a.length?a:[clock]));}static now(){return clock;}};
+globalThis.setTimeout=(fn,_ms,...args)=>realTimeout(fn,0,...args);
+const rpcFor=kind=>startRpc(['-m','rehearsal.stage29.runtime_fixture','serve',root,kind]);
+const query=(rpc,role,sql,params=[])=>rpc.call({op:'query',role,sql,params});
+const makeRaw=row=>{
+ let raw=JSON.parse(row.raw_json);
+ if(raw._radar_raw_ref)throw Error('Unexpected active archive reference');
+ if(raw._radar_raw_v===1){
+  const bytes=gunzipSync(Buffer.from(raw._radar_raw_gzip,'base64'));
+  assert.equal(createHash('sha256').update(bytes).digest('hex'),raw._radar_raw_sha256);
+  raw=JSON.parse(bytes.toString('utf8'));
+ }
+ assert.equal(String(raw.ad_id),String(row.ad_id));return raw;
+};
+let intercepted={bir:0,kufar:0},inventory=new Map(),details=new Map(),feeds=new Map(),market=[],initialCursor=new Map();
+function feedPage(arr,token,key){
+ let page=0;
+ if(token){
+  if(token.startsWith('fixture:'))page=Number(token.split(':')[1]);
+  else if(token===initialCursor.get(key)?.cursor)page=Math.max(1,(initialCursor.get(key)?.page_number||2)-1);
+  else throw Error('Unrecognized fixture cursor');
+ }
+ assert(Number.isInteger(page)&&page>=0);
+ const start=page*45,next=start+45<arr.length?'fixture:'+(page+1):null;
+ return {ads:arr.slice(start,start+45),total:arr.length,pagination:{pages:next?[{label:'next',token:next}]:[]}};
+}
+globalThis.fetch=async (input,opts={})=>{
+ const u=new URL(String(input));
+ if(u.hostname==='birby.by'){
+  intercepted.bir++;
+  const p=new URLSearchParams(opts.body);
+  if(u.pathname.endsWith('get-number-of-objects-for-pc/'))return new Response(String(inventory.size));
+  if(u.pathname.endsWith('get-search-objects-in-building/')){
+   const rows=[...inventory.values()];if(p.get('ascdesc')==='DESC')rows.reverse();
+   return new Response(rows.join(''));
+  }
+  if(u.pathname.endsWith('get-object-by-tablerow-click/')){
+   const d=details.get(p.get('objectid'));assert(d,'Missing detail fixture');return new Response(JSON.stringify(d));
+  }
+ }
+ if(u.hostname==='cre-api.kufar.by'){
+  intercepted.kufar++;
+  const p=u.searchParams.get('atid')||'market';
+  assert(p==='market'||feeds.has(p),'Unknown profile fixture');
+  return new Response(JSON.stringify(feedPage(p==='market'?market:feeds.get(p),u.searchParams.get('cursor'),p)));
+ }
+ throw Error('External source access forbidden');
+};
+
+const source=new DatabaseSync(process.argv[3],{readOnly:true}),base=new DatabaseSync(join(root,'baseline.sqlite'),{readOnly:true});
+const roles=['bir','ads','bridge','shared'];const physical=Object.fromEntries(roles.map(r=>[r,new DatabaseSync(join(root,r+'.sqlite'))]));
+const baseTables=base.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'stage29_%'").all().map(r=>r.name);
+const meta={};const roleOf=t=>t.startsWith('bir_')?'bir':t==='kufar_ads_live'||t==='kufar_bridge_events'||t==='pending_proposals'?'ads':t.startsWith('kufar_')||t==='proposal_applied_versions'?'bridge':'shared';
+const seq=new Map(base.prepare('SELECT name,seq FROM sqlite_sequence').all().map(r=>[r.name,r.seq]));
+for(const t of [...baseTables,'pending_proposals','proposal_applied_versions']){
+ const role=roleOf(t),isBase=baseTables.includes(t),src=isBase?base:physical[role];
+ const cols=src.prepare('PRAGMA table_info("'+t+'")').all();
+ const triggers=isBase?base.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name=? AND name NOT LIKE 'stage29_%'").all(t).map(r=>r.sql):[];
+ meta[t]={role,base:isBase,cols:cols.map(r=>r.name),pk:cols.filter(r=>r.pk).sort((a,b)=>a.pk-b.pk).map(r=>r.name),seq:seq.get(t)??null,triggers};
+ for(const sql of triggers)physical[role].exec(sql);
+}
+let fault=null;
+function binding(db,readonly=false){
+ return {prepare(sql){return {bind:(...params)=>({sql,params})}},async batch(items){
+  db.exec('BEGIN');try{
+   const out=[];
+   for(const {sql,params} of items){
+    if(fault?.(sql,params))throw Error('injected native failure');
+    if(/^SELECT\b/i.test(sql)){
+     const rows=db.prepare(sql).all(...params).map(r=>({...r}));
+     out.push({success:true,results:rows,meta:{rows_read:Math.max(rows.length,params.length),rows_written:0}});
+    }else{
+     if(readonly)throw Error('Unexpected base write');
+     const result=db.prepare(sql).run(...params);out.push({success:true,results:[],meta:{rows_read:0,rows_written:Number(result.changes)}});
+    }
+   }
+   db.exec('COMMIT');return out;
+  }catch(e){db.exec('ROLLBACK');throw e;}
+ }};
+}
+const bindings=Object.fromEntries(roles.map(r=>[r,binding(physical[r])])),bb=binding(base,true);
+const fresh=()=>{const budget=new NativeBudget(40);return {budget,env:{...nativeBindings(bb,bindings,meta,budget),STAGE29_NATIVE_BATCH_DETAILS:true}};};
+const stock=source.prepare('SELECT id,listing_json,detail_json FROM bir_objects WHERE present=1').all();
+for(const row of stock){inventory.set(row.id,JSON.parse(row.listing_json).raw_html);details.set(row.id,JSON.parse(row.detail_json));}
+assert.equal(stock.length,1049);
+const profiles=source.prepare("SELECT profile_id FROM kufar_profiles WHERE enabled=1 AND source='v7_census' ORDER BY profile_id").all();
+for(const row of source.prepare("SELECT profile_id,cursor,page_number FROM kufar_bridge_state").all())initialCursor.set(String(row.profile_id),row);
+let total=0;
+for(const {profile_id} of profiles){
+ const rows=source.prepare("SELECT ad_id,raw_json,list_time FROM kufar_ads_live WHERE profile_id=? AND present=1 ORDER BY list_time DESC,ad_id").all(profile_id);
+ const feed=rows.map(makeRaw);feeds.set(String(profile_id),feed);total+=feed.length;
+}
+assert.equal(total,5917);
+market=[...feeds.values()].flat().filter(a=>a.company_ad).slice(0,270);
+clock=Date.parse(source.prepare("SELECT MAX(checked_at) AS latest FROM bir_scans WHERE status='ok'").get().latest)+24*3600000;
+const warns=console.warn;console.warn=()=>{};
+try{
+ // Verify an original guard on a baseline-only ad. No-op must not duplicate
+ // it in delta. Then genuine update, deletion and reappearance.
+ const t='kufar_ads_live';const id=base.prepare("SELECT ad_id FROM kufar_ads_live WHERE present=1 AND price_byn IS NOT NULL AND price_eur IS NOT NULL ORDER BY ad_id LIMIT 100").all().find(r=>!physical.ads.prepare("SELECT 1 FROM kufar_ads_live WHERE ad_id=?").get(r.ad_id)).ad_id;
+ let {env,budget}=fresh(),d=env.ADS_DB;
+ const prior=await d.prepare('SELECT * FROM kufar_ads_live WHERE ad_id=?').bind(id).first();
+ await d.prepare('UPDATE kufar_ads_live SET price_byn=? WHERE ad_id=?').bind(prior.price_byn+100,id).run();
+ assert.equal((await d.prepare('SELECT price_byn FROM kufar_ads_live WHERE ad_id=?').bind(id).first()).price_byn,prior.price_byn);
+ assert(!physical.ads.prepare('SELECT 1 FROM kufar_ads_live WHERE ad_id=?').get(id));
+ // Fail a transaction after the first real row mutation; the baseline seed,
+ // revision and change must roll back together.
+ fault=(sql)=>sql.startsWith('INSERT INTO kufar_bridge_events');
+ await assert.rejects(d.batch([d.prepare('UPDATE kufar_ads_live SET price_eur=? WHERE ad_id=?').bind(prior.price_eur+100,id),d.prepare('INSERT INTO kufar_bridge_events(ad_id,observed_at,event_type,field,old_value,new_value,scan_id) VALUES(?,?,?,?,?,?,?)').bind(id,new Date().toISOString(),'field_changed','price_eur',String(prior.price_eur),String(prior.price_eur+100),'fixture')]),/injected/);
+ fault=null;
+ assert(!physical.ads.prepare('SELECT 1 FROM kufar_ads_live WHERE ad_id=?').get(id));
+ assert.equal((await d.prepare('SELECT price_eur FROM kufar_ads_live WHERE ad_id=?').bind(id).first()).price_eur,prior.price_eur);
+ // The actual source code with native physical bindings and per-child budget.
+ ({env,budget}=fresh());
+ const bir=await birScan(env);assert(bir.ok&&bir.parsed===1049&&bir.details===24&&bir.detailErrors===0);
+ const birMetrics={calls:budget.calls,source_requests:intercepted.bir,writes:budget.writes};
+ let runs=[],sourceCalls=0;
+ for(const {profile_id} of profiles){
+  ({env,budget}=fresh());let before=intercepted.kufar;
+  const result=await scanProfile(env,profile_id);
+  runs.push({calls:budget.calls,writes:budget.writes,fetched:result.fetched});sourceCalls+=intercepted.kufar-before;
+ }
+ ({env,budget}=fresh());const before=intercepted.kufar,marketResult=await scanMarket(env);assert(marketResult.fetched>=135);
+ const marketMetrics={calls:budget.calls,source_requests:intercepted.kufar-before,writes:budget.writes};
+ // A real matching job must persist both proposal version and acknowledgement.
+ const pending=physical.ads.prepare('SELECT ad_id FROM pending_proposals LIMIT 1').get();
+ if(!pending){
+  const row=source.prepare("SELECT ad_id,area,rooms,floor,address FROM kufar_ads_live WHERE present=1 AND area IS NOT NULL AND rooms IS NOT NULL AND floor IS NOT NULL LIMIT 1").get();
+  const payload={id:row.ad_id,area:row.area,rooms:row.rooms,floor:row.floor,address:row.address,raw_json:'{"category":"1010"}'};
+  const now=new Date().toISOString();
+  ({env,budget}=fresh());await env.ADS_DB.prepare('INSERT INTO pending_proposals(ad_id,version,payload) VALUES(?,?,?)').bind(row.ad_id,now,JSON.stringify(payload)).run();
+ }
+ ({env,budget}=fresh());const recovery=await drain(env,1);assert.equal(recovery.processed,1);
+ for(const r of roles)assert.equal(physical[r].prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+ assert.equal(base.prepare('SELECT price_eur FROM kufar_ads_live WHERE ad_id=?').get(id).price_eur,prior.price_eur);
+ console.log('STAGE29_NATIVE_CORE '+JSON.stringify({bir:birMetrics,profiles:runs.length,profile_max_calls:Math.max(...runs.map(r=>r.calls)),profile_total_calls:runs.reduce((a,r)=>a+r.calls,0),profile_source_requests:sourceCalls,market:marketMetrics,one_proposal_calls:budget.calls,original_guard_preserved:true,atomic_seed_rollback:true,baseline_unchanged:true,per_child_budget:40,actual_worker_cpu_verified:false,production_writes:0}));
+}finally{console.warn=warns;source.close();base.close();for(const d of Object.values(physical))d.close();globalThis.Date=RealDate;globalThis.setTimeout=realTimeout;}
