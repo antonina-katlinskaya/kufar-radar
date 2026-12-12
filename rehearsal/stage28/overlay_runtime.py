@@ -62,7 +62,7 @@ def metadata(source):
     return meta
 def initialize(db,meta,role):
     # This is a new EMPTY delta database. Never run on an existing baseline.
-    if db.query("SELECT name FROM sqlite_schema WHERE type='table'"):raise ValueError("Delta target must be empty")
+    if db.query("SELECT name FROM sqlite_schema WHERE type='table' AND name<>'_cf_KV'"):raise ValueError("Delta target must be empty")
     stmts=[]
     for t,m in meta.items():
         if m["role"]!=role:continue
