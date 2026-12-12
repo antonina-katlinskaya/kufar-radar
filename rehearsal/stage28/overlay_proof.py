@@ -50,7 +50,7 @@ def make_overlay(base,current,path,tables):
             if change=="delete":
                 out.execute(statement(tomb,pk),key_for(row,idx));counts["deleted"]+=1
             else:
-                out.execute(statement(t,cols),row);counts[change+"d"]+=1
+                out.execute(statement(t,cols),row);counts[{"insert":"inserted","update":"updated"}[change]]+=1
         for ddl in ddl_for(base,"index",t):out.execute(ddl)
         set_sequence(out,t,sequence_map(current))
         counts["overlay_rows"]=counts["inserted"]+counts["updated"]
