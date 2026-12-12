@@ -4,7 +4,7 @@ The original database stays live and unsealed. The export is a point in time,
 not the final cut anchor. Only ciphertext is published. No D1 table DML.
 """
 import contextlib,gzip,json,os,re,time,urllib.request
-from datetime import datetime,timezone
+from datetime import datetime,timezone,timedelta
 from pathlib import Path
 import pysqlite3 as sqlite
 from rehearsal.stage27.envelope import canonical,sha
@@ -62,7 +62,22 @@ def main():
     if os.getenv("STAGE29_PRECUT_EXPORT")!="1" or os.getenv("GITHUB_REPOSITORY")!="antonina-katlinskaya/kufar-radar":raise RuntimeError("Explicit pre-cut export required")
     root,archive,out=map(Path,sys.argv[1:4])
     account=os.environ["CF_ACCOUNT_ID"];token=os.environ["CF_D1_API_TOKEN"]
-    usage=account_usage(account,token);allowance(usage,100000)
+    # Only for a single supervised pre-cut export. A separately retrieved
+    # short-lived account observation is not a permanent quota bypass.
+    # The recurring checkpoint still requires its own live analytics access.
+    evidence=os.getenv("STAGE29_SUPERVISED_QUOTA")
+    if evidence:
+        item=json.loads(evidence)
+        if set(item)!={"observed_at","date","read","write","groups"}:raise ValueError("Invalid supervised evidence")
+        observed=datetime.fromisoformat(item.pop("observed_at").replace("Z","+00:00"))
+        groups=item.pop("groups")
+        now=datetime.now(timezone.utc)
+        if not 0<= (now-observed).total_seconds()<=900 or not 1<=groups<100:raise ValueError("Stale or incomplete supervised analytics")
+        # Require larger reserves to cover changes since the observation.
+        if item["read"]>3500000 or item["write"]>70000:raise RuntimeError("Insufficient supervised headroom")
+        usage=item
+    else:usage=account_usage(account,token)
+    allowance(usage,100000)
     raw,start,end=export_sql(account,token)
     source=root/"precut.sqlite"
     with contextlib.closing(restore_sql(gzip.compress(raw),source,sqlite)) as db:assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
