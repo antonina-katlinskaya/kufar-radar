@@ -5,6 +5,8 @@ from pathlib import Path
 from datetime import datetime, timezone
 from rehearsal.stage24.split_reads import SCHEMA, read_changed_matches, SplitSnapshotReader
 from rehearsal.stage24.price_alerts import main
+from rehearsal.stage24.source_snapshot import history_db, load_bir_snapshot, load_kufar_profile_snapshot
+from rehearsal.stage24.schema_additions import apply_to_sqlite_copies
 
 class DB:
     def __init__(self,path):
@@ -102,6 +104,35 @@ with tempfile.TemporaryDirectory() as tmp:
     result2=main(**kwargs)
     assert result2['queued']==0
     assert bridge.query("SELECT COUNT(*) AS n FROM kufar_price_alert_queue")[0]['n']==expected_new
+    # Exercise the actual copied snapshot functions, not just adapter queries.
+    # Preserve latest listing price, stale-source guards and original raw payloads.
+    now=datetime.now(timezone.utc).isoformat()
+    bir.conn.executescript("ALTER TABLE bir_scans ADD COLUMN parsed_count INTEGER; ALTER TABLE bir_scans ADD COLUMN error TEXT;")
+    bridge.conn.executescript("ALTER TABLE kufar_bridge_state ADD COLUMN cursor TEXT; ALTER TABLE kufar_bridge_state ADD COLUMN last_cycle_at TEXT; ALTER TABLE kufar_bridge_state ADD COLUMN last_success_at TEXT; ALTER TABLE kufar_import_scans ADD COLUMN observed_at TEXT; ALTER TABLE kufar_import_scans ADD COLUMN status TEXT; ALTER TABLE kufar_import_scans ADD COLUMN error TEXT;")
+    bir.execute("INSERT INTO bir_scans(status,checked_at,parsed_count) VALUES('ok',?,1)",[now])
+    bir.execute("UPDATE bir_objects SET present=0 WHERE id<>'b000'")
+    listing={"raw_html":'<td class="item__price flat" style="color:#007952"><span class="tprice">105 €</span></td>'}
+    bir.execute("UPDATE bir_objects SET listing_json=? WHERE id='b000'",[json.dumps(listing)])
+    bridge.execute("INSERT INTO kufar_bridge_state(profile_id,cursor,last_cycle_at,last_success_at) VALUES('p1',NULL,?,?)",[now,now])
+    ads.execute("UPDATE kufar_ads_live SET raw_json=? WHERE ad_id='a000'",[json.dumps({"source_fixture":True})])
+    split=history_db(bir_db=bir,ads_db=ads,bridge_db=bridge)
+    objects,checked=load_bir_snapshot(split)
+    assert len(objects)==1 and checked==now
+    assert objects[0].price_fast_eur==105 and objects[0].raw['detail_special_price_eur']==100
+    listings,state=load_kufar_profile_snapshot(split,'p1')
+    assert len(listings)==94 and state['last_success_at']==now
+    assert next(x for x in listings if x.ad_id=='a000').raw['source_fixture'] is True
+    bridge.execute("UPDATE kufar_bridge_state SET last_success_at='2000-01-01T00:00:00Z' WHERE profile_id='p1'")
+    try:load_kufar_profile_snapshot(split,'p1')
+    except RuntimeError as e:assert 'stale' in str(e)
+    else:raise AssertionError('stale profile accepted')
+    apply_to_sqlite_copies(bir=bir.conn,ads=ads.conn,bridge=bridge.conn)
+    apply_to_sqlite_copies(bir=bir.conn,ads=ads.conn,bridge=bridge.conn)
+    plan_bir=bir.query("EXPLAIN QUERY PLAN SELECT checked_at FROM bir_scans ORDER BY checked_at DESC LIMIT 1")
+    plan_kufar=bridge.query("EXPLAIN QUERY PLAN SELECT status,error FROM kufar_import_scans WHERE profile_id=? ORDER BY observed_at DESC LIMIT 1",['p1'])
+    assert any('rehearsal_bir_scan_time' in r['detail'] for r in plan_bir)
+    assert any('rehearsal_kufar_scan_profile_time' in r['detail'] for r in plan_kufar)
+    print(json.dumps(dict(stage24_snapshots_and_indexes=True,bir_objects=len(objects),kufar_listings=len(listings),fresh_price=objects[0].price_fast_eur,stale_rejected=True,indexes_used=2,ddl_idempotent=True,production_writes=0)))
     for db in (ads,bir,bridge,shared,mono):
         assert db.query("PRAGMA integrity_check")[0]['integrity_check']=='ok'
         db.conn.close()
