@@ -26,6 +26,11 @@ jobs:
           node rehearsal/stage24/bridge.integration.test.mjs
           node rehearsal/stage24/bir.integration.test.mjs
           python -m rehearsal.stage24.test_split_reads
+      - name: Syntax check native candidates
+        run: |
+          node --check rehearsal/stage29/native_overlay.mjs
+          node --check rehearsal/stage29/native_schedule.mjs
+          node --check rehearsal/stage29/test_native_core.mjs
       - name: Fetch exact snapshots
         env:
           GH_TOKEN: ${{ github.token }}
@@ -77,3 +82,5 @@ jobs:
 # Repeat after restricting native metadata to verified collector table keys.
 
 # Verify native point optimization and mixed Python/native guard compatibility.
+
+# Retry after correcting generated regular-expression literal.
