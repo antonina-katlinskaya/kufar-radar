@@ -29,6 +29,8 @@ jobs:
           node rehearsal/stage24/bridge.integration.test.mjs
           node rehearsal/stage24/bir.integration.test.mjs
           python -m rehearsal.stage24.test_split_reads
+      - name: Cache revision and tombstone regression
+        run: python -m rehearsal.stage29.test_overlay_cache
       - name: Durable cutover gate
         run: python -m rehearsal.stage29.cutover_gate
       - name: Fetch exact snapshots
