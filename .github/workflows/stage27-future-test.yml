@@ -1,0 +1,21 @@
+name: Stage 27 future checkpoint regression
+on:
+  push:
+    branches: [rehearsal/stage27-backup]
+    paths: ['rehearsal/stage27/future_checkpoint.py', 'rehearsal/stage27/test_future_checkpoint.py', '.github/workflows/stage27-future-test.yml']
+permissions:
+  contents: read
+jobs:
+  future-checkpoint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography
+      - run: python -m rehearsal.stage27.envelope
+      - run: python -m rehearsal.stage27.test_future_checkpoint
