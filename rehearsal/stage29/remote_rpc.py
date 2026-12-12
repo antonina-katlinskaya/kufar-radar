@@ -6,17 +6,26 @@ the whole job. A lost transport acknowledgement retains the gate owner.
 """
 import json,sys,os
 from .runtime_entry import remote_runtime,new_run_id
+from .tick_ledger import claim,release_tick,validate_slot
 ROLES={"bir","ads","bridge","shared"}
 def serve(runtime,source,sink,kind):
+    slot=os.getenv("STAGE29_SCHEDULED_SLOT") or None
+    if slot is not None:validate_slot(kind,slot)
     runtime.acquire(new_run_id(kind))
-    finished=False
+    tick=claim(runtime,kind,slot) if slot else None
+    duplicate=bool(slot and tick is None)
+    if duplicate:runtime.release()
+    finished=duplicate
     for line in source:
         try:
             req=json.loads(line);op=req["op"]
-            if op=="metrics":result=runtime.metrics()
+            if op=="admission":result={"admitted":not duplicate,"duplicate_tick":duplicate}
+            elif op=="metrics":result=runtime.metrics()
             elif op in ("finish","abort"):
                 if finished:raise ValueError("Already finished")
-                runtime.release();finished=True;result={"released":True,"success":op=="finish"}
+                if tick is not None:release_tick(runtime,tick,op=="finish")
+                else:runtime.release()
+                finished=True;result={"released":True,"success":op=="finish"}
             elif finished:raise ValueError("Runtime already finished")
             else:
                 role=req.get("role")
