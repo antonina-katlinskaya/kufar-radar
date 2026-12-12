@@ -4,7 +4,6 @@ Only one existing archive is consulted, read-only, with a fixed 5,000-row cap.
 """
 import json,os,sys,gzip
 from pathlib import Path
-import pysqlite3 as sqlite
 from rehearsal.stage27.envelope import legacy_decrypt,sha,canonical
 from rehearsal.stage27.verify import verify_packets
 from rehearsal.stage28.d1_overlay_transport import D1Rest
@@ -33,6 +32,7 @@ def verify_inventory_rows(rows,base_payloads,all_payloads,extension_stamps,base_
     return {"original":len(original),"additional":len(rows)-len(original)}
 
 def main():
+    import pysqlite3 as sqlite
     source,out=map(Path,sys.argv[1:3])
     token=os.environ.pop("CF_D1_API_TOKEN");account=os.environ.pop("CF_ACCOUNT_ID")
     inv=json.loads(Path("rehearsal/stage27/legacy_inventory.json").read_text())
