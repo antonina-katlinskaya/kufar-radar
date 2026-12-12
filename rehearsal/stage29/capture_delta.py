@@ -12,6 +12,19 @@ from rehearsal.stage28.overlay_runtime import ROLES
 from rehearsal.stage27.verify import database_fingerprint,q
 from rehearsal.stage29.runtime_entry import SCHEMA_SQL
 import pysqlite3 as sqlite
+# Control/ledger transitions must increment the shared revision as well.
+# Otherwise a completed job that made no data mutations could race capture.
+CONTROL_REVISION_DDL=[
+ (f"CREATE TRIGGER stage29_capture_rev_{table}_{op.lower()} AFTER {op} ON {table} BEGIN UPDATE overlay_revision SET expected=rev,rev=rev+1 WHERE id=1; END",[])
+ for table in ("cutover_control","cutover_owners","stage29_tick_runs")
+ for op in ("INSERT","UPDATE","DELETE")
+]
+def install_capture_guards(db):
+    db.batch(CONTROL_REVISION_DDL)
+def verify_capture_guards(db):
+    expected={sql.split()[2]:sql for sql,_ in CONTROL_REVISION_DDL}
+    actual={r["name"]:r["sql"] for r in db.query("SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name LIKE 'stage29_capture_rev_%'")}
+    if actual!=expected:raise CaptureBusy("Missing or altered capture revision guards")
 class CaptureBusy(RuntimeError):pass
 class CaptureBudget(RuntimeError):pass
 class Budget:
@@ -85,6 +98,7 @@ def capture(rt,destination,read_allowance):
     dest=Path(destination)
     if dest.exists():raise FileExistsError("Refuse to replace captured set")
     budget=Budget(rt.clients,read_allowance)
+    verify_capture_guards(rt.clients["shared"])
     before=marker(rt,budget)
     dest.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="capture-stage-",dir=dest.parent) as tmp:
