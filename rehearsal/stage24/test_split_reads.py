@@ -49,6 +49,8 @@ def setup(ads,bir,bridge,shared):
     bir.conn.executescript("CREATE TABLE bir_events(object_id TEXT, observed_at TEXT); CREATE INDEX bir_events_time_object ON bir_events(observed_at,object_id); CREATE TABLE bir_scans(status TEXT, checked_at TEXT);")
     bridge.conn.executescript("CREATE INDEX kufar_proposals_computed_ad ON kufar_match_proposals(computed_at,ad_id); CREATE INDEX kufar_proposals_bir ON kufar_match_proposals(proposed_bir_id,ad_id); CREATE TABLE kufar_profiles(profile_id TEXT); CREATE TABLE kufar_bridge_state(profile_id TEXT); CREATE TABLE kufar_import_scans(profile_id TEXT); CREATE TABLE kufar_price_alert_queue(id INTEGER PRIMARY KEY AUTOINCREMENT,ad_id TEXT,bir_id TEXT,kufar_eur INTEGER,bir_eur INTEGER,message TEXT,created_at TEXT,status TEXT,sent_at TEXT,attempts INTEGER DEFAULT 0,error TEXT);")
     shared.conn.executescript("CREATE TABLE service_state(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT);")
+    ads.conn.executescript("CREATE TABLE pending_proposals(ad_id TEXT PRIMARY KEY,version TEXT NOT NULL,payload TEXT NOT NULL); CREATE INDEX pending_proposals_version_ad ON pending_proposals(version,ad_id);")
+    bridge.conn.execute("CREATE TABLE proposal_applied_versions(ad_id TEXT PRIMARY KEY,version TEXT NOT NULL)")
     clock="2026-12-12T10:00:00+00:00";recent="2026-12-12T09:30:00+00:00";old="2026-12-10T10:00:00+00:00";since="2026-12-12T09:00:00+00:00"
     for i in range(95):
         aid=f"a{i:03}"; bid=f"b{i:03}"
@@ -94,15 +96,23 @@ with tempfile.TemporaryDirectory() as tmp:
             delivered.append(message)
             return {"ok":True}
     kwargs=dict(owner_db=shared,ads_db=ads,bir_db=bir,bridge_db=bridge,shared_db=shared,telegram_factory=MockTelegram,clock=datetime.fromisoformat(clock))
+    ads.execute("INSERT INTO pending_proposals VALUES('a003',?, '{}')",[clock])
     result=main(**kwargs)
     expected_new=sum(x['review_status']=='PRICE_REVIEW' and not(x['previous_bir_id']==x['bir_id'] and x['previous_lower']==1 and x['previous_kufar']==90 and x['previous_bir']==100) for x in expected)
-    assert result['queued']==expected_new
-    assert result['sent']==min(10,expected_new)
+    assert result['queued']==expected_new-1
+    assert result['deferred']==1 and result['watermark_held']
+    assert shared.query("SELECT value FROM service_state WHERE key='price_alerts_last_checked'")[0]['value']==since
+    assert not bridge.query("SELECT id FROM kufar_price_alert_queue WHERE ad_id='a003'")
+    assert result['sent']==min(10,expected_new-1)
     assert len(delivered)==result['sent']
+    ads.execute("DELETE FROM pending_proposals WHERE ad_id='a003'")
+    result2=main(**kwargs)
+    assert result2['queued']==1 and not result2['watermark_held']
+    assert len(bridge.query("SELECT id FROM kufar_price_alert_queue WHERE ad_id='a003'"))==1
     # Replay old cursor deliberately: existing state must suppress duplicate alert rows.
     shared.execute("UPDATE service_state SET value=? WHERE key='price_alerts_last_checked'",[since])
-    result2=main(**kwargs)
-    assert result2['queued']==0
+    result3=main(**kwargs)
+    assert result3['queued']==0
     assert bridge.query("SELECT COUNT(*) AS n FROM kufar_price_alert_queue")[0]['n']==expected_new
     # Exercise the actual copied snapshot functions, not just adapter queries.
     # Preserve latest listing price, stale-source guards and original raw payloads.
@@ -136,4 +146,4 @@ with tempfile.TemporaryDirectory() as tmp:
     for db in (ads,bir,bridge,shared,mono):
         assert db.query("PRAGMA integrity_check")[0]['integrity_check']=='ok'
         db.conn.close()
-    print(json.dumps(dict(stage24_split_alerts=True,reference_rows=len(expected),split_rows=len(actual),new_alerts=expected_new,duplicate_alerts=0,snapshot_routes=True,production_writes=0,telegram_real_messages=0)))
+    print(json.dumps(dict(stage24_split_alerts=True,reference_rows=len(expected),split_rows=len(actual),new_alerts=expected_new,duplicate_alerts=0,deferred_until_matching_recovered=1,snapshot_routes=True,production_writes=0,telegram_real_messages=0)))
