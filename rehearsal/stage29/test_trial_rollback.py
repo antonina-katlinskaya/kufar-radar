@@ -41,6 +41,8 @@ def main():
         rt.release()
         reject(lambda:plan(clients,cfg,meta))
         rt.gate.close(1)
+        reject(lambda:plan(clients,cfg,meta,max_rows=1))
+        reject(lambda:plan(clients,cfg,meta,max_bytes=1))
         planned=plan(clients,cfg,meta)
         assert sum(len(p["rows"]) for p in planned.values())>=2
         reject(lambda:unseal_local(clients,cfg,meta,planned))
@@ -84,11 +86,13 @@ def main():
             stmts.extend((r["sql"],[]) for r in triggers)
             if stmts:d.batch(stmts)
         assert total==4712
+        before_queries=target.queries
         plan2=plan(actual,cfg2,meta)
         size=sum(len(json.dumps(p,ensure_ascii=False).encode()) for p in plan2.values())
         report2=reconcile(actual,cfg2,meta,plan2)
         assert unseal_local(actual,cfg2,meta,plan2)["source_unsealed"]
         assert database_fingerprint(target.c)==database_fingerprint(other)
+        rollback_queries=target.queries-before_queries
         growth=(target.c.execute("PRAGMA page_count").fetchone()[0]-before_pages)*page_size
-        print("STAGE29_TRIAL_ACTUAL_DIFF "+json.dumps({"historical_delta_rows":total,"serialized_delta_bytes":size,"local_file_growth_bytes":growth,"full_original_fingerprint_matched":True,"batches":report2["batches"],"mutations":report2["mutations"],"production_writes":0}),flush=True)
+        print("STAGE29_TRIAL_ACTUAL_DIFF "+json.dumps({"historical_delta_rows":total,"serialized_delta_bytes":size,"local_file_growth_bytes":growth,"baseline_queries":rollback_queries,"full_original_fingerprint_matched":True,"batches":report2["batches"],"mutations":report2["mutations"],"production_writes":0}),flush=True)
 if __name__=="__main__":main()
