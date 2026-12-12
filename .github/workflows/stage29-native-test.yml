@@ -40,6 +40,20 @@ jobs:
         run: python -m rehearsal.stage28.restore_pair "${RUNNER_TEMP}/stage29-native" "${RUNNER_TEMP}/stage29-native"
       - name: Prepare disposable sealed baseline and four deltas
         run: python -m rehearsal.stage29.runtime_fixture prepare "${RUNNER_TEMP}/stage29-native/runtime" "${RUNNER_TEMP}/stage29-native/a.sqlite" "${RUNNER_TEMP}/stage29-native/b.sqlite"
+      - name: Generate disabled native deployment manifests
+        run: |
+          python -m rehearsal.stage29.build_native_manifest "${RUNNER_TEMP}/stage29-native/runtime/config.json" "${RUNNER_TEMP}/stage29-native/runtime/baseline.sqlite" "${RUNNER_TEMP}/stage29-native/generated"
+          python - <<'PY'
+          import tomllib,os
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"],"stage29-native","generated")
+          for kind in ("bir","bridge","child"):
+              data=tomllib.loads((root/f"wrangler-{kind}.toml").read_text())
+              assert data["vars"]["STAGE29_NATIVE_ENABLED"]=="0" and not data["workers_dev"] and "triggers" not in data
+              assert len(data["d1_databases"])==5
+              assert ("services" in data)==(kind!="child")
+          print("STAGE29_NATIVE_MANIFEST verified=true workers=3 enabled=false schedules=0")
+          PY
       - name: Verify paginated capture
         run: python -m rehearsal.stage29.test_capture_delta "${RUNNER_TEMP}/stage29-native/runtime"
       - name: Verify native core against restored data
