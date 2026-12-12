@@ -104,7 +104,9 @@ export function listingDifferences(before,after) {
   const comparable=oldHtml!==null&&newHtml!==null&&
     htmlCells(before.raw_html)===before.raw_cells_json&&htmlCells(after.raw_html)===after.raw_cells_json;
   if(before.raw_cells_json!==after.raw_cells_json&&(!comparable||htmlCells(oldHtml)!==htmlCells(newHtml))) deltas.push('raw_cells_json');
-  if(JSON.stringify(before.prices_eur??null)!==JSON.stringify(after.prices_eur??null)&&!deltas.includes('raw_cells_json')) deltas.push('prices_eur');
+  // The deployed trigger ignores raw_cells_json noise. Record a genuine EUR
+  // price transition separately, even when it also changes the visible cells.
+  if(JSON.stringify(before.prices_eur??null)!==JSON.stringify(after.prices_eur??null)) deltas.push('prices_eur');
   return {deltas,htmlChanged:comparable?oldHtml!==newHtml:before.raw_html!==after.raw_html};
 }
 
