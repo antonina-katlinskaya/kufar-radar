@@ -1,0 +1,34 @@
+name: Stage 29 bounded reversible trial rollback
+on:
+  push:
+    branches: [rehearsal/stage29-readiness]
+    paths: ['.github/workflows/stage29-trial-rollback.yml','rehearsal/stage29/trial_rollback.py','rehearsal/stage29/test_trial_rollback.py']
+permissions:
+  contents: read
+jobs:
+  rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Restore exact historical fixtures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/trial-rollback"
+          gh release download bir-history-2026-12 -R "$GITHUB_REPOSITORY" -p 'bir-20261211T145439Z-48807499998-ea2b2d1123ecaac9.enc' -D "$RUNNER_TEMP/trial-rollback"
+          gh release download bir-history-2026-12 -R "$GITHUB_REPOSITORY" -p 'bir-20261212T010808Z-48910740964-490a003cc9112ec8.enc' -D "$RUNNER_TEMP/trial-rollback"
+          python -m rehearsal.stage28.restore_pair "$RUNNER_TEMP/trial-rollback" "$RUNNER_TEMP/trial-rollback"
+      - name: Reconcile new records, test interrupted return and preserve seal until readback
+        run: python -m rehearsal.stage29.test_trial_rollback "$RUNNER_TEMP/trial-rollback/a.sqlite"
+      - if: always()
+        run: rm -rf "$RUNNER_TEMP/trial-rollback"
