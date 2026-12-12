@@ -74,6 +74,7 @@ class Runtime:
         self.owner=run_id
     def release(self):
         if self.owner is None:raise RuntimeError("Runtime not admitted")
+        if any(getattr(c,"uncertain_write",False) for c in self.clients.values()):raise RuntimeError("Uncertain write acknowledgement; owner retained for reconciliation")
         self.gate.leave(self.owner,"overlay",self.cfg["epoch"])
         self.owner=None
     def role(self,role):
