@@ -1,0 +1,104 @@
+"""Sealed recovery phase only. No automatic unseal, routing or gate changes."""
+from . import trial_capacity as cap
+
+
+def validate_sequences(initial, current, targets):
+    def index(rows):
+        out = {r["name"]: r["seq"] for r in rows}
+        if len(out) != len(rows) or any(type(v) is not int or v < 0 for v in out.values()):
+            raise RuntimeError("Invalid sequence inventory")
+        return out
+    start, now, end = map(index, (initial, current, targets))
+    if start.keys() != now.keys() or start.keys() != end.keys():
+        raise RuntimeError("Sequence inventory changed")
+    if any(not start[k] <= now[k] <= end[k] for k in start):
+        raise RuntimeError("Sequence outside recovery interval")
+
+
+def budget(size, usage, reads, writes, rows, nbytes):
+    if any(type(x) is not int or x < 0 for x in (reads, writes)):
+        raise RuntimeError("Missing recovery metrics")
+    if reads >= cap.ROLLBACK_READ_ALLOWANCE or writes >= cap.ROLLBACK_WRITE_ALLOWANCE:
+        raise RuntimeError("Recovery allowance exhausted")
+    return cap.check(size, usage, rows, nbytes)
+
+
+def recover(account, token, analytics_token, cfg, initial_sequences, verify_exclusion,
+            *, expected_plan=None):
+    """Caller holds durable exclusive coordinator lease and independent backup.
+    verify_exclusion must recheck both, including legacy and native writer fences.
+    First call returns only a plan digest. Pin it externally across retries.
+    """
+    import json
+    from . import trial_rollback as rb
+    from .runtime_entry import validate_config, SCHEMA_SQL, ORIGINAL, schema_metadata, digest
+    from .prepare_inactive_roles import BINDINGS
+    from .daily_checkpoint import account_usage
+    from rehearsal.stage28.d1_overlay_transport import D1Rest
+
+    validate_config(cfg)
+    rb.require(cfg["bindings"] == BINDINGS, "Unexpected binding set")
+    clients = {}
+    for role, b in BINDINGS.items():
+        clients[role] = D1Rest(account, token, b["id"], readonly=True,
+                               expected_name=b["name"], allowed_ids={b["id"]})
+    base = clients["baseline"]
+    usage = account_usage(account, analytics_token)
+    rows, nbytes = cap.MAX_TRIAL_ROWS, cap.MAX_TRIAL_BYTES
+
+    def guard():
+        rb.require(verify_exclusion(cfg) is True, "Missing exclusive fence or checkpoint")
+        rb.require(not any(d.uncertain_write for d in clients.values()), "Uncertain D1 result")
+        read, written = (sum(d.metrics[k] for d in clients.values())
+                         for k in ("rows_read", "rows_written"))
+        return budget(base._req("", None)["file_size"], usage, read, written, rows, nbytes)
+
+    def access(db):
+        rb.require(any(db is d for d in clients.values()), "Foreign recovery client")
+
+    def metadata():
+        schema = base.query(SCHEMA_SQL)
+        original = [r for r in schema if r["tbl_name"] in ORIGINAL
+                    and not r["name"].startswith("stage29_")]
+        rb.require(digest({"schema": original, "sequences": initial_sequences})
+                   == cfg["schema_digest"], "Anchor schema or sequence drift")
+        return schema_metadata(base, schema=schema)[0]
+
+    def snapshot():
+        meta = metadata()
+        data = rb.plan(clients, cfg, meta, access=access,
+                       max_rows=cap.MAX_TRIAL_ROWS, max_bytes=cap.MAX_TRIAL_BYTES)
+        targets = [{"name": k, "seq": v["seq"]} for k, v in data.items() if v["seq"] is not None]
+        validate_sequences(initial_sequences,
+                           base.query("SELECT name,seq FROM sqlite_sequence ORDER BY name"), targets)
+        return meta, data, digest({"config": cfg, "delta": data})
+
+    guard()
+    meta, data, fingerprint = snapshot()
+    rows = sum(len(v["rows"]) + len(v["deleted"]) for v in data.values())
+    nbytes = sum(len(json.dumps(v, ensure_ascii=False).encode()) for v in data.values())
+    result = dict(plan_digest=fingerprint, rows=rows, serialized_bytes=nbytes,
+                  source_still_sealed=True, gate_opened=False)
+    guard()
+    if expected_plan is None:
+        return dict(result, applied=False)
+    rb.require(expected_plan == fingerprint, "Changed recovery plan")
+    writer = D1Rest(account, token, BINDINGS["baseline"]["id"], readonly=False,
+                    expected_name=BINDINGS["baseline"]["name"],
+                    allowed_ids={BINDINGS["baseline"]["id"]})
+    writer.metrics.update(base.metrics)
+    writer.write_ceiling = cap.ROLLBACK_WRITE_ALLOWANCE
+    clients["baseline"] = base = writer
+
+    def before_batch(statements):
+        nonlocal usage
+        usage = account_usage(account, analytics_token)
+        guard()
+        rb.closed(clients, cfg)
+        rb.require(rb.verify(base, ORIGINAL)[0]["cut_id"] == cfg["cut_id"], "Seal changed")
+
+    summary = rb.reconcile(clients, cfg, meta, data, access=access, before_batch=before_batch)
+    rb.require(snapshot()[2] == fingerprint, "Delta changed during recovery")
+    rb.verify_reconciled(clients, cfg, meta, data)
+    guard()
+    return dict(result, applied=True, **{k: summary[k] for k in ("batches", "mutations")})
