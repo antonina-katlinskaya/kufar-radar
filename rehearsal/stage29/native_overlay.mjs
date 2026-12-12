@@ -108,6 +108,10 @@ export class NativeOverlay{
   for(let attempt=0;attempt<3;attempt++){
    const deltaItems=[S('SELECT rev FROM overlay_revision WHERE id=1'),S(projected,p)];
    if(!APPEND.has(t))deltaItems.push(S('SELECT '+ident(pk)+' FROM '+ident(tomb(t))+' LIMIT 513'));
+   // Exact binary-present predicate: the existing present index retrieves
+   // only inactive overrides, rather than probing every baseline ID.
+   const complement=t==='bir_objects'&&/^\s*WHERE\s+present\s*=\s*1\s*$/i.test(rest)&&p.length===0;
+   if(complement)deltaItems.push(S('SELECT id FROM bir_objects WHERE present=0'));
    const [oldParts,parts]=await Promise.all([this.read(this.base,[S(projected,p)]),this.read(this.delta,deltaItems)]);
    const old=oldParts[0],rev=parts[0][0].rev,newRows=parts[1];
    const newKeys=new Set(newRows.map(r=>r.__stage29_key));
@@ -118,7 +122,8 @@ export class NativeOverlay{
     const keys=candidates.map(r=>r.__stage29_key),dead=parts[2];
     if(dead.length<=512)for(const r of dead)blocked.add(this.key(t,r));
     else more.push(...this.keyQueries(t,keys,ident(pk),tomb(t)));
-    if(rest.trim())more.push(...this.keyQueries(t,keys.filter(k=>!blocked.has(k)),ident(pk)));
+    if(complement){for(const row of parts[3])blocked.add(row.id);}
+    else if(rest.trim())more.push(...this.keyQueries(t,keys.filter(k=>!blocked.has(k)),ident(pk)));
    }
    if(more.length){
     const second=await this.read(this.delta,[S('SELECT rev FROM overlay_revision WHERE id=1'),...more]);
