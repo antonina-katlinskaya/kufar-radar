@@ -62,7 +62,9 @@ def make_overlay(base,current,path,tables):
 def merged_rows(base,delta,t):
     cols,pk=colinfo(base,t);indices=[cols.index(k) for k in pk]
     old=ordered(base,t,pk);new=ordered(delta,t,pk)
-    dead=iter(delta.execute("SELECT "+",".join(q(k) for k in pk)+" FROM "+q(tomb_name(t))+" ORDER BY "+",".join(q(k) for k in pk)))
+    has_tomb=delta.execute("SELECT 1 FROM sqlite_schema WHERE name=?",(tomb_name(t),)).fetchone()
+    if not has_tomb and t not in {"bir_events","bir_scans","kufar_bridge_events","kufar_import_scans","bir_excluded"}:raise RuntimeError("Missing mutable-table tombstones")
+    dead=iter(delta.execute("SELECT "+",".join(q(k) for k in pk)+" FROM "+q(tomb_name(t))+" ORDER BY "+",".join(q(k) for k in pk))) if has_tomb else iter(())
     a,b,c=next_or_none(old),next_or_none(new),next_or_none(dead)
     while a is not None or b is not None or c is not None:
         keys=[key_for(x,indices) for x in (a,b) if x is not None]+([tuple(c)] if c is not None else [])
