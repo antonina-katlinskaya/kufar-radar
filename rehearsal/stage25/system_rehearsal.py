@@ -197,5 +197,62 @@ with tempfile.TemporaryDirectory() as tmp:
         result=alerts.main(owner_db=owner,ads_db=dbs["ads"],bir_db=dbs["bir"],bridge_db=dbs["bridge"],shared_db=dbs["shared"],telegram_factory=lambda:fake,clock=clock)
     assert fake.sent==result["sent"]
     report["fake_delivery"]={k:result[k] for k in ("checked","queued","sent","quiet_hours")}
+    # A quiet historical snapshot legitimately yielded no fresh price alerts.
+    # Exercise nonempty results using real matched records in disposable copies.
+    # No identifiers, personal data or notification text leave the runner.
+    chosen=old.query("""
+        SELECT k.ad_id,p.proposed_bir_id AS bir_id,k.price_eur,
+               json_extract(b.detail_json,'$.Rassrochka10_cena') AS bir_price
+        FROM kufar_ads_live k
+        JOIN kufar_match_proposals p ON p.ad_id=k.ad_id
+        JOIN bir_objects b ON b.id=p.proposed_bir_id
+        LEFT JOIN kufar_reference_snapshot r ON r.ad_id=k.ad_id
+        WHERE k.present=1 AND b.present=1 AND p.level='ADDRESS_UNIQUE'
+          AND (r.bir_id IS NULL OR r.bir_id=p.proposed_bir_id)
+          AND json_extract(b.detail_json,'$.Rassrochka10_cena')>100
+          AND json_extract(b.detail_json,'$.status')='Свободен'
+          AND json_type(k.raw_json,'$._radar_raw_ref') IS NULL
+          AND k.price_eur>0
+        ORDER BY k.ad_id LIMIT 3
+    """)
+    assert len(chosen)==3,"Need three genuine matches for nonempty price replay"
+    # Daytime clock on the same backup date, plus controlled freshness.
+    dayclock=clock.replace(hour=9,minute=0,second=0,microsecond=0)
+    stamp=(dayclock-timedelta(minutes=1)).isoformat()
+    since=(dayclock-timedelta(minutes=2)).isoformat()
+    for item,delta in zip(chosen,(-100,0,100)):
+        aid,bid=item["ad_id"],item["bir_id"]
+        price=float(item["bir_price"])+delta
+        for d in (old,dbs["ads"]):
+            d.execute("UPDATE kufar_ads_live SET price_eur=?,observed_at=? WHERE ad_id=?",[price,stamp,aid])
+            d.execute("INSERT INTO kufar_bridge_events(ad_id,observed_at,event_type,field,old_value,new_value,scan_id) VALUES(?,?,?,?,?,?,?)",
+                      [aid,stamp,"field_changed","price_eur",str(item["price_eur"]),str(price),"stage25-controlled"])
+        for d in (old,dbs["bir"]):
+            d.execute("UPDATE bir_objects SET detail_fetched_at=? WHERE id=?",[stamp,bid])
+        for d in (old,dbs["bridge"]):
+            d.execute("DELETE FROM kufar_price_alert_state WHERE ad_id=?",[aid])
+    expected=old.query(old_sql,[since,since,since,dayclock.isoformat(),dayclock.isoformat()])
+    got=read_changed_matches(dbs["ads"],dbs["bir"],dbs["bridge"],since,dayclock.isoformat())
+    assert compare_rows(expected,got),"Nonempty real-record replay differs"
+    wanted={x["ad_id"] for x in chosen}
+    statuses={r["ad_id"]:r["review_status"] for r in got if r["ad_id"] in wanted}
+    assert [statuses[x["ad_id"]] for x in chosen]==["PRICE_REVIEW","NO_PRICE_GAP","PRICE_HIGHER"]
+    # Preserve the copied historical queue: mark its existing pending rows as
+    # already handled in this disposable scenario, so fake delivery only tests
+    # the new controlled events. Never send or modify any production message.
+    dbs["bridge"].execute("UPDATE kufar_price_alert_queue SET status='sent' WHERE status='pending'")
+    dbs["shared"].execute("UPDATE service_state SET value=? WHERE key='price_alerts_last_checked'",[since])
+    fake2=FakeTelegram()
+    kw=dict(owner_db=owner,ads_db=dbs["ads"],bir_db=dbs["bir"],bridge_db=dbs["bridge"],shared_db=dbs["shared"],telegram_factory=lambda:fake2,clock=dayclock)
+    with contextlib.redirect_stdout(io.StringIO()):
+        r1=alerts.main(**kw)
+        # Rewind only the test watermark; identical state must not queue duplicates.
+        dbs["shared"].execute("UPDATE service_state SET value=? WHERE key='price_alerts_last_checked'",[since])
+        r2=alerts.main(**kw)
+    assert r1["queued"]>=1 and r1["sent"]>=1
+    assert r2["queued"]==0 and r2["sent"]==0
+    assert dbs["bridge"].query("SELECT COUNT(*) AS n FROM kufar_price_alert_queue WHERE ad_id=? AND kufar_eur=? AND bir_eur=? AND status='sent'",
+        [chosen[0]["ad_id"],alerts.whole(float(chosen[0]["bir_price"])-100),alerts.whole(chosen[0]["bir_price"])])[0]["n"]>=1
+    report["controlled_real_price_replay"]={"matched_rows":len(got),"controlled_rows":3,"statuses":["PRICE_REVIEW","NO_PRICE_GAP","PRICE_HIGHER"],"queued":r1["queued"],"mock_delivered":r1["sent"],"duplicate_queued":r2["queued"]}
     report["real_telegram_messages"]=0
     print("STAGE25_RESULT",json.dumps(report,ensure_ascii=False,sort_keys=True),flush=True)
