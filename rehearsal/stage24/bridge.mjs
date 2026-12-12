@@ -65,12 +65,16 @@ async function fetchPage(profile,cursor) {await pace();const u=new URL(API);for(
 async function fetchMarket(cursor) {await pace();const u=new URL(API);for(const [k,v] of Object.entries({cat:'1010',red:'170',cmp:'1',lang:'ru',size:'45',typ:'sell',sort:'lst.d'}))u.searchParams.set(k,v);if(cursor)u.searchParams.set('cursor',cursor);const r=await fetch(u.toString(),{headers:{'User-Agent':'Mozilla/5.0'}});if(!r.ok)throw Error(`Kufar market: HTTP ${r.status}`);const d=await r.json();if(!Array.isArray(d.ads))throw Error('Kufar market ads missing');return {ads:d.ads,next:(d.pagination?.pages||[]).find(x=>x.label==='next')?.token||null,total:Number(d.total)||null};}
 // Explicit ad bundles; no SQL introspection.
 async function batches(db,groups) {
+ if(groups.some(g=>g.length>35))throw Error('oversize ad bundle');
  let batch=[];
- for(const g of groups){if(g.length>35)throw Error('oversize ad bundle');if(batch.length+g.length>35){await db.batch(batch);batch=[];}batch.push(...g);}
+ for(const g of groups){if(batch.length+g.length>35){await db.batch(batch);batch=[];}batch.push(...g);}
  if(batch.length)await db.batch(batch);
 }
 function enqueue(db,r,version){
- return db.prepare("INSERT INTO pending_proposals(ad_id,version,payload) VALUES(?,?,?) ON CONFLICT(ad_id) DO UPDATE SET version=excluded.version,payload=excluded.payload WHERE excluded.version>pending_proposals.version").bind(r.id,version,JSON.stringify(r));
+ // Store only the input fields read by propose; full raw data remains in kufar_ads_live.
+ const raw=JSON.parse(r.raw_json);
+ const payload={id:r.id,area:r.area,rooms:r.rooms,floor:r.floor,address:r.address,raw_json:JSON.stringify({category:raw.category,ad_parameters:(raw.ad_parameters||[]).filter(x=>x?.p==='category')})};
+ return db.prepare("INSERT INTO pending_proposals(ad_id,version,payload) VALUES(?,?,?) ON CONFLICT(ad_id) DO UPDATE SET version=excluded.version,payload=excluded.payload WHERE excluded.version>pending_proposals.version").bind(r.id,version,JSON.stringify(payload));
 }
 async function drain(env){
  const db=env.ADS_DB;
@@ -79,6 +83,11 @@ async function drain(env){
   await propose(env.BIR_DB,env.BRIDGE_DB,JSON.parse(p.payload),p.version);
   await db.prepare("DELETE FROM pending_proposals WHERE ad_id=? AND version=?").bind(p.ad_id,p.version).run();
  }
+}
+// Retry once per full scheduled scan; failure must not block gathering new history.
+async function tryDrain(env){
+ try { await drain(env); return {ok:true}; }
+ catch(e){ return {ok:false,error:String(e)}; }
 }
 async function ensureSchema(db) {
  await db.prepare("CREATE TABLE IF NOT EXISTS kufar_bridge_seen_state(profile_id TEXT PRIMARY KEY,seen_ids_json TEXT NOT NULL,pending_missing_json TEXT NOT NULL)").run();
@@ -98,7 +107,7 @@ async function propose(bir,db,r,now) {
  else if(addressed.length>1)level='AMBIGUOUS_ADDRESS';
  else if(candidates.length===1){level='UNIQUE_NO_ADDRESS';selected=candidates[0];}
  else if(candidates.length>1)level='AMBIGUOUS';
- await db.prepare('INSERT INTO kufar_match_proposals(ad_id,proposed_bir_id,level,candidate_count,address_count,area,rooms,floor,address,computed_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(ad_id) DO UPDATE SET proposed_bir_id=excluded.proposed_bir_id,level=excluded.level,candidate_count=excluded.candidate_count,address_count=excluded.address_count,area=excluded.area,rooms=excluded.rooms,floor=excluded.floor,address=excluded.address,computed_at=excluded.computed_at WHERE excluded.computed_at>=kufar_match_proposals.computed_at')
+ await db.prepare('INSERT INTO kufar_match_proposals(ad_id,proposed_bir_id,level,candidate_count,address_count,area,rooms,floor,address,computed_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(ad_id) DO UPDATE SET proposed_bir_id=excluded.proposed_bir_id,level=excluded.level,candidate_count=excluded.candidate_count,address_count=excluded.address_count,area=excluded.area,rooms=excluded.rooms,floor=excluded.floor,address=excluded.address,computed_at=excluded.computed_at WHERE excluded.computed_at>kufar_match_proposals.computed_at')
  .bind(r.id,selected?.id||null,level,candidates.length,addressed.length,r.area,r.rooms,r.floor,r.address||null,now).run();
 }
 async function scanProfile(env,profile) {
@@ -138,11 +147,11 @@ async function scanProfile(env,profile) {
   let nextPending=[...pendingMissing];
   if(!cursor){const missing=(await adsDb.prepare('SELECT ad_id FROM kufar_ads_live WHERE profile_id=? AND present=1').bind(profile).all()).results.filter(x=>!seenIds.has(x.ad_id));nextPending=missing.map(x=>x.ad_id);for(const x of missing){if(!pendingMissing.has(x.ad_id))continue;const writes=[];groups.push(writes);writes.push(adsDb.prepare('UPDATE kufar_ads_live SET present=0 WHERE ad_id=?').bind(x.ad_id));writes.push(event(adsDb,x.ad_id,now,scanId,'disappeared'));}}
   await batches(adsDb,groups);
-  await drain(env);
-  await db.prepare('INSERT INTO kufar_bridge_state(profile_id,cursor,page_number,last_cycle_at,last_success_at) VALUES(?,?,?,?,?) ON CONFLICT(profile_id) DO UPDATE SET cursor=excluded.cursor,page_number=excluded.page_number,last_cycle_at=COALESCE(excluded.last_cycle_at,kufar_bridge_state.last_cycle_at),last_success_at=excluded.last_success_at')
-   .bind(profile,cursor,page,cursor?null:now,now).run();
-  await db.prepare('INSERT INTO kufar_bridge_seen_state(profile_id,seen_ids_json,pending_missing_json) VALUES(?,?,?) ON CONFLICT(profile_id) DO UPDATE SET seen_ids_json=excluded.seen_ids_json,pending_missing_json=excluded.pending_missing_json')
-   .bind(profile,JSON.stringify(cursor?[...seenIds]:[]),JSON.stringify(nextPending)).run();
+  // Cursor and seen-set are one checkpoint; neither may advance alone.
+  await db.batch([db.prepare('INSERT INTO kufar_bridge_state(profile_id,cursor,page_number,last_cycle_at,last_success_at) VALUES(?,?,?,?,?) ON CONFLICT(profile_id) DO UPDATE SET cursor=excluded.cursor,page_number=excluded.page_number,last_cycle_at=COALESCE(excluded.last_cycle_at,kufar_bridge_state.last_cycle_at),last_success_at=excluded.last_success_at')
+   .bind(profile,cursor,page,cursor?null:now,now),
+  db.prepare('INSERT INTO kufar_bridge_seen_state(profile_id,seen_ids_json,pending_missing_json) VALUES(?,?,?) ON CONFLICT(profile_id) DO UPDATE SET seen_ids_json=excluded.seen_ids_json,pending_missing_json=excluded.pending_missing_json')
+   .bind(profile,JSON.stringify(cursor?[...seenIds]:[]),JSON.stringify(nextPending))]);
   await log('ok');return {profile,apiTotal:total,fetched:seen,mw,added,changed,nextPage:page};
  }catch(e){await log('rejected',String(e));throw e;}
 }
@@ -171,7 +180,7 @@ async function scanMarket(env) {
    else {const diffs=['price_eur','price_byn','area','rooms','floor','address','title'].filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);if(diffs.length){writes.push(adsDb.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));for(const k of diffs)writes.push(event(adsDb,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(diffs.some(k=>['area','rooms','floor','address'].includes(k)))writes.push(enqueue(adsDb,r,now));changed++;}}
   }
   for(const [account,ad] of newProfiles){const p=ad.account_parameters||[];await db.prepare('INSERT OR IGNORE INTO kufar_profiles(profile_id,account_id,company,contact_names,source,enabled,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?)').bind(marketDiscoveryProfile(account),account,param(p,'name'),param(p,'contact_person'),'market_discovery',1,now,now).run();}
-  await batches(adsDb,groups);await drain(env);
+  await batches(adsDb,groups);
   await db.prepare("INSERT INTO kufar_bridge_state(profile_id,cursor,page_number,last_cycle_at,last_success_at) VALUES('market',?,?,?,?) ON CONFLICT(profile_id) DO UPDATE SET cursor=excluded.cursor,page_number=excluded.page_number,last_cycle_at=excluded.last_cycle_at,last_success_at=excluded.last_success_at").bind(deepCursor,deepPage,deepCursor?null:now,now).run();
   await db.prepare('INSERT INTO kufar_import_scans(scan_id,observed_at,profile_id,api_total,seen_total,mw_total,status,error) VALUES(?,?,?,?,?,?,?,NULL)').bind(scanId,now,'market',total,seen,mw,'ok').run();
   return {apiTotal:total,fetched:seen,mw,added,changed,discoveredProfiles:newProfiles.size,nextPage:deepPage};
@@ -189,7 +198,7 @@ export function profileDue(profile,lastSuccess,now=Date.now()) {
 export async function scan(env,group=null,priorityProfiles=[]) {
   if(!env.BIR_DB||!env.ADS_DB||!env.BRIDGE_DB)throw Error("split bindings missing");
   await env.ADS_DB.prepare("CREATE TABLE IF NOT EXISTS pending_proposals(ad_id TEXT PRIMARY KEY,version TEXT NOT NULL,payload TEXT NOT NULL)").run();
-  await drain(env);
+  await env.ADS_DB.prepare('CREATE INDEX IF NOT EXISTS pending_proposals_version_ad ON pending_proposals(version,ad_id)').run();
   await ensureSchema(env.BRIDGE_DB);
   const profiles=(await env.BRIDGE_DB.prepare("SELECT p.profile_id,s.last_success_at FROM kufar_profiles p LEFT JOIN kufar_bridge_state s ON s.profile_id=p.profile_id WHERE p.enabled=1 AND p.source='v7_census' ORDER BY p.profile_id").all()).results;
   const now=Date.now();
@@ -203,9 +212,10 @@ export async function scan(env,group=null,priorityProfiles=[]) {
   let market=null;
   try { market=await scanMarket(env); }
   catch(e) { failures.push({profile:'market',error:String(e)}); }
-  return {ok:failures.length===0,profilesTotal:profiles.length,selectedProfiles:selected.length,results,failures,market};
+  const proposalRecovery=await tryDrain(env);
+  return {ok:failures.length===0&&proposalRecovery.ok,profilesTotal:profiles.length,selectedProfiles:selected.length,results,failures,market,proposalRecovery};
 }
 export default {async fetch(request,env){const u=new URL(request.url),path=u.pathname;if(path==='/health')return Response.json({ok:true,service:'kufar-bir-bridge',profileCoverage:'v7-census-plus-market'});if(path!=='/scan'||request.method!=='POST')return new Response('Not found',{status:404});if(!env.BRIDGE_SCAN_TOKEN||request.headers.get('authorization')!==`Bearer ${env.BRIDGE_SCAN_TOKEN}`)return new Response('Unauthorized',{status:401});try{const g=u.searchParams.get('group');return Response.json(await scan(env,g==='0'||g==='1'?Number(g):null));}catch(e){return Response.json({ok:false,error:String(e)},{status:503});}},async scheduled(_event,env,ctx){ctx.waitUntil(scan(env));}};
 
 
-export {scanProfile,scanMarket,drain,batches};
+export {scanProfile,scanMarket,drain,batches,tryDrain};
