@@ -62,9 +62,8 @@ export class NativeOverlay{
   }
   throw Error('Concurrent native matching batch conflict');
  }
- // Exact primary-key reads can resolve the current physical rows first.
- // The delta batch supplies the linearization point; the immutable base
- // need only be read for the missing, non-deleted keys.
+ // Delta-first exact primary-key read. The delta batch supplies the
+ // linearization point; the immutable base is read only for unresolved keys.
  async pointQuery(t,projection,keys){
   const pk=this.pk(t),fields=projection+','+ident(pk)+' AS "__stage29_key"';
   const distinct=unique(keys.filter(k=>k!==null&&k!==undefined));
@@ -93,257 +92,10 @@ export class NativeOverlay{
   const [,projection,t,rest]=m,meta=this.meta[t],pk=this.pk(t);
   if(!meta.base)return (await this.read(this.delta,[S(sql,p)]))[0];
   if(/\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\(/i.test(projection))throw Error('Aggregate not supported by native collector');
-  // No projection placeholders, secondary predicates or ordering are
-  // accepted by this shortcut. All other queries keep the old merge path.
+  // Exact key predicates only; all other SQL retains the original path.
   if(!projection.includes('?')&&!projection.includes('__stage29_key')&&!/^DISTINCT\b/i.test(projection)){
-   const eq=new RegExp('^\\s*WHERE\\s+'+pk+'\\s*=\\s*\\?\\s*
-  let suffix=rest,order=null;
-  const top=rest.match(/^(.*?)\s+ORDER BY (\w+) DESC LIMIT 1$/is);
-  if(top&&APPEND.has(t)){order=top[2];}
-  else if(/\b(?:ORDER BY|LIMIT|GROUP BY|UNION)\b/i.test(rest))throw Error('Unsupported native suffix');
-  const projected='SELECT '+projection+','+ident(pk)+' AS "__stage29_key"'+(order?','+ident(order)+' AS "__stage29_order"':'')+' FROM '+ident(t)+suffix;
-  for(let attempt=0;attempt<3;attempt++){
-   const deltaItems=[S('SELECT rev FROM overlay_revision WHERE id=1'),S(projected,p)];
-   if(!APPEND.has(t))deltaItems.push(S('SELECT '+ident(pk)+' FROM '+ident(tomb(t))+' LIMIT 513'));
-   const [oldParts,parts]=await Promise.all([this.read(this.base,[S(projected,p)]),this.read(this.delta,deltaItems)]);
-   const old=oldParts[0],rev=parts[0][0].rev,newRows=parts[1];
-   const newKeys=new Set(newRows.map(r=>r.__stage29_key));
-   const candidates=old.filter(r=>!newKeys.has(r.__stage29_key));
-   const blocked=new Set(newKeys);
-   const more=[];
-   if(!APPEND.has(t)&&candidates.length){
-    const keys=candidates.map(r=>r.__stage29_key),dead=parts[2];
-    if(dead.length<=512)for(const r of dead)blocked.add(this.key(t,r));
-    else more.push(...this.keyQueries(t,keys,ident(pk),tomb(t)));
-    if(rest.trim())more.push(...this.keyQueries(t,keys.filter(k=>!blocked.has(k)),ident(pk)));
-   }
-   if(more.length){
-    const second=await this.read(this.delta,[S('SELECT rev FROM overlay_revision WHERE id=1'),...more]);
-    if(second[0][0].rev!==rev)continue;
-    for(const rows of second.slice(1))for(const r of rows)blocked.add(this.key(t,r));
-   }
-   // The delta read (or the final matching-revision probe) is the
-   // linearization point. The base is sealed and immutable.
-   let out=old.filter(r=>!blocked.has(r.__stage29_key)).concat(newRows);
-   if(order)out=out.sort((a,b)=>a.__stage29_order>b.__stage29_order?-1:a.__stage29_order<b.__stage29_order?1:0).slice(0,1);
-   return out.map(({__stage29_key,__stage29_order,...r})=>r);
-  }
-  throw Error('Concurrent native read conflict');
- }
- mutation(item){
-  const {sql,params:p}=item;
-  if(/^CREATE (?:TABLE|INDEX) IF NOT EXISTS (?:pending_proposals|pending_proposals_version_ad|proposal_applied_versions|kufar_bridge_seen_state)\b/.test(sql))return null;
-  let m=sql.match(/^INSERT(?: OR (?:IGNORE|REPLACE))? INTO (\w+)\(([^)]+)\)\s*(VALUES\(|SELECT\s+)/i);
-  if(m){
-   const t=m[1],meta=this.meta[t],pk=this.pk(t),cols=m[2].split(',').map(x=>x.trim());
-   if(!cols.includes(pk)&&meta.seq!==null)return {t,key:null,kind:'append',item};
-   const i=cols.indexOf(pk);
-   if(i<0)throw Error('Missing native mutation key');
-   const vals=sql.slice(m[0].length).split(m[3].toUpperCase().startsWith('VALUES')?')':' WHERE ',1)[0].split(',');
-   const v=vals[i].trim();let key;
-   if(v==='?')key=p[vals.slice(0,i).filter(x=>x.trim()==='?').length];
-   else if(/^'[^']*'$/.test(v))key=v.slice(1,-1);
-   else throw Error('Unsupported native insert key');
-   return {t,key,kind:'insert',item};
-  }
-  m=sql.match(/^(UPDATE|DELETE FROM)\s+(\w+)\b/i);
-  if(m){
-   const t=m[2],pk=this.pk(t),w=new RegExp('\\bWHERE\\s+'+pk+'\\s*=\\s*(\\?|\\x27[^\\x27]*\\x27)','i').exec(sql);
-   if(!w)throw Error('Native mutation needs explicit key');
-   const key=w[1]==='?'?p[(sql.slice(0,w.index+w[0].lastIndexOf(w[1])).match(/\?/g)||[]).length]:w[1].slice(1,-1);
-   return {t,key,kind:m[1].toUpperCase()==='UPDATE'?'update':'delete',item};
-  }
-  throw Error('Unsupported native mutation');
- }
- async batch(items){
-  const changes=items.map(x=>{if(x.stmt.owner!==this)throw Error('Cross-role batch');return this.mutation(x.stmt);}).filter(Boolean);
-  if(!changes.length)return [];
-  const keyed=new Map();
-  for(const c of changes)if(c.key!==null&&this.meta[c.t].base){
-   if(!keyed.has(c.t))keyed.set(c.t,new Map());
-   if(!keyed.get(c.t).has(c.key))keyed.get(c.t).set(c.key,[]);
-   keyed.get(c.t).get(c.key).push(c);
-  }
-  // One atomic delta read batch, one immutable baseline read batch, then
-  // one CAS-guarded mutation transaction. Original guards are installed
-  // in the delta before this runtime is permitted to run.
-  const probes=[S('SELECT rev FROM overlay_revision WHERE id=1')],descriptors=[null];
-  for(const [t,keys] of keyed){
-   for(const q of this.keyQueries(t,[...keys.keys()])){probes.push(q);descriptors.push([t,'current']);}
-   if(!APPEND.has(t))for(const q of this.keyQueries(t,[...keys.keys()],ident(this.pk(t)),tomb(t))){probes.push(q);descriptors.push([t,'dead']);}
-  }
-  const r=await this.read(this.delta,probes),rev=r[0][0].rev,live=new Map(),dead=new Map();
-  for(const t of keyed.keys()){live.set(t,new Map());dead.set(t,new Set());}
-  for(let i=1;i<r.length;i++){
-   const [t,kind]=descriptors[i];
-   for(const row of r[i])if(kind==='current')live.get(t).set(this.key(t,row),row);else dead.get(t).add(this.key(t,row));
-  }
-  const bp=[],bt=[];
-  for(const [t,keys] of keyed){
-   const missing=[...keys.keys()].filter(k=>!live.get(t).has(k)&&!dead.get(t).has(k));
-   for(const q of this.keyQueries(t,missing)){bp.push(q);bt.push(t);}
-  }
-  const old=await this.read(this.base,bp),seeds=new Map();
-  for(const t of keyed.keys())seeds.set(t,new Map());
-  for(let i=0;i<old.length;i++)for(const row of old[i])seeds.get(bt[i]).set(this.key(bt[i],row),row);
-  const write=[S('UPDATE overlay_revision SET rev=?,expected=? WHERE id=1',[rev+1,rev])];
-  for(const [t,rows] of seeds)if(!APPEND.has(t))for(const row of rows.values()){
-   const cols=this.meta[t].cols;
-   write.push(S('INSERT INTO '+ident(t)+'('+cols.map(ident).join(',')+') VALUES('+cols.map(()=>'?').join(',')+')',cols.map(k=>row[k])));
-  }
-  for(const c of changes){
-   if(APPEND.has(c.t)&&c.key!==null&&seeds.get(c.t)?.has(c.key)){
-    if(/^INSERT OR IGNORE\b/i.test(c.item.sql))continue;
-    throw Error('Existing immutable append key');
-   }
-   write.push(S(c.item.sql,c.item.params));
-  }
-  for(const [t,keys] of keyed)if(!APPEND.has(t)){
-   const pk=ident(this.pk(t)),exists='EXISTS(SELECT 1 FROM '+ident(t)+' WHERE '+pk+'=?)';
-   for(const [k,ops] of keys){
-    if(ops.some(x=>x.kind==='delete')&&(live.get(t).has(k)||seeds.get(t).has(k)))
-      write.push(S('INSERT OR IGNORE INTO '+ident(tomb(t))+'('+pk+') SELECT ? WHERE NOT '+exists,[k,k]));
-    if(dead.get(t).has(k))write.push(S('DELETE FROM '+ident(tomb(t))+' WHERE '+pk+'=? AND '+exists,[k,k]));
-   }
-   // If the original guard suppressed a mutation of a baseline-only row,
-   // remove the temporary seed before commit. No historical duplication.
-   for(const row of seeds.get(t).values()){
-    const cols=this.meta[t].cols;
-    write.push(S('DELETE FROM '+ident(t)+' WHERE '+pk+'=? AND '+cols.map(k=>ident(k)+' IS ?').join(' AND '),[this.key(t,row),...cols.map(k=>row[k])]));
-   }
-  }
-  if(write.length>160)throw Error('Native physical batch bound');
-  return this.read(this.delta,write);
- }
-}
-export function nativeBindings(base,roles,meta,budget=new NativeBudget()){
- return {BIR_DB:new NativeOverlay(base,roles.bir,meta,'bir',budget),ADS_DB:new NativeOverlay(base,roles.ads,meta,'ads',budget),BRIDGE_DB:new NativeOverlay(base,roles.bridge,meta,'bridge',budget),SHARED_DB:new NativeOverlay(base,roles.shared,meta,'shared',budget)};
-}
-,'i');
-   const inKeys=new RegExp('^\\s*WHERE\\s+'+pk+'\\s+IN\\s*\\(([?,\\s]+)\\)\\s*
-  let suffix=rest,order=null;
-  const top=rest.match(/^(.*?)\s+ORDER BY (\w+) DESC LIMIT 1$/is);
-  if(top&&APPEND.has(t)){order=top[2];}
-  else if(/\b(?:ORDER BY|LIMIT|GROUP BY|UNION)\b/i.test(rest))throw Error('Unsupported native suffix');
-  const projected='SELECT '+projection+','+ident(pk)+' AS "__stage29_key"'+(order?','+ident(order)+' AS "__stage29_order"':'')+' FROM '+ident(t)+suffix;
-  for(let attempt=0;attempt<3;attempt++){
-   const deltaItems=[S('SELECT rev FROM overlay_revision WHERE id=1'),S(projected,p)];
-   if(!APPEND.has(t))deltaItems.push(S('SELECT '+ident(pk)+' FROM '+ident(tomb(t))+' LIMIT 513'));
-   const [oldParts,parts]=await Promise.all([this.read(this.base,[S(projected,p)]),this.read(this.delta,deltaItems)]);
-   const old=oldParts[0],rev=parts[0][0].rev,newRows=parts[1];
-   const newKeys=new Set(newRows.map(r=>r.__stage29_key));
-   const candidates=old.filter(r=>!newKeys.has(r.__stage29_key));
-   const blocked=new Set(newKeys);
-   const more=[];
-   if(!APPEND.has(t)&&candidates.length){
-    const keys=candidates.map(r=>r.__stage29_key),dead=parts[2];
-    if(dead.length<=512)for(const r of dead)blocked.add(this.key(t,r));
-    else more.push(...this.keyQueries(t,keys,ident(pk),tomb(t)));
-    if(rest.trim())more.push(...this.keyQueries(t,keys.filter(k=>!blocked.has(k)),ident(pk)));
-   }
-   if(more.length){
-    const second=await this.read(this.delta,[S('SELECT rev FROM overlay_revision WHERE id=1'),...more]);
-    if(second[0][0].rev!==rev)continue;
-    for(const rows of second.slice(1))for(const r of rows)blocked.add(this.key(t,r));
-   }
-   // The delta read (or the final matching-revision probe) is the
-   // linearization point. The base is sealed and immutable.
-   let out=old.filter(r=>!blocked.has(r.__stage29_key)).concat(newRows);
-   if(order)out=out.sort((a,b)=>a.__stage29_order>b.__stage29_order?-1:a.__stage29_order<b.__stage29_order?1:0).slice(0,1);
-   return out.map(({__stage29_key,__stage29_order,...r})=>r);
-  }
-  throw Error('Concurrent native read conflict');
- }
- mutation(item){
-  const {sql,params:p}=item;
-  if(/^CREATE (?:TABLE|INDEX) IF NOT EXISTS (?:pending_proposals|pending_proposals_version_ad|proposal_applied_versions|kufar_bridge_seen_state)\b/.test(sql))return null;
-  let m=sql.match(/^INSERT(?: OR (?:IGNORE|REPLACE))? INTO (\w+)\(([^)]+)\)\s*(VALUES\(|SELECT\s+)/i);
-  if(m){
-   const t=m[1],meta=this.meta[t],pk=this.pk(t),cols=m[2].split(',').map(x=>x.trim());
-   if(!cols.includes(pk)&&meta.seq!==null)return {t,key:null,kind:'append',item};
-   const i=cols.indexOf(pk);
-   if(i<0)throw Error('Missing native mutation key');
-   const vals=sql.slice(m[0].length).split(m[3].toUpperCase().startsWith('VALUES')?')':' WHERE ',1)[0].split(',');
-   const v=vals[i].trim();let key;
-   if(v==='?')key=p[vals.slice(0,i).filter(x=>x.trim()==='?').length];
-   else if(/^'[^']*'$/.test(v))key=v.slice(1,-1);
-   else throw Error('Unsupported native insert key');
-   return {t,key,kind:'insert',item};
-  }
-  m=sql.match(/^(UPDATE|DELETE FROM)\s+(\w+)\b/i);
-  if(m){
-   const t=m[2],pk=this.pk(t),w=new RegExp('\\bWHERE\\s+'+pk+'\\s*=\\s*(\\?|\\x27[^\\x27]*\\x27)','i').exec(sql);
-   if(!w)throw Error('Native mutation needs explicit key');
-   const key=w[1]==='?'?p[(sql.slice(0,w.index+w[0].lastIndexOf(w[1])).match(/\?/g)||[]).length]:w[1].slice(1,-1);
-   return {t,key,kind:m[1].toUpperCase()==='UPDATE'?'update':'delete',item};
-  }
-  throw Error('Unsupported native mutation');
- }
- async batch(items){
-  const changes=items.map(x=>{if(x.stmt.owner!==this)throw Error('Cross-role batch');return this.mutation(x.stmt);}).filter(Boolean);
-  if(!changes.length)return [];
-  const keyed=new Map();
-  for(const c of changes)if(c.key!==null&&this.meta[c.t].base){
-   if(!keyed.has(c.t))keyed.set(c.t,new Map());
-   if(!keyed.get(c.t).has(c.key))keyed.get(c.t).set(c.key,[]);
-   keyed.get(c.t).get(c.key).push(c);
-  }
-  // One atomic delta read batch, one immutable baseline read batch, then
-  // one CAS-guarded mutation transaction. Original guards are installed
-  // in the delta before this runtime is permitted to run.
-  const probes=[S('SELECT rev FROM overlay_revision WHERE id=1')],descriptors=[null];
-  for(const [t,keys] of keyed){
-   for(const q of this.keyQueries(t,[...keys.keys()])){probes.push(q);descriptors.push([t,'current']);}
-   if(!APPEND.has(t))for(const q of this.keyQueries(t,[...keys.keys()],ident(this.pk(t)),tomb(t))){probes.push(q);descriptors.push([t,'dead']);}
-  }
-  const r=await this.read(this.delta,probes),rev=r[0][0].rev,live=new Map(),dead=new Map();
-  for(const t of keyed.keys()){live.set(t,new Map());dead.set(t,new Set());}
-  for(let i=1;i<r.length;i++){
-   const [t,kind]=descriptors[i];
-   for(const row of r[i])if(kind==='current')live.get(t).set(this.key(t,row),row);else dead.get(t).add(this.key(t,row));
-  }
-  const bp=[],bt=[];
-  for(const [t,keys] of keyed){
-   const missing=[...keys.keys()].filter(k=>!live.get(t).has(k)&&!dead.get(t).has(k));
-   for(const q of this.keyQueries(t,missing)){bp.push(q);bt.push(t);}
-  }
-  const old=await this.read(this.base,bp),seeds=new Map();
-  for(const t of keyed.keys())seeds.set(t,new Map());
-  for(let i=0;i<old.length;i++)for(const row of old[i])seeds.get(bt[i]).set(this.key(bt[i],row),row);
-  const write=[S('UPDATE overlay_revision SET rev=?,expected=? WHERE id=1',[rev+1,rev])];
-  for(const [t,rows] of seeds)if(!APPEND.has(t))for(const row of rows.values()){
-   const cols=this.meta[t].cols;
-   write.push(S('INSERT INTO '+ident(t)+'('+cols.map(ident).join(',')+') VALUES('+cols.map(()=>'?').join(',')+')',cols.map(k=>row[k])));
-  }
-  for(const c of changes){
-   if(APPEND.has(c.t)&&c.key!==null&&seeds.get(c.t)?.has(c.key)){
-    if(/^INSERT OR IGNORE\b/i.test(c.item.sql))continue;
-    throw Error('Existing immutable append key');
-   }
-   write.push(S(c.item.sql,c.item.params));
-  }
-  for(const [t,keys] of keyed)if(!APPEND.has(t)){
-   const pk=ident(this.pk(t)),exists='EXISTS(SELECT 1 FROM '+ident(t)+' WHERE '+pk+'=?)';
-   for(const [k,ops] of keys){
-    if(ops.some(x=>x.kind==='delete')&&(live.get(t).has(k)||seeds.get(t).has(k)))
-      write.push(S('INSERT OR IGNORE INTO '+ident(tomb(t))+'('+pk+') SELECT ? WHERE NOT '+exists,[k,k]));
-    if(dead.get(t).has(k))write.push(S('DELETE FROM '+ident(tomb(t))+' WHERE '+pk+'=? AND '+exists,[k,k]));
-   }
-   // If the original guard suppressed a mutation of a baseline-only row,
-   // remove the temporary seed before commit. No historical duplication.
-   for(const row of seeds.get(t).values()){
-    const cols=this.meta[t].cols;
-    write.push(S('DELETE FROM '+ident(t)+' WHERE '+pk+'=? AND '+cols.map(k=>ident(k)+' IS ?').join(' AND '),[this.key(t,row),...cols.map(k=>row[k])]));
-   }
-  }
-  if(write.length>160)throw Error('Native physical batch bound');
-  return this.read(this.delta,write);
- }
-}
-export function nativeBindings(base,roles,meta,budget=new NativeBudget()){
- return {BIR_DB:new NativeOverlay(base,roles.bir,meta,'bir',budget),ADS_DB:new NativeOverlay(base,roles.ads,meta,'ads',budget),BRIDGE_DB:new NativeOverlay(base,roles.bridge,meta,'bridge',budget),SHARED_DB:new NativeOverlay(base,roles.shared,meta,'shared',budget)};
-}
-,'i');
+   const eq=new RegExp('^\\s*WHERE\\s+'+pk+'\\s*=\\s*\\?\\s*$','i');
+   const inKeys=new RegExp('^\\s*WHERE\\s+'+pk+'\\s+IN\\s*\\(([?,\\s]+)\\)\\s*$','i');
    if(eq.test(rest)&&p.length===1)return this.pointQuery(t,projection,p);
    const pts=rest.match(inKeys);
    if(pts&&pts[1].split(',').every(x=>x.trim()==='?')&&pts[1].split(',').length===p.length)return this.pointQuery(t,projection,p);
@@ -414,6 +166,13 @@ export function nativeBindings(base,roles,meta,budget=new NativeBudget()){
    if(!keyed.has(c.t))keyed.set(c.t,new Map());
    if(!keyed.get(c.t).has(c.key))keyed.get(c.t).set(c.key,[]);
    keyed.get(c.t).get(c.key).push(c);
+  }
+  // No baseline-dependent keys: append-only autogenerated IDs and
+  // delta-only writes are already resolved by one physical transaction.
+  // Revision increment remains atomic but needs no preliminary read/CAS.
+  if(keyed.size===0){
+   if(changes.length>100)throw Error('Native direct batch bound');
+   return this.read(this.delta,[S('UPDATE overlay_revision SET expected=rev,rev=rev+1 WHERE id=1'),...changes.map(c=>S(c.item.sql,c.item.params))]);
   }
   // One atomic delta read batch, one immutable baseline read batch, then
   // one CAS-guarded mutation transaction. Original guards are installed
