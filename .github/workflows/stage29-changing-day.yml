@@ -43,3 +43,5 @@ jobs:
         if: always()
         run: rm -rf "${RUNNER_TEMP}/stage29-changing"
 
+
+# Repeat with native physical-budget group packing after observed profile peak.
