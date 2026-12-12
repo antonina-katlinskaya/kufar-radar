@@ -1,0 +1,28 @@
+{
+  "repo": "antonina-katlinskaya/kufar-radar",
+  "sources": [
+    "Bir history scan",
+    "Radar"
+  ],
+  "targets": [
+    [
+      "stage29-daily-checkpoint.yml",
+      "checkpoint",
+      3,
+      5
+    ],
+    [
+      "storage-watchdog.yml",
+      "check",
+      8,
+      15
+    ]
+  ],
+  "paused_targets": [
+    "bir-lossless-migration.yml",
+    "bir-cold-offload.yml",
+    "bir-backup.yml",
+    "bir-permanent-backup.yml",
+    "bir-backup-readback-audit.yml"
+  ]
+}
