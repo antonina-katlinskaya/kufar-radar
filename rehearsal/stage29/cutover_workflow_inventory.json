@@ -12,13 +12,21 @@
     ".github/workflows/bir-lossless-migration.yml": "20ec3419f71285489b196b91c23c7afb374a5018",
     ".github/workflows/maintenance-recovery.yml": "eb1a3830faeb9b48e06cb3d2831b2c7774dd81c5",
     ".github/workflows/storage-watchdog.yml": "9a31c2fb7fdc594470e417f85e37af3c4daed7a7",
-    ".github/scripts/maintenance-recovery.json": "55a090b5d972a12eeeed8bea53971a22326b21b5"
+    ".github/scripts/maintenance-recovery.json": "55a090b5d972a12eeeed8bea53971a22326b21b5",
+    ".github/workflows/bir-separate-storage-proof.yml": "895f838064e4b09b456c215b4f9234ce61fc41eb",
+    ".github/workflows/bir-backup-readback-audit.yml": "db5c17206e7967cc84d837bd69a48458a9031ab1"
   },
   "remaining_dependencies": [
     "bir-backup.yml and bir-permanent-backup.yml: replace old backup chain only after independent anchor and recurring backup are verified",
     "maintenance-recovery.yml and maintenance-recovery.json: retarget backup recovery and preserve unrelated jobs",
     "storage-watchdog.yml: monitor new roles without suppressing original Radar capacity alert",
-    "Existing Cloudflare Bir and bridge writers: coordinated stop and routing, keep independent diagnostic service unchanged"
+    "Existing Cloudflare Bir and bridge writers: coordinated stop and routing, keep independent diagnostic service unchanged",
+    "bir-separate-storage-proof.yml: manually dispatched workflow writes raw_payloads in the archive without publishing a corresponding packet. Must fence before final archive inventory/capture and keep disabled under the new architecture unless explicitly reworked.",
+    "bir-backup-readback-audit.yml: read-only remote archive verification; retarget old backup trigger to independently verified new backup chain, retain integrity audit."
   ],
-  "status": "inactive candidates, not an activation authorization"
+  "status": "inactive candidates, not an activation authorization",
+  "reviewed_unrelated_writers": {
+    "notifications/bir_refresh_failure.py": "Writes technical outbox state in separate kufar-radar database, not Bir History; preserve delivery.",
+    "notifications/bir_public_watchdog.py": "Writes technical watchdog state; preserve independent diagnostics."
+  }
 }
