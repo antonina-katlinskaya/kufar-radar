@@ -82,8 +82,12 @@ class Overlay:
     def __init__(self,base,delta,meta,role):
         self.base=base;self.delta=delta;self.meta={k:v for k,v in meta.items() if v["role"]==role};self.role=role
         self.metrics=collections.Counter()
+        self._bir_base_projection=None
+        self._bir_candidate_stage=None
         self.reset_read_cache()
     def reset_read_cache(self):
+        if self._bir_candidate_stage is not None:self._bir_candidate_stage.close()
+        self._bir_candidate_stage=None
         self._cache_rev=None
         self._cache={}
         self._tombs={}
@@ -173,8 +177,40 @@ class Overlay:
             if triggers:
                 for ddl in m["triggers"]:c.execute(ddl)
         c.commit();return c
+    BIR_MATCH_SQL="SELECT id,house,CAST(json_extract(detail_json,'$.obschPloschad') AS REAL) AS area FROM bir_objects WHERE present=1 AND json_extract(detail_json,'$.comnat')=? AND json_extract(detail_json,'$.etaj')=? AND CAST(json_extract(detail_json,'$.obschPloschad') AS REAL) BETWEEN ? AND ?"
+    def bir_candidate_query(self,sql,params):
+        # The base is immutable for the lifetime of this runtime; the delta
+        # projection is discarded on any revision change. Never apply this to
+        # a mutable baseline or persist it across independent cutover epochs.
+        # Keep the exact original SQLite expressions and column affinities.
+        if self._bir_candidate_stage is None:
+            projection="SELECT id,house,detail_json,present FROM bir_objects LIMIT 4097"
+            if self._bir_base_projection is None:
+                rows=self.base.query(projection)
+                if len(rows)>4096 or len(json.dumps(rows,ensure_ascii=False).encode())>24_000_000:return None
+                self._bir_base_projection=rows
+            new=self.delta.query(projection)
+            if len(new)>4096 or len(json.dumps(new,ensure_ascii=False).encode())>24_000_000:return None
+            before={r["id"]:r for r in self._bir_base_projection}
+            after={r["id"]:r for r in new}
+            dead=self.deleted_keys("bir_objects",[(x,) for x in before if x not in after])
+            for k, in dead:before.pop(k,None)
+            before.update(after)
+            c=sqlite3.connect(":memory:");c.row_factory=sqlite3.Row
+            try:
+                c.execute("CREATE TABLE bir_objects(id TEXT PRIMARY KEY,house TEXT,detail_json TEXT,present INTEGER)")
+                c.executemany("INSERT INTO bir_objects VALUES(?,?,?,?)",[(r["id"],r["house"],r["detail_json"],r["present"]) for r in before.values()])
+            except Exception:
+                c.close();raise
+            self._bir_candidate_stage=c
+            self.metrics["bir_projection_loads"]+=1
+        self.metrics["bir_projection_lookups"]+=1
+        return [dict(r) for r in self._bir_candidate_stage.execute(sql,params)]
     def _query(self,sql,params):
         if not re.match(r"^\s*SELECT\b",sql,re.I) or ";" in sql:raise ValueError("Unsupported read")
+        if self.role=="bir" and sql==self.BIR_MATCH_SQL:
+            matched=self.bir_candidate_query(sql,params)
+            if matched is not None:return matched
         # Only known census join. Everything else is a single-table statement.
         if re.search(r"\bJOIN\b",sql,re.I):
             expected="SELECT p.profile_id,s.last_success_at FROM kufar_profiles p LEFT JOIN kufar_bridge_state s ON s.profile_id=p.profile_id WHERE p.enabled=1 AND p.source='v7_census' ORDER BY p.profile_id"
