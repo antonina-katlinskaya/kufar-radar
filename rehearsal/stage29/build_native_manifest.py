@@ -26,7 +26,7 @@ def build(config_path,baseline,destination):
         text=(source_dir/name).read_text()
         native_tables.update(re.findall(r"\b(?:FROM|JOIN|INTO|UPDATE|ON)\s+((?:bir_|kufar_|pending_proposals|proposal_applied_versions|service_state)\w*)",text,re.I))
     if not native_tables or not native_tables<=set(meta):raise RuntimeError("Unknown native SQL table")
-    compact={t:{k:m[k] for k in ("role","cols","pk","base","seq")} for t,m in meta.items() if t in native_tables}
+    compact={t:{k:m[k] for k in ("role","cols","pk","base","seq","triggers")} for t,m in meta.items() if t in native_tables}
     if any(len(m["pk"])!=1 for m in compact.values()):raise RuntimeError("Native collector uses an unsupported composite key")
     root.mkdir(parents=True)
     (root/"manifest.mjs").write_text("export const config="+json.dumps(cfg,ensure_ascii=True,separators=(",",":"))+";\nexport const meta="+json.dumps(compact,ensure_ascii=True,separators=(",",":"))+";\n")
