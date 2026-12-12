@@ -44,6 +44,8 @@ jobs:
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
         run: python -m rehearsal.stage28.restore_pair "${RUNNER_TEMP}/stage29-native" "${RUNNER_TEMP}/stage29-native"
       - name: Prepare disposable sealed baseline and four deltas
+        env:
+          STAGE29_INSTALL_NATIVE_GUARDS: '1'
         run: python -m rehearsal.stage29.runtime_fixture prepare "${RUNNER_TEMP}/stage29-native/runtime" "${RUNNER_TEMP}/stage29-native/a.sqlite" "${RUNNER_TEMP}/stage29-native/b.sqlite"
       - name: Generate disabled native deployment manifests
         run: |
