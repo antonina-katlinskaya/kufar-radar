@@ -1,0 +1,24 @@
+{
+  "source_main": "1aa8bf132ab2cf6077ba80cd4f6cc811a079c86d",
+  "files": {
+    ".github/workflows/radar.yml": "e1de8ebe4e5c2210cc40d9b1c2be0f6404304868",
+    ".github/workflows/bir-history.yml": "736636b2f97157b34326648cb57bddc6412cf55a",
+    ".github/workflows/bir-detail-nightly.yml": "129779eea17f819d47b15d01c2249008b2137052",
+    ".github/workflows/price-alerts.yml": "0ccb45693b0279bc5e0cea0c345d1b8d5aca6fd5",
+    ".github/workflows/optimize-new-d1.yml": "b4d377c3893a8d6a63cfa9b2cb812d7aadc07e8e",
+    ".github/workflows/bir-backup.yml": "f16e2dbc07759d5c2c35c51c3a20606a8edb3717",
+    ".github/workflows/bir-permanent-backup.yml": "dfd947a7c1763f1db4c7287a212dbc9eb2c2cd51",
+    ".github/workflows/bir-cold-offload.yml": "3c2d008f85f87d10993e0fc8bbea2e974f1864be",
+    ".github/workflows/bir-lossless-migration.yml": "20ec3419f71285489b196b91c23c7afb374a5018",
+    ".github/workflows/maintenance-recovery.yml": "eb1a3830faeb9b48e06cb3d2831b2c7774dd81c5",
+    ".github/workflows/storage-watchdog.yml": "9a31c2fb7fdc594470e417f85e37af3c4daed7a7",
+    ".github/scripts/maintenance-recovery.json": "55a090b5d972a12eeeed8bea53971a22326b21b5"
+  },
+  "remaining_dependencies": [
+    "bir-backup.yml and bir-permanent-backup.yml: replace old backup chain only after independent anchor and recurring backup are verified",
+    "maintenance-recovery.yml and maintenance-recovery.json: retarget backup recovery and preserve unrelated jobs",
+    "storage-watchdog.yml: monitor new roles without suppressing original Radar capacity alert",
+    "Existing Cloudflare Bir and bridge writers: coordinated stop and routing, keep independent diagnostic service unchanged"
+  ],
+  "status": "inactive candidates, not an activation authorization"
+}
