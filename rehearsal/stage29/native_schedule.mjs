@@ -20,13 +20,19 @@ function physical(env){
  if(!env.BASELINE||ROLES.some(r=>!roles[r]))throw Error('Missing native physical role');
  return roles;
 }
-async function verify(cfg,env,budget){
+async function verify(cfg,env,budget,meta){
  const roles=physical(env);
  const [base]=await budget.batch(env.BASELINE,[S('SELECT cut_id FROM stage29_baseline_seal WHERE id=1')]);
  if(base.length!==1||base[0].cut_id!==cfg.cut_id)throw Error('Wrong native baseline cut');
  for(const role of ROLES){
-  const [rows]=await budget.batch(roles[role],[S('SELECT role,cut_id,schema_digest FROM overlay_identity WHERE id=1')]);
+  const tables=Object.entries(meta).filter(([,m])=>m.role===role).map(([name])=>name);
+  if(tables.some(t=>!Array.isArray(meta[t].triggers)))throw Error('Missing native guard manifest');
+  const expected=tables.flatMap(t=>meta[t].triggers).sort();
+  const items=[S('SELECT role,cut_id,schema_digest FROM overlay_identity WHERE id=1')];
+  if(tables.length)items.push(S("SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ("+tables.map(()=>'?').join(',')+")",tables));
+  const [rows,guards=[]]=await budget.batch(roles[role],items);
   const v=rows[0];if(rows.length!==1||v.role!==role||v.cut_id!==cfg.cut_id||v.schema_digest!==cfg.schema_digest)throw Error('Wrong native role identity');
+  if(JSON.stringify(guards.map(r=>r.sql).sort())!==JSON.stringify(expected))throw Error('Missing or changed native SQL guards: '+role);
  }
  return roles;
 }
@@ -91,7 +97,7 @@ export function parent(kind,cfg,meta){
  validate(cfg);if(!CRON[kind])throw Error('Unknown parent');
  async function execute(env,slot){
   if(env.STAGE29_NATIVE_ENABLED!=='1'||!env.NATIVE_CHILD||!env.NATIVE_INTERNAL_TOKEN)throw Error('Native execution disabled');
-  const budget=new NativeBudget(40),roles=await verify(cfg,env,budget),gate=new Admission(roles.shared,cfg,budget);
+  const budget=new NativeBudget(40),roles=await verify(cfg,env,budget,meta),gate=new Admission(roles.shared,cfg,budget);
   if(!await gate.enter(kind,slot))return {ok:true,skipped:true,reason:'duplicate_scheduled_tick'};
   let uncertain=false;
   async function invoke(op,arg){
@@ -144,7 +150,7 @@ export function child(cfg,meta){
   try{
    const job=await req.json();
    if(job.cut_id!==cfg.cut_id||job.epoch!==cfg.epoch||!['bir','bridge'].includes(job.kind)||typeof job.owner!=='string'||!job.owner.startsWith(job.kind+':native:'))throw Error('Invalid child request');
-   const roles=await verify(cfg,env,budget);
+   const roles=await verify(cfg,env,budget,meta);
    const [owner]=await budget.batch(roles.shared,[S("SELECT o.run_id FROM cutover_owners o JOIN cutover_control c ON c.id=1 WHERE o.run_id=? AND o.epoch=? AND o.mode='overlay' AND c.mode='overlay' AND c.epoch=o.epoch",[job.owner,cfg.epoch])]);
    if(owner.length!==1)throw Error('Native child not admitted');
    const bindings={...nativeBindings(env.BASELINE,roles,meta,budget),STAGE29_NATIVE_BATCH_DETAILS:true};
