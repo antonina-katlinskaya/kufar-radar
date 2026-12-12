@@ -93,12 +93,21 @@ function enqueue(db,r,version){
 async function drain(env){
  const db=env.ADS_DB;
  const pending=(await db.prepare("SELECT ad_id,version,payload FROM pending_proposals ORDER BY version,ad_id LIMIT 100").all()).results;
- let processed=0;
- for(const p of pending){
-  await propose(env.BIR_DB,env.BRIDGE_DB,JSON.parse(p.payload),p.version);
-  await db.prepare("DELETE FROM pending_proposals WHERE ad_id=? AND version=?").bind(p.ad_id,p.version).run();
-  processed++;
+ let processed=0,acks=[];
+ async function flush(){
+  if(!acks.length)return;
+  const part=acks;acks=[];
+  await db.batch(part);processed+=part.length;
  }
+ for(const p of pending){
+  try{await propose(env.BIR_DB,env.BRIDGE_DB,JSON.parse(p.payload),p.version);}
+  catch(error){await flush();throw error;}
+  // Every target version is durable before its conditional acknowledgement.
+  // Losing an acknowledgement remains safe: replay is version-idempotent.
+  acks.push(db.prepare("DELETE FROM pending_proposals WHERE ad_id=? AND version=?").bind(p.ad_id,p.version));
+  if(acks.length>=20)await flush();
+ }
+ await flush();
  return {processed,limitReached:pending.length===100};
 }
 // Retry once per full scheduled scan; failure must not block gathering new history.
