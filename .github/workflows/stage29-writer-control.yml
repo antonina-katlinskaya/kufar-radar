@@ -1,0 +1,22 @@
+name: Stage 29 isolated schedule control
+on:
+  push:
+    branches: [rehearsal/stage29-readiness]
+    paths: ['.github/workflows/stage29-writer-control.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Capture original writer states and verify empty child schedule PUT
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
+        run: python -m rehearsal.stage29.writer_control
