@@ -1,25 +1,48 @@
-name: Stage 29 isolated D1 recovery
+name: Stage 29 sealed recovery control check
 on:
   push:
     branches: [rehearsal/stage29-readiness]
     paths: ['.github/workflows/stage29-sealed-recovery-check.yml']
 permissions:
   contents: read
+  actions: read
 jobs:
-  inspect:
+  control:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
-      - name: Verify sealed replay on isolated D1
+      - name: Verify pinned writer definitions and Cloudflare schedule visibility
         env:
+          GH_TOKEN: ${{ github.token }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
-          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
-        run: python -m rehearsal.stage29.isolated_recovery_check
+          CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
+        run: |
+          set -eu
+          git_version=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          gh api "repos/$GITHUB_REPOSITORY/git/trees/$git_version?recursive=1" > "$RUNNER_TEMP/main-tree.json"
+          python - <<'PY'
+          import json,os,pathlib,urllib.request,urllib.error,re
+          tree=json.loads((pathlib.Path(os.environ['RUNNER_TEMP'])/'main-tree.json').read_text())
+          pinned=json.loads(pathlib.Path('rehearsal/stage29/cutover_workflow_inventory.json').read_text())['files']
+          found={x['path']:x['sha'] for x in tree['tree'] if x['path'] in pinned}
+          if tree['truncated'] or found!=pinned:raise SystemExit('Writer inventory drift')
+          print('WRITER_PINS_OK',len(found),flush=True)
+          account=os.environ['CF_ACCOUNT_ID']
+          token=os.environ['CF_WORKERS_API_TOKEN']
+          if not token:raise SystemExit('Missing Actions secret CF_WORKERS_API_TOKEN for autonomous schedule control')
+          if not re.fullmatch('[a-f0-9]{32}',account):raise SystemExit('Account unavailable')
+          expected={'bir-history-residential':['*/15 * * * *'],'kufar-bir-bridge':['2,17,32,47 * * * *']}
+          expected.update({'bir-overlay-native-'+k:[] for k in ('bir','bridge','child')})
+          for worker,crons in expected.items():
+              url=f'https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/{worker}/schedules'
+              req=urllib.request.Request(url,headers={'Authorization':'Bearer '+token})
+              try:
+                  with urllib.request.urlopen(req,timeout=15) as response:data=json.load(response)
+              except urllib.error.HTTPError as e:raise SystemExit(f'Schedule read failed HTTP {e.code}') from None
+              if not data['success'] or [x['cron'] for x in data['result']['schedules']]!=crons:
+                  raise SystemExit('Schedule drift '+worker)
+          print('SCHEDULE_READ_OK. No writes, no activation.')
+          PY
