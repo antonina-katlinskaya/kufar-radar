@@ -13,6 +13,7 @@ from rehearsal.stage28.d1_overlay_transport import D1Rest
 from rehearsal.stage29.runtime_entry import schema_metadata,ORIGINAL,SCOPED_GATE_DDL
 from rehearsal.stage29.d1_cutover_gate import DDL as GATE_DDL,RemoteGate
 from rehearsal.stage29.tick_ledger import DDL as TICK_DDL
+from rehearsal.stage29.capture_delta import CONTROL_REVISION_DDL
 BINDINGS={
  "baseline":{"id":"d8dd0219-8070-4f48-980d-312eba26209e","name":"bir-minsk-world-history"},
  "bir":{"id":"71c386de-efd6-4d8b-a1c0-08aedd275075","name":"bir-overlay-bir"},
@@ -43,6 +44,7 @@ def plan(meta,role):
             db.execute(SCOPED_GATE_DDL)
             db.execute(TICK_DDL)
             db.execute("UPDATE cutover_control SET closed=1,expected=0 WHERE id=1")
+            db.batch(CONTROL_REVISION_DDL)
         if len(db.statements)>100:raise RuntimeError("Single-role setup exceeds atomic REST statement bound")
         return db.statements,db.query(SCHEMA)
 def verify(db,expected,role,meta):
