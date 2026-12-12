@@ -44,3 +44,5 @@ jobs:
         run: rm -rf "${RUNNER_TEMP}/stage29-daily"
 
 # Repeat after eliminating redundant delta-only revision and sequence reads.
+
+# Repeat full-day workload with immutable baseline key cache and successful CAS cache retention.
