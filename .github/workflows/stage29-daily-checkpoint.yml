@@ -1,0 +1,68 @@
+name: Stage 29 recurring independent checkpoint candidate
+on:
+  workflow_dispatch:
+  # Preserve original history backup cadence. This candidate runs only after
+  # the production cutover and an explicit enable flag; not on this branch.
+  schedule:
+    - cron: '5 0 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: stage29-recurring-independent-checkpoint
+  cancel-in-progress: false
+jobs:
+  checkpoint:
+    if: github.ref == 'refs/heads/main' && vars.STAGE29_CHECKPOINT_ENABLED == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Fetch verified immutable anchor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANCHOR_TAG: ${{ vars.STAGE29_ANCHOR_RELEASE }}
+          ANCHOR_SHA: ${{ vars.STAGE29_ANCHOR_SHA256 }}
+          CONFIG: ${{ vars.STAGE29_RUNTIME_CONFIG }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "${RUNNER_TEMP}/stage29-backup/anchor"
+          python - <<'PY'
+          import json,os,re
+          from pathlib import Path
+          from rehearsal.stage29.runtime_entry import validate_config
+          assert re.fullmatch(r'bir-overlay-anchor-[a-zA-Z0-9._-]+',os.environ['ANCHOR_TAG'])
+          assert re.fullmatch(r'[0-9a-f]{64}',os.environ['ANCHOR_SHA'])
+          Path(os.environ['RUNNER_TEMP'],'stage29-backup','config.json').write_text(json.dumps(validate_config(json.loads(os.environ['CONFIG']))))
+          PY
+          gh release download "$ANCHOR_TAG" -R "$GITHUB_REPOSITORY" -p '*.krb' -p manifest.json -p archive-index.json -D "${RUNNER_TEMP}/stage29-backup/anchor"
+      - name: Capture changing databases without stopping monitoring
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          STAGE29_CHECKPOINT_ENABLED: '1'
+          ANCHOR_SHA: ${{ vars.STAGE29_ANCHOR_SHA256 }}
+        run: |
+          set -eu
+          python -m rehearsal.stage29.daily_checkpoint "${RUNNER_TEMP}/stage29-backup/config.json" "${RUNNER_TEMP}/stage29-backup/anchor" "$ANCHOR_SHA" "${RUNNER_TEMP}/stage29-backup/checkpoint"
+      - name: Publish only independently encrypted complete checkpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          cd "${RUNNER_TEMP}/stage29-backup/checkpoint"
+          tag="bir-overlay-checkpoint-$(date -u +%Y%m%d)-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --latest=false --title "Encrypted sparse Bir checkpoint" --notes "Complete changing-role checkpoint. Restore requires pinned immutable anchor and independent recovery key." manifest.json *.krb
+          mkdir ../readback
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p '*.krb' -p manifest.json -D ../readback
+          for file in manifest.json *.krb; do cmp "$file" "../readback/$file"; done
+          gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false --latest=false
+      - name: Remove temporary checkpoint material
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/stage29-backup"
