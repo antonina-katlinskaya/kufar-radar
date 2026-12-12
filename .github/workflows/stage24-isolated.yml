@@ -1,0 +1,22 @@
+name: Stage 24 isolated integration
+on:
+  push:
+    branches: [rehearsal/stage24-complete]
+    paths: ['rehearsal/stage24/**', '.github/workflows/stage24-isolated.yml']
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Syntax and actual SQLite integration
+        run: |
+          node --check rehearsal/stage24/bridge.mjs
+          node rehearsal/stage24/bridge.integration.test.mjs
