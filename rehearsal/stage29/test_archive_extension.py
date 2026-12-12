@@ -1,6 +1,6 @@
 """Test append-only archive metadata without production credentials."""
-from rehearsal.stage29.prepare_archive_input import ARCHIVE,verify_inventory_rows,row_digest,sha
 def main():
+    from rehearsal.stage29.prepare_archive_input import ARCHIVE,verify_inventory_rows,row_digest,sha
     old="original-payload";new="additional-payload"
     h1=sha(old.encode());h2=sha(new.encode())
     r1={"sha256":h1,"payload_bytes":len(old.encode()),"created_at":"old-time"}
