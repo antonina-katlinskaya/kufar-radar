@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "recipients": [
+    {
+      "id": "recovery-desktop-1",
+      "n": "7Pp9qqy+T1WMRv85zV/Ro2dAthuuEhNWPSG+H6fCayTXpKd8UAipB7xJD5maZeLkfiQ4s+guyM/vVGh4r9+TwjtMxX7XYTTMDpdJBnBpMnIFgpjIP1K+8ngMnjfvo+KZYpsPV7DWIaEO+Tkck5AS6KirsgzDzCGCxdSTfEfETK610wjdrsrBzNrcQLa30KVpP/FzxYxVOvAbb9+7DwB/C9a2bx073rIxyWN5/dosIAocAgTFA12OaSczQoOVy+5gG02+XbxquG8tq2lQ03OePeNVz/eRQPfTD1BDfUBOtPei4dmq1gWUX1wltVwAA4a4qkC81DDC1veuH09LnC48bUxEWguFknxbQ9zM2qzSumt+2q4m9SN6QcAE8aBqptjqQVkpbje4M8WFi/sb7x3ULjaigDv1J7RbOhv2MsPPxXjKcDPXuTDWmkIEPVEifml3uNBZCJFUtlhFx7B0Z+WcI77BMcUETIfVajdjOEFFdlmDx2xrALnBMivFwvXZJlWh",
+      "e": "AQAB"
+    },
+    {
+      "id": "recovery-desktop-2",
+      "n": "5uBfVvdx89ASBSUbdHsuzwx+69jMgOuBRhkMM9rRHWhkf1wzLpbRphAJGZpWIivHpYE6DMNvPMMUdHGarTTSZ3MC8ZfXio+ofm3RI7r0Feg0nMQeLKT77XkLmD9kJdBMAKkNo4YOb9QMfhcGpMRXMVrhCgkW5K2Ofzmvh4xk9SEoH9o+tKVSvWTPxYgu82QZfKVW3MAjihz4pWInWDt5Eoqshpc5zfmuZ4pbMyDbJfl2kG/J5bKdbAxON7luYWJrn1zH16RcyMDNoB1cFa2gIoD3Ts236lGKBzP/jGC++j/De1GPqgcrzh+1wm3U2cQSRc/03pFgbJacZY91bSEjXUwU7PO1IeZhcthUEFTWxky8t6dJUWfq0vwme/PFUMhlHDdiSgBMbgy6oHs4wFab7THWzWS8vCqNJKRJAXcrZV89vLTkDZfLVFxOeLgEOYyxiJU7yQmUZPLE9yJtBU3lBLJVi2+zeXr/AoQcYqIEXbdtj4h3vLG+5aFXHMFE49Lh",
+      "e": "AQAB"
+    }
+  ]
+}
