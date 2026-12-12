@@ -27,8 +27,8 @@ def meta():
         return out
 def main():
     init=bind(BASE,False);delta=bind(DELTA,False)
-    assert not init.query("SELECT name FROM sqlite_schema WHERE type='table'")
-    assert not delta.query("SELECT name FROM sqlite_schema WHERE type='table'")
+    assert not init.query("SELECT name FROM sqlite_schema WHERE type='table' AND name<>'_cf_KV'")
+    assert not delta.query("SELECT name FROM sqlite_schema WHERE type='table' AND name<>'_cf_KV'")
     init.batch([(x,[]) for x in DDL[:4]])
     stmts=[("INSERT INTO kufar_ads_live VALUES(?,?,?,?,?)",[f"fixture-{i}","test-profile",100+i,1,"{}"]) for i in range(12)]
     stmts.append(("INSERT INTO kufar_bridge_events(event_id,ad_id,observed_at,event_type) VALUES(?,?,?,?)",[50,"fixture-0","2026-12-12T00:00:00Z","appeared"]))
