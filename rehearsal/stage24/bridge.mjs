@@ -21,10 +21,16 @@ function yearBuilt(raw) {
   const value=param(raw?.ad_parameters,'year_built');
   return value==null ? null : String(value);
 }
+function listingCategory(raw) {
+  return String(raw.category??param(raw.ad_parameters,'category')??'');
+}
 function addYearDifference(old,row,diffs) {
-  old.year_built=yearBuilt(JSON.parse(old.raw_json));
-  row.year_built=yearBuilt(JSON.parse(row.raw_json));
+  const before=JSON.parse(old.raw_json),after=JSON.parse(row.raw_json);
+  old.year_built=yearBuilt(before);
+  row.year_built=yearBuilt(after);
   if(old.year_built!==row.year_built)diffs.push('year_built');
+  old.category=listingCategory(before);row.category=listingCategory(after);
+  if(old.category!==row.category)diffs.push('category');
 }
 
 // Spend two extra deep pages only on the affected Alyona Dovgun profile.
@@ -103,9 +109,13 @@ async function propose(bir,db,r,now) {
  // Keep the high-water mark independent of computed_at: the existing D1
  // trigger deliberately ignores updates with identical matching fields.
  const mark=db.prepare('INSERT INTO proposal_applied_versions(ad_id,version) VALUES(?,?) ON CONFLICT(ad_id) DO UPDATE SET version=excluded.version WHERE excluded.version>proposal_applied_versions.version').bind(r.id,now);
- if(r.area==null||r.rooms==null||r.floor==null){await mark.run();return;}
  const raw=JSON.parse(r.raw_json);
- if(String(raw.category)==='1050'||String(param(raw.ad_parameters,'category'))==='1050'){await mark.run();return;}
+ if(r.area==null||r.rooms==null||r.floor==null||String(raw.category)==='1050'||String(param(raw.ad_parameters,'category'))==='1050'){
+  // A formerly eligible ad can become commercial or lose an identity field.
+  // Remove only its stale current projection, never history, and reject old replay.
+  const remove=db.prepare('DELETE FROM kufar_match_proposals WHERE ad_id=? AND computed_at<=? AND NOT EXISTS (SELECT 1 FROM proposal_applied_versions WHERE ad_id=? AND version>=?)').bind(r.id,now,r.id,now);
+  await db.batch([remove,mark]);return;
+ }
  const query=await bir.prepare("SELECT id,house,CAST(json_extract(detail_json,'$.obschPloschad') AS REAL) AS area FROM bir_objects WHERE present=1 AND json_extract(detail_json,'$.comnat')=? AND json_extract(detail_json,'$.etaj')=? AND CAST(json_extract(detail_json,'$.obschPloschad') AS REAL) BETWEEN ? AND ?").bind(r.rooms,r.floor,r.area-0.11,r.area+0.11).all();
  const candidates=query.results.filter(x=>Number(x.area)===r.area || Math.round((Number(x.area)+1e-9)*10)/10===r.area);
  const addressed=candidates.filter(x=>addressMatch(r.address,HOUSE_ADDRESS[x.house]));
@@ -149,7 +159,7 @@ async function scanProfile(env,profile) {
       console.warn('KUFAR_VERIFIED_PROFILE_CONFLICT', {ad_id:r.id,stored:old.profile_id,observed:profile});
       continue;
     }
-    if(diffs.length||returned){writes.push(adsDb.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));for(const k of diffs)writes.push(event(adsDb,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(returned)writes.push(event(adsDb,r.id,now,scanId,'returned'));if(returned||diffs.some(k=>['area','rooms','floor','address'].includes(k)))writes.push(enqueue(adsDb,r,now));changed++;}
+    if(diffs.length||returned){writes.push(adsDb.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));for(const k of diffs)writes.push(event(adsDb,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(returned)writes.push(event(adsDb,r.id,now,scanId,'returned'));if(returned||diffs.some(k=>['area','rooms','floor','address','category'].includes(k)))writes.push(enqueue(adsDb,r,now));changed++;}
     /* Unchanged ads are already in the snapshot; avoid one D1 write per ad per scan. */}
   }
   let nextPending=[...pendingMissing];
@@ -181,11 +191,11 @@ async function scanMarket(env) {
   let deepCursor=state.cursor||cursor,deepPage=state.cursor?state.page_number:MARKET_PAGES+1;
   for(let i=0;i<MARKET_PAGES&&deepCursor;i++){const p=await fetchMarket(deepCursor);seen+=p.ads.length;for(const ad of p.ads)if(ad.company_ad&&claimed(ad))ads.set(String(ad.ad_id),ad);deepCursor=p.next;deepPage++;}
   mw=ads.size;const accounts=await marketAccounts(db,ads);
-  const ids=[...ads.keys()],prior=new Map();for(let i=0;i<ids.length;i+=100){const q=await adsDb.prepare(`SELECT ad_id,price_eur,price_byn,area,rooms,floor,address,title,${storedYear} FROM kufar_ads_live WHERE ad_id IN (${ids.slice(i,i+100).map(()=>'?').join(',')})`).bind(...ids.slice(i,i+100)).all();for(const x of q.results)prior.set(x.ad_id,x);}
+  const ids=[...ads.keys()],prior=new Map();for(let i=0;i<ids.length;i+=100){const q=await adsDb.prepare(`SELECT ad_id,price_eur,price_byn,area,rooms,floor,address,title,present,${storedYear} FROM kufar_ads_live WHERE ad_id IN (${ids.slice(i,i+100).map(()=>'?').join(',')})`).bind(...ids.slice(i,i+100)).all();for(const x of q.results)prior.set(x.ad_id,x);}
   const groups=[],newProfiles=new Map();
   for(const ad of ads.values()){const writes=[];groups.push(writes);const account=ad.account_id,profile=marketDiscoveryProfile(account),r=parsed(ad,profile),old=prior.get(r.id);if(!accounts.has(account))newProfiles.set(account,ad);
    if(!old){writes.push(adsDb.prepare('INSERT INTO kufar_ads_live(ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)').bind(r.id,profile,now,r.list_time,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),now,now));writes.push(event(adsDb,r.id,now,scanId,'appeared'));writes.push(enqueue(adsDb,r,now));added++;}
-   else {const diffs=['price_eur','price_byn','area','rooms','floor','address','title'].filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);if(diffs.length){writes.push(adsDb.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));for(const k of diffs)writes.push(event(adsDb,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(diffs.some(k=>['area','rooms','floor','address'].includes(k)))writes.push(enqueue(adsDb,r,now));changed++;}}
+   else {const diffs=['price_eur','price_byn','area','rooms','floor','address','title'].filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);const returned=!old.present;if(diffs.length||returned){writes.push(adsDb.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));for(const k of diffs)writes.push(event(adsDb,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(returned)writes.push(event(adsDb,r.id,now,scanId,'returned'));if(returned||diffs.some(k=>['area','rooms','floor','address','category'].includes(k)))writes.push(enqueue(adsDb,r,now));changed++;}}
   }
   for(const [account,ad] of newProfiles){const p=ad.account_parameters||[];await db.prepare('INSERT OR IGNORE INTO kufar_profiles(profile_id,account_id,company,contact_names,source,enabled,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?)').bind(marketDiscoveryProfile(account),account,param(p,'name'),param(p,'contact_person'),'market_discovery',1,now,now).run();}
   await batches(adsDb,groups);
