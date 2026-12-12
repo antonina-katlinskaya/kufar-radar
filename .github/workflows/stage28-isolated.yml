@@ -1,0 +1,55 @@
+name: Stage 28 full isolated cutover and rollback
+on:
+  push:
+    branches: [rehearsal/stage28-cutover]
+    paths: ['rehearsal/stage28/cutover_rehearsal.py','rehearsal/stage28/restore_pair.py','.github/workflows/stage28-isolated.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage28-cutover-isolated
+  cancel-in-progress: false
+jobs:
+  cutover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Previous collector and split regression suite
+        run: |
+          node rehearsal/stage24/bridge.integration.test.mjs
+          node rehearsal/stage24/bir.integration.test.mjs
+          python -m rehearsal.stage24.test_split_reads
+          python -m rehearsal.stage27.envelope
+          python -m rehearsal.stage27.test_future_checkpoint
+      - name: Download two exact encrypted snapshots, no live database export
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p "${RUNNER_TEMP}/stage28"
+          gh release download bir-history-2026-12 -R "$GITHUB_REPOSITORY" -p 'bir-20261211T145439Z-48807499998-ea2b2d1123ecaac9.enc' -D "${RUNNER_TEMP}/stage28"
+          gh release download bir-history-2026-12 -R "$GITHUB_REPOSITORY" -p 'bir-20261212T010808Z-48910740964-490a003cc9112ec8.enc' -D "${RUNNER_TEMP}/stage28"
+      - name: Restore locally, old key scoped to this step
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: python -m rehearsal.stage28.restore_pair "${RUNNER_TEMP}/stage28" "${RUNNER_TEMP}/stage28"
+      - name: Full transfer, exact real delta, cutover and reverse rollback
+        run: python -m rehearsal.stage28.cutover_rehearsal "${RUNNER_TEMP}/stage28/a.sqlite" "${RUNNER_TEMP}/stage28/b.sqlite"
+      - name: Repeat actual system and quota regression with untouched snapshots
+        run: |
+          cp "${RUNNER_TEMP}/stage28/b.sqlite" "${RUNNER_TEMP}/stage28/system.sqlite"
+          python -m rehearsal.stage25.system_rehearsal "${RUNNER_TEMP}/stage28/system.sqlite"
+          python -m rehearsal.stage26.quota_rehearsal "${RUNNER_TEMP}/stage28/b.sqlite"
+      - name: Clear temporary restored files
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/stage28"
