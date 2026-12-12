@@ -75,3 +75,5 @@ jobs:
 # Repeat with exact scheduled-slot assertion.
 
 # Repeat after restricting native metadata to verified collector table keys.
+
+# Verify native point optimization and mixed Python/native guard compatibility.
