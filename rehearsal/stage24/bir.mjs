@@ -295,11 +295,33 @@ export async function scan(env) {
     await batches(db,groups);
     const targets=detailTargets(previous,seen);
     let details=0,detailErrors=0;
-    for(const r of targets) {
-      const old=byId.get(r.id);
-      try {
-        await refreshDetail(db,old,now,scanId); details++;
-      } catch(error) { detailErrors++; console.warn('Bir detail failed:',r.id,String(error).slice(0,250)); if(/quota|daily.*limit|free tier|write budget/i.test(String(error))) throw error; }
+    if(env.STAGE29_NATIVE_BATCH_DETAILS===true){
+      // Independent native execution uses the same 24 requests, in the same
+      // order. Group already-fetched object/event bundles to fit D1's call
+      // limit. A failed transaction leaves those cards due for the next tick.
+      let pack=[],size=0;
+      const isQuota=e=>/quota|daily.*limit|free tier|write budget|per-invocation budget/i.test(String(e));
+      const flush=async()=>{
+        if(!pack.length)return;
+        const current=pack;pack=[];size=0;
+        try{await db.batch(current.flatMap(x=>x.group));details+=current.length;}
+        catch(e){detailErrors+=current.length;console.warn('Bir detail transaction failed:',current.length,String(e).slice(0,180));if(isQuota(e))throw e;}
+      };
+      for(const r of targets){
+        let group;
+        try{group=await detailGroup(db,byId.get(r.id),now,scanId);if(group.length>40)throw Error('oversize Bir object bundle');}
+        catch(e){detailErrors++;console.warn('Bir detail failed:',r.id,String(e).slice(0,180));if(isQuota(e))throw e;continue;}
+        if(size+group.length>40)await flush();
+        pack.push({group});size+=group.length;
+      }
+      await flush();
+    }else{
+      for(const r of targets) {
+        const old=byId.get(r.id);
+        try {
+          await refreshDetail(db,old,now,scanId); details++;
+        } catch(error) { detailErrors++; console.warn('Bir detail failed:',r.id,String(error).slice(0,250)); if(/quota|daily.*limit|free tier|write budget/i.test(String(error))) throw error; }
+      }
     }
     await log('ok',detailErrors?`Detail retries needed: ${detailErrors}`:null);
     return {ok:true,scanId,sourceCount:count,parsed,appeared,changed,excludedNew,details,detailErrors,presentationOnly};
