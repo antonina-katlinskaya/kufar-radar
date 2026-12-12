@@ -1,0 +1,87 @@
+name: Stage 29 one-time bounded archive offload
+on:
+  push:
+    branches: [rehearsal/stage29-readiness]
+    paths: ['.github/workflows/stage29-emergency-offload-once.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: bir-cold-payload-offload
+  cancel-in-progress: false
+jobs:
+  once:
+    if: github.run_attempt == 1 && github.event.head_commit.message == 'Execute one bounded authorized archive offload with free quota guards'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Confirm existing reader tests
+        run: python -m pytest -q
+      - name: Verify recent independent backup audit and exact archive inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "${RUNNER_TEMP}/offload-once/packets"
+          gh run list -R "$GITHUB_REPOSITORY" -w bir-backup-readback-audit.yml -s success -L 1 --json updatedAt,conclusion > "${RUNNER_TEMP}/offload-once/audit.json"
+          python - <<'PY'
+          import json,os
+          from datetime import datetime,timezone,timedelta
+          from pathlib import Path
+          from rehearsal.stage29.daily_checkpoint import account_usage,allowance
+          rows=json.loads(Path(os.environ["RUNNER_TEMP"],"offload-once","audit.json").read_text())
+          assert rows and rows[0]["conclusion"]=="success"
+          assert timedelta(0)<=datetime.now(timezone.utc)-datetime.fromisoformat(rows[0]["updatedAt"])<timedelta(days=2)
+          usage=account_usage(os.environ["CF_ACCOUNT_ID"],os.environ["CF_D1_ANALYTICS_TOKEN"])
+          assert allowance(usage,10000)==10000 and usage["read"]<=4000000 and usage["write"]<=80000
+          PY
+          gh release download bir-payload-2026-12 -R "$GITHUB_REPOSITORY" -p '*.enc' -D "${RUNNER_TEMP}/offload-once/packets"
+          python -m rehearsal.stage29.prepare_archive_input "${RUNNER_TEMP}/offload-once/packets" "${RUNNER_TEMP}/offload-once/archive"
+      - name: One-time 200-card maximum lossless offload
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          STAGE29_EMERGENCY_OFFLOAD: '200'
+        run: |
+          set -euo pipefail
+          python -m rehearsal.stage29.emergency_offload_once | tee "${RUNNER_TEMP}/offload-once/result.log"
+      - name: Verify new packet and emit inventory pin; check entire updated archive
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          python - <<'PY'
+          import os,json,subprocess,hashlib
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"],"offload-once")
+          results=[json.loads(x) for x in (root/"result.log").read_text().splitlines() if x.startswith("{")]
+          final=results[-1]
+          assert final["verified"] and final["deleted_rows"]==0
+          if "asset" in final:
+              name=final["asset"];tag=final["release"];digest=final["packet_sha256"]
+              assert tag=="bir-payload-2026-12" and "/" not in name
+              subprocess.run(["gh","release","download",tag,"-R",os.environ["GITHUB_REPOSITORY"],"-p",name,"-D",str(root/"packets")],check=True)
+              data=(root/"packets"/name).read_bytes()
+              assert hashlib.sha256(data).hexdigest()==digest
+              item={"tag":tag,"name":name,"bytes":len(data),"sha256":digest}
+              Path("rehearsal/stage29/archive_extension_inventory.json").write_text(json.dumps([item],indent=2)+"\n")
+              print("STAGE29_EXTENSION_PIN "+json.dumps(item),flush=True)
+          PY
+          python -m rehearsal.stage29.prepare_archive_input "${RUNNER_TEMP}/offload-once/packets" "${RUNNER_TEMP}/offload-once/archive-after"
+      - if: always()
+        run: rm -rf "${RUNNER_TEMP}/offload-once"
