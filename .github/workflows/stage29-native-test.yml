@@ -88,3 +88,5 @@ jobs:
 # Retry after correcting generated regular-expression literal.
 
 # Check original public health response fields on both native parents.
+
+# Verify per-operation child scope and required identity refusal.

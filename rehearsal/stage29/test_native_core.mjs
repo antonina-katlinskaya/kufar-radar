@@ -235,6 +235,28 @@ try{
   const blocked=await guardedParent.fetch(new Request('https://fixture.invalid/scan',{method:'POST',headers:{authorization:'Bearer fixture-bridge'}}),workerEnv);
   assert.equal(blocked.status,503);assert.match((await blocked.json()).error,/native SQL guards/);
  }finally{physical.ads.exec(guard.sql);}
+ // Child scope must fail before source requests if a required role identity
+ // differs; an unused role must not be queried by that child.
+ const scopeOwner='bridge:native:scope-fixture';
+ physical.shared.prepare("INSERT INTO cutover_owners(run_id,epoch,mode) VALUES(?,?,'overlay')").run(scopeOwner,cfg.epoch);
+ const scopeReq=()=>new Request('https://fixture.invalid/run',{method:'POST',headers:{authorization:'Bearer fixture-internal','content-type':'application/json'},body:JSON.stringify({kind:'bridge',op:'profile',arg:profiles[0].profile_id,owner:scopeOwner,epoch:cfg.epoch,cut_id:cfg.cut_id})});
+ let unusedReads=0;
+ const unused={prepare(){unusedReads++;throw Error('unused role queried');}};
+ try{
+  // A bad required identity is rejected with no source calls, even when
+  // the unused Bir role is inaccessible.
+  const badAds={prepare(sql){if(sql.includes('overlay_identity'))return {bind:()=>({sql:"SELECT 'bad' AS role,'bad' AS cut_id,'bad' AS schema_digest",params:[]})};return bindings.ads.prepare(sql);},batch:xs=>bindings.ads.batch(xs)};
+  const startRequests=intercepted.kufar;
+  const denied=await child(cfg,meta).fetch(scopeReq(),{...workerEnv,BIR_DELTA:unused,ADS_DELTA:badAds});
+  assert.equal((await denied.json()).ok,false);
+  assert.equal(intercepted.kufar,startRequests);
+  assert.equal(unusedReads,0);
+  // A full actual saved-data profile operation uses only its required roles.
+  const allowed=await child(cfg,meta).fetch(scopeReq(),{...workerEnv,BIR_DELTA:unused});
+  const result=await allowed.json();assert(result.ok,JSON.stringify(result));
+  assert.equal(unusedReads,0);
+  console.log('STAGE29_SCOPED_CHILD '+JSON.stringify({required_identity_checked:true,unused_role_reads:unusedReads,profile_succeeded:true,calls:result.usage.calls,production_writes:0}));
+ }finally{physical.shared.prepare('DELETE FROM cutover_owners WHERE run_id=?').run(scopeOwner);}
  const workerChild=child(cfg,meta);let invoked=0,maxChild=0;
  workerEnv.NATIVE_CHILD={fetch:async req=>{
   invoked++;const v=await workerChild.fetch(req,workerEnv),copy=v.clone();

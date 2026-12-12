@@ -20,11 +20,11 @@ function physical(env){
  if(!env.BASELINE||ROLES.some(r=>!roles[r]))throw Error('Missing native physical role');
  return roles;
 }
-async function verify(cfg,env,budget,meta){
+async function verify(cfg,env,budget,meta,required=ROLES){
  const roles=physical(env);
  const [base]=await budget.batch(env.BASELINE,[S('SELECT cut_id FROM stage29_baseline_seal WHERE id=1')]);
  if(base.length!==1||base[0].cut_id!==cfg.cut_id)throw Error('Wrong native baseline cut');
- for(const role of ROLES){
+ for(const role of required){
   const tables=Object.entries(meta).filter(([,m])=>m.role===role).map(([name])=>name);
   if(tables.some(t=>!Array.isArray(meta[t].triggers)))throw Error('Missing native guard manifest');
   const expected=tables.flatMap(t=>meta[t].triggers).sort();
@@ -34,7 +34,7 @@ async function verify(cfg,env,budget,meta){
   const v=rows[0];if(rows.length!==1||v.role!==role||v.cut_id!==cfg.cut_id||v.schema_digest!==cfg.schema_digest)throw Error('Wrong native role identity');
   if(JSON.stringify(guards.map(r=>r.sql).sort())!==JSON.stringify(expected))throw Error('Missing or changed native SQL guards: '+role);
  }
- return roles;
+ return Object.fromEntries(required.map(role=>[role,roles[role]]));
 }
 class Admission{
  constructor(db,cfg,budget){this.db=db;this.cfg=cfg;this.budget=budget;this.owner=null;this.slot=null;}
@@ -150,10 +150,19 @@ export function child(cfg,meta){
   try{
    const job=await req.json();
    if(job.cut_id!==cfg.cut_id||job.epoch!==cfg.epoch||!['bir','bridge'].includes(job.kind)||typeof job.owner!=='string'||!job.owner.startsWith(job.kind+':native:'))throw Error('Invalid child request');
-   const roles=await verify(cfg,env,budget,meta);
+   // Verify exactly the physical roles this operation is allowed to access.
+   // Parent admission still verifies every role; children independently
+   // verify the baseline and all roles they actually use.
+   const required=job.kind==='bir'&&job.op==='bir'?['bir','shared']:
+     job.kind==='bridge'&&(job.op==='profile'||job.op==='market')?['ads','bridge','shared']:
+     job.kind==='bridge'&&job.op==='drain'?['bir','ads','bridge','shared']:null;
+   if(!required)throw Error('Unsupported native child operation');
+   const roles=await verify(cfg,env,budget,meta,required);
    const [owner]=await budget.batch(roles.shared,[S("SELECT o.run_id FROM cutover_owners o JOIN cutover_control c ON c.id=1 WHERE o.run_id=? AND o.epoch=? AND o.mode='overlay' AND c.mode='overlay' AND c.epoch=o.epoch",[job.owner,cfg.epoch])]);
    if(owner.length!==1)throw Error('Native child not admitted');
-   const bindings={...nativeBindings(env.BASELINE,roles,meta,budget),STAGE29_NATIVE_BATCH_DETAILS:true};
+   const allBindings=nativeBindings(env.BASELINE,roles,meta,budget);
+   const bindings={STAGE29_NATIVE_BATCH_DETAILS:true};
+   for(const role of required)bindings[role.toUpperCase()+'_DB']=allBindings[role.toUpperCase()+'_DB'];
    let result;
    if(job.kind==='bir'&&job.op==='bir')result=await birScan(bindings);
    else if(job.kind==='bridge'&&job.op==='profile'&&/^[0-9]{1,20}$/.test(job.arg))result=await scanProfile(bindings,job.arg);
