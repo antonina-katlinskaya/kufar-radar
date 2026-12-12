@@ -1,6 +1,6 @@
 import unittest
 from datetime import datetime, timezone
-from .sealed_recovery import validate_sequences, budget
+from rehearsal.stage29.sealed_recovery import validate_sequences, budget
 
 
 class RecoveryChecks(unittest.TestCase):
