@@ -50,6 +50,11 @@ async function main(){
    group:['0','1'].includes(process.env.KUFAR_GROUP)?Number(process.env.KUFAR_GROUP):null,
    priority:(process.env.KUFAR_PRIORITY_PROFILES||'').split(',').map(s=>s.trim()).filter(Boolean)});
   console.log(JSON.stringify(result));
+ }catch(error){
+  // Ordinary source failure can release after confirmed writes; an ambiguous
+  // D1 mutation cannot. Preserve original failure exit either way.
+  try{await rpc.call({op:'abort'});}catch{console.error('Unconfirmed cutover owner retained');}
+  throw error;
  }finally{await rpc.close();}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)await main();
