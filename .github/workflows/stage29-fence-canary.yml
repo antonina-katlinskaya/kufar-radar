@@ -1,0 +1,27 @@
+name: Stage 29 real D1 fence canary
+on:
+  push:
+    branches: [rehearsal/stage29-readiness]
+    paths: ['.github/workflows/stage29-fence-canary.yml']
+permissions:
+  contents: read
+jobs:
+  fence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pysqlite3==0.6.0 cryptography
+      - name: Local regression
+        run: python -m rehearsal.stage29.d1_cutover_gate
+      - name: Real isolated D1 coordinator
+        env:
+          STAGE29_D1_FENCE_TEST: '1'
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: python -m rehearsal.stage29.d1_cutover_gate
