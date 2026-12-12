@@ -157,7 +157,11 @@ class Overlay:
             if (t,k) in self._cache:
                 if self._cache[t,k]!=r:blocked.add(k)
             else:unknown.append(k)
-        if where:
+        if t=="bir_objects" and re.fullmatch(r"\s*WHERE\s+present\s*=\s*1\s*",where,re.I) and not params:
+            # present is NOT NULL and CHECK IN (0,1) in the verified schema.
+            # Existing present index retrieves only excluded overrides.
+            blocked.update(self.key(t,r) for r in self.delta.query("SELECT id FROM bir_objects WHERE present=0"))
+        elif where:
             blocked.update(self.key(t,r) for r in self.fetch_keys(self.delta,t,unknown,fields))
         blocked.update(self.deleted_keys(t,unknown))
         out=[r for r in a if self.key(t,r) not in blocked]+b
