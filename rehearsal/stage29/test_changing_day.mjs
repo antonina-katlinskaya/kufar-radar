@@ -15,6 +15,7 @@ import {startRpc} from '../stage28/overlay_node.mjs';
 import {collect} from './collector_entry.mjs';
 import {parseRows} from '../stage24/bir.mjs';
 const root=process.argv[2];assert(root&&!process.env.CF_D1_API_TOKEN&&!process.env.CF_ACCOUNT_ID);
+const days=Number(process.argv[4]||1);assert(Number.isInteger(days)&&days>=1&&days<=3);
 const RealDate=Date,realTimeout=setTimeout;let clock=Date.now();
 globalThis.Date=class extends RealDate{constructor(...a){super(...(a.length?a:[clock]));}static now(){return clock;}};
 globalThis.setTimeout=(fn,_ms,...args)=>realTimeout(fn,0,...args);
@@ -152,15 +153,19 @@ const originalAddresses=new Map();
 const start=Math.floor(clock/86400000)*86400000+120000;
 clock=start;
 const beforeEvent=old.prepare("SELECT MAX(event_id) AS n FROM kufar_bridge_events").get().n;
+const daily=[];let last={old:{...oldMeter},native:{...newMeter},profiles:0,source:0};
 const warns=console.warn;console.warn=()=>{};
 try{
- for(let i=0;i<96;i++){
+ for(let i=0;i<96*days;i++){
   // At least the historic peak load is targeted: four price updates and two
   // of those also change address per due profile. No invented source history.
   for(const {profile_id} of profiles){
    if(i%(profileIntervalMinutes(profile_id)/15)!==0)continue;
    const candidates=feeds.get(String(profile_id)).slice(0,45).filter(a=>(a.calculator||[]).some(p=>p.currency==='EUR'&&Number(p.price)>0));
-   for(const [j,a] of candidates.slice(0,4).entries()){
+   // Each day touches a different subset of the first page to grow the delta.
+   const offset=Math.floor(i/96)*4;
+   const changing=candidates.length>=offset+4?candidates.slice(offset,offset+4):candidates.slice(0,4);
+   for(const [j,a] of changing.entries()){
     const price=a.calculator.find(p=>p.currency==='EUR');
     price.price=String(Number(price.price)+10000);
     attemptedChanges++;
@@ -191,10 +196,23 @@ try{
   for(const k of ['calls','reads','writes'])newMeter[k]+=b.parentUsage[k];
   const pending=physical.ads.prepare('SELECT COUNT(*) AS n FROM pending_proposals').get().n;
   queueMax=Math.max(queueMax,pending);
+  assert.equal(pending,0,'Pending proposals after completed slot');
   clock+=15*60000;
+  if((i+1)%96===0){
+   const day=(i+1)/96,from=new Date(start+(day-1)*86400000).toISOString(),until=new Date(start+day*86400000).toISOString();
+   const counts=db=>({groups:db.prepare('SELECT COUNT(*) AS n FROM (SELECT ad_id,scan_id FROM kufar_bridge_events WHERE observed_at>=? AND observed_at<? GROUP BY ad_id,scan_id)').get(from,until).n,events:db.prepare('SELECT COUNT(*) AS n FROM kufar_bridge_events WHERE observed_at>=? AND observed_at<?').get(from,until).n});
+   const a=counts(old),b=counts(physical.ads);assert.deepEqual(b,a,'Daily event counts differ');
+   assert(b.groups>=2000,'Insufficient daily changing workload');
+   const delta=(now,prev)=>Object.fromEntries(['calls','reads','writes'].map(k=>[k,now[k]-prev[k]]));
+   const previous=delta(oldMeter,last.old),next=delta(newMeter,last.native);
+   const report={day,profiles:newProfiles-last.profiles,source_requests:oldPages-last.source,events:b.events,groups:b.groups,old:previous,native:next,read_proxy_delta:next.reads-previous.reads,logical_write_delta:next.writes-previous.writes,delta_ads:physical.ads.prepare('SELECT COUNT(*) AS n FROM kufar_ads_live').get().n,delta_events:physical.ads.prepare('SELECT COUNT(*) AS n FROM kufar_bridge_events').get().n,queue_remaining:pending,billed_d1_usage:false};
+   assert.equal(report.profiles,792);daily.push(report);
+   console.log('STAGE29_MATURE_DAY '+JSON.stringify(report));
+   last={old:{...oldMeter},native:{...newMeter},profiles:newProfiles,source:oldPages};
+  }
   if((i+1)%24===0)console.log('STAGE29_CHANGING_PROGRESS '+JSON.stringify({ticks:i+1,profiles:newProfiles,attemptedChanges,attemptedMatching,queue:pending,proxyReads:newMeter.reads,logicalWrites:newMeter.writes}));
  }
- assert.equal(oldProfiles,792);assert.equal(newProfiles,792);assert.equal(oldPages,newPages);assert.equal(failures,0);
+ assert.equal(oldProfiles,792*days);assert.equal(newProfiles,792*days);assert.equal(daily.length,days);assert.equal(oldPages,newPages);assert.equal(failures,0);
  const d=physical.ads,baseGet=base.prepare('SELECT ad_id,price_eur,address,present FROM kufar_ads_live WHERE ad_id=?'),newGet=d.prepare('SELECT ad_id,price_eur,address,present FROM kufar_ads_live WHERE ad_id=?'),oldGet=old.prepare('SELECT ad_id,price_eur,address,present FROM kufar_ads_live WHERE ad_id=?');
  let actualTouched=0;
  for(const id of touched.keys()){
@@ -208,9 +226,9 @@ try{
  const groups={old:old.prepare(groupSQL).get(since).n,native:d.prepare(groupSQL).get(since).n};
  const events={old:old.prepare(eventSQL).get(since).n,native:d.prepare(eventSQL).get(since).n};
  const duplicate=d.prepare("SELECT COUNT(*) AS n FROM (SELECT ad_id,scan_id,event_type,field,COUNT(*) AS n FROM kufar_bridge_events WHERE observed_at>=? GROUP BY ad_id,scan_id,event_type,field HAVING COUNT(*)>1)").get(since).n;
- assert.equal(duplicate,0);assert(groups.native>=2000,'Not enough changing ad groups');
+ assert.equal(duplicate,0);assert(groups.native>=2000*days,'Not enough changing ad groups');assert.equal(groups.old,groups.native);assert.equal(events.old,events.native);
  assert.equal(physical.shared.prepare('SELECT COUNT(*) AS n FROM cutover_owners').get().n,0);
  const remaining=physical.ads.prepare('SELECT COUNT(*) AS n FROM pending_proposals').get().n;
  assert(remaining===0);
- console.log('STAGE29_CHANGING_DAY '+JSON.stringify({ticks:96,profile_runs:newProfiles,market_runs:96,source_requests:oldPages,attempted_changes:attemptedChanges,attempted_matching_changes:attemptedMatching,distinct_touched_ads:actualTouched,matching_current_values:true,groups,events,duplicates:duplicate,queue_max_after_tick:queueMax,queue_remaining:remaining,old:oldMeter,native:newMeter,read_proxy_delta:newMeter.reads-oldMeter.reads,logical_write_delta:newMeter.writes-oldMeter.writes,simulated_changes_not_historical_reconstruction:true,billed_d1_usage:false,production_writes:0}));
+ console.log('STAGE29_CHANGING_DAY '+JSON.stringify({days,ticks:96*days,profile_runs:newProfiles,market_runs:96*days,source_requests:oldPages,attempted_changes:attemptedChanges,attempted_matching_changes:attemptedMatching,distinct_touched_ads:actualTouched,matching_current_values:true,groups,events,duplicates:duplicate,queue_max_after_tick:queueMax,queue_remaining:remaining,old:oldMeter,native:newMeter,read_proxy_delta:newMeter.reads-oldMeter.reads,logical_write_delta:newMeter.writes-oldMeter.writes,simulated_changes_not_historical_reconstruction:true,billed_d1_usage:false,production_writes:0}));
 }finally{console.warn=warns;old.close();source.close();base.close();for(const d of Object.values(physical))d.close();globalThis.Date=RealDate;globalThis.setTimeout=realTimeout;}

@@ -1,4 +1,4 @@
-name: Stage 29 changing-feed peak day
+name: Stage 29 changing-feed peak and mature delta
 on:
   push:
     branches: [rehearsal/stage29-readiness]
@@ -39,8 +39,8 @@ jobs:
         env:
           STAGE29_INSTALL_NATIVE_GUARDS: '1'
         run: python -m rehearsal.stage29.runtime_fixture prepare "${RUNNER_TEMP}/stage29-changing/runtime" "${RUNNER_TEMP}/stage29-changing/a.sqlite" "${RUNNER_TEMP}/stage29-changing/b.sqlite"
-      - name: Replay 96 slots with changed ads against original and native collectors
-        run: node rehearsal/stage29/test_changing_day.mjs "${RUNNER_TEMP}/stage29-changing/runtime" "${RUNNER_TEMP}/stage29-changing/b.sqlite"
+      - name: Replay 288 slots over three changing days against original and native collectors
+        run: node rehearsal/stage29/test_changing_day.mjs "${RUNNER_TEMP}/stage29-changing/runtime" "${RUNNER_TEMP}/stage29-changing/b.sqlite" 3
       - name: Clear temporary restored files
         if: always()
         run: rm -rf "${RUNNER_TEMP}/stage29-changing"
