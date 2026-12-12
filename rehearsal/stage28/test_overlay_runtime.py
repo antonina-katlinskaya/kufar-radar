@@ -2,20 +2,7 @@
 import contextlib, collections, gzip, hashlib, io, json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 from datetime import datetime,timezone,timedelta
-from cryptography.hazmat.primitives.asymmetric import rsa
-from rehearsal.stage28.overlay_runtime import LocalDB, Overlay,metadata, initialize,ROLES,values_sql,tomb,APPEND
-from rehearsal.stage28.overlay_rpc import open_local,close_local,report
-from rehearsal.stage28.overlay_proof import ordered,compare_rows,key_for,reconstruct
-from rehearsal.stage28.cutover_rehearsal import dbopen,groups_for,sequence_map,full_view_fingerprints
-from rehearsal.stage27.verify import database_fingerprint,q
-from rehearsal.stage27.envelope import seal,recover,b64,sha,canonical
-from rehearsal.stage24 import source_snapshot as candidate,price_alerts as alerts
-from rehearsal.stage24.split_reads import read_changed_matches
-from radar import source_snapshot as reference,raw_payload
-
-assert not os.getenv("CF_D1_API_TOKEN")
 def no_archive(*a,**k):raise RuntimeError("External archive access forbidden")
-raw_payload.read_archived_payload=no_archive
 def parse(x):return datetime.fromisoformat(x.replace("Z","+00:00"))
 def same(a,b):
     return collections.Counter(json.dumps(x,ensure_ascii=False,sort_keys=True,default=str) for x in a)==collections.Counter(json.dumps(x,ensure_ascii=False,sort_keys=True,default=str) for x in b)
@@ -155,4 +142,18 @@ def main():
         close_local(base,dbs)
         assert database_fingerprint(a)==af and database_fingerprint(b)==bf
         print("OVERLAY_FINAL "+json.dumps({"source_unchanged":True,"roles_restored":roles,"independent_key_restore":True,"revision_conflict_rolled_back":True,"production_writes":0,"actual_collectors_local":True,"remote_runtime_deployed":False},sort_keys=True),flush=True)
-if __name__=="__main__":main()
+if __name__=="__main__":
+    # Optional rehearsal dependencies must not affect regular pytest collection.
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from rehearsal.stage28.overlay_runtime import LocalDB, Overlay,metadata, initialize,ROLES,values_sql,tomb,APPEND
+    from rehearsal.stage28.overlay_rpc import open_local,close_local,report
+    from rehearsal.stage28.overlay_proof import ordered,compare_rows,key_for,reconstruct
+    from rehearsal.stage28.cutover_rehearsal import dbopen,groups_for,sequence_map,full_view_fingerprints
+    from rehearsal.stage27.verify import database_fingerprint,q
+    from rehearsal.stage27.envelope import seal,recover,b64,sha,canonical
+    from rehearsal.stage24 import source_snapshot as candidate,price_alerts as alerts
+    from rehearsal.stage24.split_reads import read_changed_matches
+    from radar import source_snapshot as reference,raw_payload
+    assert not os.getenv("CF_D1_API_TOKEN")
+    raw_payload.read_archived_payload=no_archive
+    main()
