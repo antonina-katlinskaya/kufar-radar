@@ -254,5 +254,18 @@ with tempfile.TemporaryDirectory() as tmp:
     assert dbs["bridge"].query("SELECT COUNT(*) AS n FROM kufar_price_alert_queue WHERE ad_id=? AND kufar_eur=? AND bir_eur=? AND status='sent'",
         [chosen[0]["ad_id"],alerts.whole(float(chosen[0]["bir_price"])-100),alerts.whole(chosen[0]["bir_price"])])[0]["n"]>=1
     report["controlled_real_price_replay"]={"matched_rows":len(got),"controlled_rows":3,"statuses":["PRICE_REVIEW","NO_PRICE_GAP","PRICE_HIGHER"],"queued":r1["queued"],"mock_delivered":r1["sent"],"duplicate_queued":r2["queued"]}
+    # Run actual candidate source collectors on the restored physical schemas.
+    # All source responses are simulated; no network or production credentials.
+    import subprocess
+    for conn in conns.values():conn.commit()
+    completed=subprocess.run(["node","rehearsal/stage25/collectors-real-schema.mjs",str(root),clock.isoformat()],capture_output=True,text=True)
+    if completed.returncode:
+        # Keep test diagnostics but never print source records or payloads.
+        print(completed.stderr[-4000:],flush=True)
+        raise RuntimeError("Real-schema collector rehearsal failed")
+    collector_lines=[line for line in completed.stdout.splitlines() if line.startswith("STAGE25_COLLECTORS ")]
+    assert len(collector_lines)==1
+    report["actual_source_collectors"]=json.loads(collector_lines[0].split(" ",1)[1])
+    print(collector_lines[0],flush=True)
     report["real_telegram_messages"]=0
     print("STAGE25_RESULT",json.dumps(report,ensure_ascii=False,sort_keys=True),flush=True)
