@@ -86,3 +86,5 @@ jobs:
 # Verify native point optimization and mixed Python/native guard compatibility.
 
 # Retry after correcting generated regular-expression literal.
+
+# Check original public health response fields on both native parents.

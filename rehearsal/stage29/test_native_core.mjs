@@ -241,6 +241,8 @@ try{
   const data=await copy.json();maxChild=Math.max(maxChild,data.usage?.calls||0);return v;
  }};
  const bridgeParent=parent('bridge',cfg,meta);
+ assert.deepEqual(await (await bridgeParent.fetch(new Request('https://fixture.invalid/health'),{})).json(),{ok:true,service:'kufar-bir-bridge',profileCoverage:'v7-census-plus-market',native:true});
+ assert.deepEqual(await (await parent('bir',cfg,meta).fetch(new Request('https://fixture.invalid/health'),{})).json(),{ok:true,service:'bir-history-residential',project:'Minsk World',native:true});
  assert.equal((await bridgeParent.fetch(new Request('https://fixture.invalid/scan',{method:'POST'}),workerEnv)).status,401);
  clock=Math.floor((clock+24*3600000)/900000)*900000+120000;
  let work;

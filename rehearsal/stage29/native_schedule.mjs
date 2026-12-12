@@ -131,7 +131,7 @@ export function parent(kind,cfg,meta){
  return {
   async fetch(req,env){
    const path=new URL(req.url).pathname;
-   if(path==='/health')return Response.json({ok:true,service:kind==='bir'?'bir-history-residential':'kufar-bir-bridge',native:true});
+   if(path==='/health')return Response.json(kind==='bir'?{ok:true,service:'bir-history-residential',project:'Minsk World',native:true}:{ok:true,service:'kufar-bir-bridge',profileCoverage:'v7-census-plus-market',native:true});
    if(path!=='/scan'||req.method!=='POST')return new Response('Not found',{status:404});
    if(!env[AUTH[kind]]||req.headers.get('authorization')!=='Bearer '+env[AUTH[kind]])return new Response('Unauthorized',{status:401});
    try{return Response.json(await execute(env,null));}catch(e){return Response.json({ok:false,error:String(e)},{status:503});}

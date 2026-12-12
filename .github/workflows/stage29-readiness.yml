@@ -35,6 +35,8 @@ jobs:
         run: node rehearsal/stage29/worker_gate.test.mjs
       - name: Durable cutover gate
         run: python -m rehearsal.stage29.cutover_gate
+      - name: Exact immutable seal and tamper rejection
+        run: python -m rehearsal.stage29.baseline_freeze
       - name: Fetch exact snapshots
         env:
           GH_TOKEN: ${{ github.token }}
