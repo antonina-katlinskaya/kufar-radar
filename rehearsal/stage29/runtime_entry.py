@@ -86,7 +86,7 @@ class Runtime:
     def reader(self):
         return history_db(bir_db=self.role("bir"),ads_db=self.role("ads"),bridge_db=self.role("bridge"))
     def metrics(self):
-        return {r:dict(getattr(d,"metrics",{})) for r,d in self.clients.items()}
+        return {r:dict(d.metrics) if hasattr(d,"metrics") else {"local_queries":d.queries,"local_rows_returned":d.reads,"local_row_changes":d.writes} for r,d in self.clients.items()}
 def remote_runtime(path):
     cfg=validate_config(json.loads(Path(path).read_text()))
     account=os.environ["CF_ACCOUNT_ID"];token=os.environ["CF_D1_API_TOKEN"]
