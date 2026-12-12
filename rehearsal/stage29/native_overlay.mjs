@@ -34,6 +34,30 @@ export class NativeOverlay{
   const pk=ident(this.pk(t));
   return chunks(unique(keys)).map(a=>S('SELECT '+fields+' FROM '+ident(physical)+' WHERE '+pk+' IN ('+a.map(()=>'?').join(',')+')',a));
  }
+ // Batch only the exact existing matching predicate. The immutable baseline
+ // and each delta batch share one consistent revision; an override outside
+ // the candidate predicate must still suppress its old candidate row.
+ async matchMany(sql,parameters){
+  const expected="SELECT id,house,CAST(json_extract(detail_json,'$.obschPloschad') AS REAL) AS area FROM bir_objects WHERE present=1 AND json_extract(detail_json,'$.comnat')=? AND json_extract(detail_json,'$.etaj')=? AND CAST(json_extract(detail_json,'$.obschPloschad') AS REAL) BETWEEN ? AND ?";
+  if(this.role!=='bir'||sql!==expected||parameters.length>20||parameters.some(p=>p.length!==4))throw Error('Unsupported matching batch');
+  if(!parameters.length)return [];
+  for(let attempt=0;attempt<3;attempt++){
+   const queries=parameters.map(p=>S(sql,p));
+   const [old,delta]=await Promise.all([this.read(this.base,queries),this.read(this.delta,[S('SELECT rev FROM overlay_revision WHERE id=1'),...queries,S('SELECT id FROM overlay_deleted_bir_objects LIMIT 513')])]);
+   const rev=delta[0][0].rev,fresh=delta.slice(1,-1),dead=delta.at(-1);
+   const ids=unique(old.flatMap(rows=>rows.map(r=>r.id)));
+   const blocked=new Set(dead.length<=512?dead.map(r=>r.id):[]);
+   const probes=[...this.keyQueries('bir_objects',ids,'id')];
+   if(dead.length>512)probes.push(...this.keyQueries('bir_objects',ids,'id',tomb('bir_objects')));
+   if(probes.length){
+    const checked=await this.read(this.delta,[S('SELECT rev FROM overlay_revision WHERE id=1'),...probes]);
+    if(checked[0][0].rev!==rev)continue;
+    for(const rows of checked.slice(1))for(const r of rows)blocked.add(r.id);
+   }
+   return old.map((rows,i)=>rows.filter(r=>!blocked.has(r.id)).concat(fresh[i]));
+  }
+  throw Error('Concurrent native matching batch conflict');
+ }
  async query(sql,p=[]){
   if(!/^SELECT\b/i.test(sql)||sql.includes(';'))throw Error('Unsupported native query');
   const join="SELECT p.profile_id,s.last_success_at FROM kufar_profiles p LEFT JOIN kufar_bridge_state s ON s.profile_id=p.profile_id WHERE p.enabled=1 AND p.source='v7_census' ORDER BY p.profile_id";
