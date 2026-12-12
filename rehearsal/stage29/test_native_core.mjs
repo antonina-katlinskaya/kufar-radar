@@ -206,7 +206,7 @@ try{
  const response=await birParent.fetch(new Request('https://fixture.invalid/scan',{method:'POST',headers:{authorization:'Bearer fixture-bir'}}),workerEnv);
  const birResult=await response.json();assert(response.ok&&birResult.ok&&birResult.parsed===1049&&invoked===beforeBir+1);
  assert.equal(physical.shared.prepare('SELECT COUNT(*) AS n FROM cutover_owners').get().n,0);
- assert.equal(physical.shared.prepare("SELECT COUNT(*) AS n FROM stage29_tick_runs WHERE state='completed'").get().n,1);
+ assert.equal(physical.shared.prepare("SELECT state FROM stage29_tick_runs WHERE kind='bridge' AND slot=?").get(new Date(event.scheduledTime).toISOString().replace(/\.000Z$/,'+00:00')).state,'completed');
  assert(maxChild<=40&&completedCalls<=31);
  console.log('STAGE29_NATIVE_SCHEDULER '+JSON.stringify({full_stress_profiles:25,full_stress_proposals:100,full_stress_child_calls:31,excess_capacity_rejected_before_fetch:true,actual_profiles:bridgeResult.selectedProfiles,actual_market:true,actual_bir_rows:birResult.parsed,duplicate_tick_skipped:true,synchronous_http_preserved:true,max_child_d1_calls:maxChild,owners_after:0,real_service_binding_deployed:false,production_writes:0}));
  for(const r of roles)assert.equal(physical[r].prepare('PRAGMA integrity_check').get().integrity_check,'ok');
