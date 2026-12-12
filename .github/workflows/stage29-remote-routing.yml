@@ -1,0 +1,53 @@
+name: Stage 29 five-role real D1 routing
+on:
+  push:
+    branches: [rehearsal/stage29-readiness]
+    paths: ['.github/workflows/stage29-remote-routing.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  routing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Fetch pinned schema source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p "${RUNNER_TEMP}/stage29-remote"
+          gh release download bir-history-2026-12 -R "$GITHUB_REPOSITORY" -p 'bir-20261211T145439Z-48807499998-ea2b2d1123ecaac9.enc' -D "${RUNNER_TEMP}/stage29-remote"
+          gh release download bir-history-2026-12 -R "$GITHUB_REPOSITORY" -p 'bir-20261212T010808Z-48910740964-490a003cc9112ec8.enc' -D "${RUNNER_TEMP}/stage29-remote"
+      - name: Restore locally
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: python -m rehearsal.stage28.restore_pair "${RUNNER_TEMP}/stage29-remote" "${RUNNER_TEMP}/stage29-remote"
+      - name: Initialize five named scratch D1s with schema and synthetic rows only
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: python -m rehearsal.stage29.remote_routing_canary prepare "${RUNNER_TEMP}/stage29-remote/a.sqlite" "${RUNNER_TEMP}/stage29-remote/config.json"
+      - name: Node collector RPC on actual independent D1 bindings
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: node rehearsal/stage29/test_remote_node.mjs "${RUNNER_TEMP}/stage29-remote/config.json"
+      - name: Reopen and verify persisted state and history sequence
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: python -m rehearsal.stage29.remote_routing_canary verify "${RUNNER_TEMP}/stage29-remote/config.json"
+      - name: Clear temporary restored files
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/stage29-remote"
