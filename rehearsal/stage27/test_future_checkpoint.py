@@ -56,5 +56,19 @@ def main():
         except KeyError:pass
         else:raise AssertionError("Missing referenced archive accepted")
         assert not (root/"missing_archive").exists()
-        print("STAGE27_FUTURE_CHECKPOINT "+json.dumps({"databases":a["databases"],"rows":a["rows"],"pending_restored":1,"applied_versions_restored":1,"sequences_preserved":True,"both_private_keys_verified":True,"missing_role_rejected":True,"missing_archive_rejected":True,"production_writes":0},sort_keys=True))
+        # Refuse a noncheckpointed sidecar and a tampered encrypted asset.
+        side=Path(str(paths["shared"])+"-wal")
+        side.write_bytes(b"fixture-uncheckpointed")
+        try:write_set(paths,layout,recipients,root/"badwal")
+        except ValueError:pass
+        else:raise AssertionError("Uncheckpointed input accepted")
+        finally:side.unlink()
+        asset=out/"shared.krb";old=asset.read_bytes()
+        asset.write_bytes(old[:-1]+bytes([old[-1]^1]))
+        try:read_set(out,key1,root/"partial")
+        except (ValueError,AssertionError):pass
+        else:raise AssertionError("Tampered recovery accepted")
+        assert not (root/"partial").exists()
+        asset.write_bytes(old)
+        print("STAGE27_FUTURE_CHECKPOINT "+json.dumps({"databases":a["databases"],"rows":a["rows"],"pending_restored":1,"applied_versions_restored":1,"sequences_preserved":True,"both_private_keys_verified":True,"missing_role_rejected":True,"missing_archive_rejected":True,"uncheckpointed_input_rejected":True,"partial_restore_not_published":True,"production_writes":0},sort_keys=True))
 if __name__=="__main__":main()
