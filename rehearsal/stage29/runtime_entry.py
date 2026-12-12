@@ -16,10 +16,11 @@ ORIGINAL={"bir_events","bir_excluded","bir_objects","bir_scans","kufar_ads_live"
 PROTECTED_IDS={"d8dd0219-8070-4f48-980d-312eba26209e","43422bcb-fce7-4ddc-adc7-e9bf457f2837","fdb1168b-6b59-4c78-8986-8b1b68c36929","9799b529-da66-482b-a725-3b8cd036f935"}
 def canonical(x):return json.dumps(x,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()
 def digest(x):return hashlib.sha256(canonical(x)).hexdigest()
-def schema_metadata(base):
+SCHEMA_SQL="SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name<>'_cf_KV' ORDER BY type,name"
+def schema_metadata(base,schema=None):
     # Rebuild the original DDL and AUTOINCREMENT values from metadata only.
     # Seal objects are not copied as operational schema or considered roles.
-    schema=base.query("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name<>'_cf_KV' ORDER BY type,name")
+    if schema is None:schema=base.query(SCHEMA_SQL)
     original=[r for r in schema if r["tbl_name"] in ORIGINAL and not r["name"].startswith("stage29_")]
     if {r["name"] for r in original if r["type"]=="table"}!=ORIGINAL:raise RuntimeError("Unexpected baseline schema")
     seq=base.query("SELECT name,seq FROM sqlite_sequence ORDER BY name")
@@ -53,9 +54,10 @@ class Runtime:
         self.cfg=validate_config(cfg)
         if set(clients)!={"baseline",*ROLES}:raise ValueError("Wrong client roles")
         self.clients=clients;self.base=clients["baseline"]
-        seal=verify_seal(self.base,ORIGINAL)
+        schema=self.base.query(SCHEMA_SQL)
+        seal=verify_seal(self.base,ORIGINAL,schema=schema)
         if len(seal)!=1 or seal[0]["cut_id"]!=cfg["cut_id"]:raise RuntimeError("Baseline not sealed for this cut")
-        meta,fingerprint=schema_metadata(self.base)
+        meta,fingerprint=schema_metadata(self.base,schema=schema)
         if fingerprint!=cfg["schema_digest"]:raise RuntimeError("Baseline schema/sequence fingerprint differs")
         self.dbs={}
         for role in ROLES:
