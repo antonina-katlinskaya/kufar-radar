@@ -49,10 +49,17 @@ def chunks(values, size=75):
     for i in range(0, len(seq), size):
         yield seq[i:i+size]
 
+# Force the existing primary key only for proven hot keyed lookups. The
+# fixture adapter can opt out; production split bindings must use real indexes.
+KEY_INDEX = {"bir_objects": "sqlite_autoindex_bir_objects_1",
+             "kufar_ads_live": "sqlite_autoindex_kufar_ads_live_1"}
+
 def keyed(db, table, key, values, fields="*", condition="", params=()):
     for part in chunks(values):
         marks = ",".join("?" for _ in part)
-        yield from db.query(f"SELECT {fields} FROM {table} WHERE {key} IN ({marks})" + condition, [*part, *params])
+        index = KEY_INDEX.get(table) if key == {"bir_objects":"id","kufar_ads_live":"ad_id"}.get(table) else None
+        hint = f" INDEXED BY {index}" if index else ""
+        yield from db.query(f"SELECT {fields} FROM {table}{hint} WHERE {key} IN ({marks})" + condition, [*part, *params])
 
 def read_changed_matches(ads, bir, bridge, since, clock, *, with_deferred=False):
     # Read each physical database independently; no SQLite ATTACH or cross-D1 JOIN.
