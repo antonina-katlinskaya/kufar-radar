@@ -50,7 +50,7 @@ def chunks(values, size=75):
         yield seq[i:i+size]
 
 # Force the existing primary key only for proven hot keyed lookups. The
-# fixture adapter can opt out; production split bindings must use real indexes.
+# The restored schema and the fixture both have these primary-key indexes.
 KEY_INDEX = {"bir_objects": "sqlite_autoindex_bir_objects_1",
              "kufar_ads_live": "sqlite_autoindex_kufar_ads_live_1"}
 
@@ -74,19 +74,19 @@ def read_changed_matches(ads, bir, bridge, since, clock, *, with_deferred=False)
         return ([], deferred) if with_deferred else []
     # Observe the target's version before and after the independent reads.
     versions_before = {r["ad_id"]:r["version"] for r in keyed(bridge, "proposal_applied_versions", "ad_id", ids)}
-    p = list(keyed(bridge, "kufar_match_proposals", "ad_id", ids, condition=" AND level='ADDRESS_UNIQUE'"))
+    p = list(keyed(bridge, "kufar_match_proposals", "ad_id", ids, "ad_id,proposed_bir_id,level", condition=" AND level='ADDRESS_UNIQUE'"))
     b = list(keyed(bir, "bir_objects", "id", (r["proposed_bir_id"] for r in p),
-                   condition=" AND present=1 AND json_extract(detail_json,'$.Rassrochka10_cena')>0 AND json_extract(detail_json,'$.status')='Свободен' AND julianday(?)-julianday(detail_fetched_at)<1.0", params=[clock]))
+                   "id,house,detail_json,present,detail_fetched_at", condition=" AND present=1 AND json_extract(detail_json,'$.Rassrochka10_cena')>0 AND json_extract(detail_json,'$.status')='Свободен' AND julianday(?)-julianday(detail_fetched_at)<1.0", params=[clock]))
     valid = {r["id"] for r in b}
     k = list(keyed(ads, "kufar_ads_live", "ad_id", (r["ad_id"] for r in p if r["proposed_bir_id"] in valid),
-                   condition=" AND present=1 AND price_eur>0 AND julianday(?)-julianday(observed_at)<2.0/24", params=[clock]))
+                   "ad_id,profile_id,observed_at,list_time,price_eur,area,rooms,floor,address,raw_json,present", condition=" AND present=1 AND price_eur>0 AND julianday(?)-julianday(observed_at)<2.0/24", params=[clock]))
     eligible = {r["ad_id"] for r in k}
     deferred.update(r["ad_id"] for r in keyed(ads, "pending_proposals", "ad_id", eligible, "ad_id"))
     versions_after = {r["ad_id"]:r["version"] for r in keyed(bridge, "proposal_applied_versions", "ad_id", eligible)}
     deferred.update(i for i in eligible if versions_before.get(i) != versions_after.get(i))
     eligible.difference_update(deferred)
     ref = list(keyed(bridge, "kufar_reference_snapshot", "ad_id", eligible, "ad_id,bir_id"))
-    state = list(keyed(bridge, "kufar_price_alert_state", "ad_id", eligible))
+    state = list(keyed(bridge, "kufar_price_alert_state", "ad_id", eligible, "ad_id,bir_id,kufar_eur,bir_eur,is_lower"))
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     try:
