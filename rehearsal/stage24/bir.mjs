@@ -144,7 +144,7 @@ export function detailTargets(previous, seen, limit=DETAIL_LIMIT) {
     .slice(0,limit);
 }
 
-async function refreshDetail(db, old, now, scanId) {
+async function detailGroup(db, old, now, scanId) {
   const before=old.detail_json?JSON.parse(old.detail_json):null;
   const detail=parseDetail(await bir('get-object-by-tablerow-click/',{objectid:old.id}),old.id,before);
   if(!RESIDENTIAL.has(detail.vid)) throw Error('Previously residential ID now has non-residential type');
@@ -155,8 +155,9 @@ async function refreshDetail(db, old, now, scanId) {
     if(JSON.stringify(before[key]??null)!==JSON.stringify(detail[key]??null))
       updates.push(event(db,old.id,now,scanId,'detail_changed',key,JSON.stringify(before[key]??null),JSON.stringify(detail[key]??null)));
   }
-  await batches(db,[updates]);
+  return updates;
 }
+async function refreshDetail(db,old,now,scanId){await batches(db,[await detailGroup(db,old,now,scanId)]);}
 
 // Runs in GitHub Actions, outside the Workers free-plan subrequest budget.
 // Every active card is fetched; failed requests leave the previous record and
@@ -168,29 +169,58 @@ export async function refreshAllDetails(env) {
   let cursor=0, details=0; let errors=[]; let quotaStopped=false;
   await shared.prepare('INSERT OR REPLACE INTO service_state(key,value,updated_at) VALUES(?,?,?)')
     .bind('bir_detail_refresh',JSON.stringify({status:'running',startedAt,total:rows.length}),startedAt).run();
-  await Promise.all(Array.from({length:4},async()=>{
-    while(cursor<rows.length) {
-      const old=rows[cursor++];
-      try { await refreshDetail(db,old,new Date().toISOString(),scanId); details++; }
-      catch(error) {
-        // Stop issuing requests on a quota failure. Other errors are retried by
-        // the next oldest-first scan, and remain visible in the failed job.
-        errors.push({id:old.id,error:String(error)});
-        if(/quota|daily.*limit|free tier|write budget/i.test(String(error))) {cursor=rows.length;quotaStopped=true;}
+  let detailWriteBatches=0,detailRetries=0;
+  function failed(old,error){
+    errors.push({id:old.id,error:String(error)});
+    if(/quota|daily.*limit|free tier|write budget/i.test(String(error)))quotaStopped=true;
+  }
+  // Keep the original four concurrent fetchers. Commit complete object/event
+  // groups in bounded transactions, reducing revision writes without dropping
+  // a card or shortening its data. Each group's failure is retryable.
+  while(cursor<rows.length&&!quotaStopped){
+    const window=rows.slice(cursor,cursor+20);cursor+=window.length;
+    let pos=0;const ready=[];
+    await Promise.all(Array.from({length:4},async()=>{
+      while(pos<window.length&&!quotaStopped){
+        const old=window[pos++];
+        try{
+          const group=await detailGroup(db,old,new Date().toISOString(),scanId);
+          if(group.length>40)throw Error('oversize Bir object bundle');
+          ready.push({old,group});
+        }catch(error){failed(old,error);}
       }
-      if(details && details%100===0) console.log(JSON.stringify({detailProgress:details,total:rows.length}));
+    }));
+    let pack=[],size=0;
+    async function flush(){
+      if(!pack.length)return;
+      const current=pack;pack=[];size=0;
+      if(quotaStopped)return;
+      detailWriteBatches++;
+      try{await db.batch(current.flatMap(x=>x.group));details+=current.length;}
+      catch(error){for(const x of current)failed(x.old,error);}
     }
-  }));
-  // Retry only failed IDs. Do not restart the whole sweep or spin on a quota.
-  if(!quotaStopped && errors.length) {
-    const failed=new Set(errors.map(e=>e.id)); errors=[];
-    for(const old of rows.filter(r=>failed.has(r.id))) {
-      try {await refreshDetail(db,old,new Date().toISOString(),scanId);details++;}
-      catch(error) {errors.push({id:old.id,error:String(error)});if(/quota|daily.*limit|free tier|write budget/i.test(String(error))){quotaStopped=true;break;}}
+    for(const entry of ready){
+      if(size+entry.group.length>40)await flush();
+      pack.push(entry);size+=entry.group.length;
+    }
+    await flush();
+    if(details&&details%100===0)console.log(JSON.stringify({detailProgress:details,total:rows.length}));
+  }
+  if(!quotaStopped&&errors.length){
+    const failedIds=new Set(errors.map(e=>e.id));errors=[];
+    for(const old of rows.filter(r=>failedIds.has(r.id))){
+      try{
+        // Re-read current committed state: a lost acknowledgement must not
+        // duplicate history if the prior batch actually committed.
+        const current=await db.prepare('SELECT * FROM bir_objects WHERE id=?').bind(old.id).first();
+        if(!current)throw Error('Detail row disappeared during retry');
+        detailRetries++;detailWriteBatches++;
+        await refreshDetail(db,current,new Date().toISOString(),scanId);details++;
+      }catch(error){failed(old,error);if(quotaStopped)break;}
     }
   }
   const verify=(await db.prepare("SELECT COUNT(*) total,SUM(CASE WHEN detail_fetched_at IS NOT NULL AND julianday(detail_fetched_at)>=julianday(?) THEN 1 ELSE 0 END) fresh FROM bir_objects WHERE present=1").bind(startedAt).all()).results[0];
-  const result={ok:!quotaStopped&&verify.total>0&&verify.fresh===verify.total,scanId,startedAt,finishedAt:new Date().toISOString(),total:rows.length,details,activeTotal:verify.total,activeFresh:verify.fresh,quotaStopped,errors};
+  const result={ok:!quotaStopped&&verify.total>0&&verify.fresh===verify.total,scanId,startedAt,finishedAt:new Date().toISOString(),total:rows.length,details,activeTotal:verify.total,activeFresh:verify.fresh,quotaStopped,errors,detailWriteBatches,detailRetries};
   await shared.prepare('INSERT OR REPLACE INTO service_state(key,value,updated_at) VALUES(?,?,?)')
     .bind('bir_detail_refresh',JSON.stringify({...result,status:result.ok?'ok':'failed'}),result.finishedAt).run();
   return result;
