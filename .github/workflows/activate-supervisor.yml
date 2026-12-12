@@ -40,3 +40,5 @@ jobs:
 # Trigger armed December 12 delivery diagnostic.
 
 # Read-only identification of the blocked Telegram bot.
+
+# Retry bot identification against exact worker preview hostname.
