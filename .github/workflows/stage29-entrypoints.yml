@@ -24,6 +24,13 @@ jobs:
         with:
           node-version: '24'
       - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Collector and cache regression
+        run: |
+          node rehearsal/stage24/bridge.integration.test.mjs
+          node rehearsal/stage24/bir.integration.test.mjs
+          python -m rehearsal.stage24.test_split_reads
+          python -m rehearsal.stage29.test_overlay_cache
+          python -m rehearsal.stage29.test_tick_ledger
       - name: Fetch exact snapshots
         env:
           GH_TOKEN: ${{ github.token }}
