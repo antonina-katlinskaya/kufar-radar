@@ -55,3 +55,5 @@ jobs:
 # Confirm capture revision also covers control-only scheduled jobs.
 
 # Repeat native replay including batched twenty-job proposal drain.
+
+# Repeat native integration with actual parent and child scheduler.
