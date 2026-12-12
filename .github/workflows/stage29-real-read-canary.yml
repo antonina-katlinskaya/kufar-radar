@@ -19,6 +19,12 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pysqlite3==0.6.0 cryptography
+      - run: node rehearsal/stage29/test_active_filter.mjs
+      - run: python -m rehearsal.stage29.verify_active_filter
       - run: node --check rehearsal/stage29/real_read_canary.mjs
       - name: Compare bounded real D1 reads without any data writes
         env:
