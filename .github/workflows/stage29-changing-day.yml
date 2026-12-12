@@ -36,6 +36,8 @@ jobs:
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
         run: python -m rehearsal.stage28.restore_pair "${RUNNER_TEMP}/stage29-changing" "${RUNNER_TEMP}/stage29-changing"
       - name: Prepare disposable sealed baseline and four deltas
+        env:
+          STAGE29_INSTALL_NATIVE_GUARDS: '1'
         run: python -m rehearsal.stage29.runtime_fixture prepare "${RUNNER_TEMP}/stage29-changing/runtime" "${RUNNER_TEMP}/stage29-changing/a.sqlite" "${RUNNER_TEMP}/stage29-changing/b.sqlite"
       - name: Replay 96 slots with changed ads against original and native collectors
         run: node rehearsal/stage29/test_changing_day.mjs "${RUNNER_TEMP}/stage29-changing/runtime" "${RUNNER_TEMP}/stage29-changing/b.sqlite"
