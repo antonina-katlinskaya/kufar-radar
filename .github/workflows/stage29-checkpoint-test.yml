@@ -43,3 +43,5 @@ jobs:
       - name: Clear temporary restored files
         if: always()
         run: rm -rf "${RUNNER_TEMP}/stage29-checkpoint"
+
+# Repeat with guarded recurring read-only capture driver.
