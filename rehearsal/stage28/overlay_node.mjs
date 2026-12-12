@@ -1,7 +1,8 @@
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
-export function startOverlay(root,baseline){
- const p=spawn('python',['-m','rehearsal.stage28.overlay_rpc',root,baseline],{stdio:['pipe','pipe','inherit']});
+export function startOverlay(root,baseline){return startRpc(['-m','rehearsal.stage28.overlay_rpc',root,baseline]);}
+export function startRpc(args){
+ const p=spawn('python',args,{stdio:['pipe','pipe','inherit']});
  const waiting=[];let ended=false;
  createInterface({input:p.stdout}).on('line',line=>{
   const task=waiting.shift();if(!task)throw Error('Unexpected overlay RPC response');
