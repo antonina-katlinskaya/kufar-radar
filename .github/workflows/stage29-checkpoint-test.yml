@@ -45,3 +45,5 @@ jobs:
         run: rm -rf "${RUNNER_TEMP}/stage29-checkpoint"
 
 # Repeat with guarded recurring read-only capture driver.
+
+# Confirm offline analytics on a verified recovered checkpoint.
