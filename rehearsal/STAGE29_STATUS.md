@@ -220,3 +220,9 @@ Production gate remains NO-GO: full account quota and live execution not establi
 Owner completed manual setup. Cloudflare settings show NATIVE_INTERNAL_TOKEN as secret_text on bir-overlay-native-{child,bir,bridge}. Both parents retain NATIVE_CHILD. Values are hidden. Equality and authenticated execution remain unverified. All three flags are 0 with zero schedules. Legacy schedules confirmed unchanged (Bir every 15 minutes, bridge at 02/17/32/47).
 
 The existing POST /scan contract requires BIR_SCAN_TOKEN on the Bir parent and BRIDGE_SCAN_TOKEN on the bridge parent. Both are present on their respective legacy services only. Scheduled execution does not use these two secrets. Preserve separate credentials for HTTP compatibility. No blocked runtime invocation retried. Production rollback coordinator, writer fencing, final verified backup and live trial remain outstanding. No cutover.
+
+## 2026-12-13 Minsk — sealed recovery phase
+
+5bd5420 and 96cdfbc add two-pass sealed recovery and boundary tests. Preview returns a digest, replay requires that digest, the original anchored sequence inventory and a caller-supplied live exclusion/backup check. Restarts tolerate sequence advancement only within the anchored-to-delta interval. Rechecks account usage and baseline size before batches. Limits are conservative checks, not atomic quota reservations.
+
+Two local unit tests passed. Separate single-table SQLite harness with simulated D1 transport, schema metadata and fence attestation interrupted immediately after commit. Retry added zero duplicate mutations, old and new events present, seal verified. Active owner, pending proposal, running tick and changed plan each rejected. No production D1 execution. No automatic unseal or switch. Durable exclusive writer fencing, independent checkpoint integration, admission limits during collection, live execution validation and coordinated cutback remain outstanding.
