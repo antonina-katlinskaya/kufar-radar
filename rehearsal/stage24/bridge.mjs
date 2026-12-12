@@ -80,6 +80,7 @@ async function fetchMarket(cursor) {await pace();const u=new URL(API);for(const 
 // Explicit ad bundles; no SQL introspection.
 async function batches(db,groups) {
  if(groups.some(g=>g.length>35))throw Error('oversize ad bundle');
+ if(typeof db.batchGroups==='function')return db.batchGroups(groups);
  let batch=[];
  for(const g of groups){if(batch.length+g.length>35){await db.batch(batch);batch=[];}batch.push(...g);}
  if(batch.length)await db.batch(batch);
