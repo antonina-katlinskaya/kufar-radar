@@ -14,9 +14,9 @@ def serve(runtime,source,sink,kind):
         try:
             req=json.loads(line);op=req["op"]
             if op=="metrics":result=runtime.metrics()
-            elif op=="finish":
+            elif op in ("finish","abort"):
                 if finished:raise ValueError("Already finished")
-                runtime.release();finished=True;result={"released":True}
+                runtime.release();finished=True;result={"released":True,"success":op=="finish"}
             elif finished:raise ValueError("Runtime already finished")
             else:
                 role=req.get("role")
