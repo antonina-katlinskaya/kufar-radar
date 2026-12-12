@@ -14,9 +14,22 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Capture original writer states and verify empty child schedule PUT
+      - name: Verify HTTP exclusion controls and authenticated route requirements
         env:
           GH_TOKEN: ${{ github.token }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
-        run: python -m rehearsal.stage29.writer_control
+        run: |
+          python -m rehearsal.stage29.writer_control
+          python - <<'PY'
+          from rehearsal.stage29.writer_control import request,os
+          base='https://api.cloudflare.com/client/v4/accounts/'+os.environ['CF_ACCOUNT_ID']+'/workers/scripts/'
+          missing=[]
+          for role,key in [('bir','BIR_SCAN_TOKEN'),('bridge','BRIDGE_SCAN_TOKEN')]:
+              name='bir-overlay-native-'+role
+              result=request(base+name+'/settings',os.environ['CF_WORKERS_API_TOKEN'])
+              if not result['success']:raise SystemExit('Worker settings inaccessible')
+              if not any(x.get('type')=='secret_text' and x.get('name')==key for x in result['result']['bindings']):
+                  missing.append(name+'/'+key)
+          if missing:raise SystemExit('Missing POST /scan bindings: '+','.join(missing))
+          PY
