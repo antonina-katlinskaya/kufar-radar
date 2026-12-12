@@ -77,5 +77,27 @@ def main():
         asset=t/"delta2/ads.krb";old=asset.read_bytes();asset.write_bytes(old[:-1]+bytes([old[-1]^1]))
         rejected(lambda:restore(t/"anchor",anchor_sha,t/"delta2",k2,t/"corrupt"))
         assert not (t/"corrupt").exists();asset.write_bytes(old)
+        # Exercise the actual recurring driver, with read-only handles and
+        # a current-day conservative quota allowance. No external API used.
+        from rehearsal.stage29.daily_checkpoint import checkpoint,allowance
+        from rehearsal.stage29.capture_delta import CaptureBudget
+        from datetime import datetime,timezone
+        today=datetime.now(timezone.utc).date().isoformat()
+        usage={"read":3940145,"write":67480,"date":today}
+        clients={r:LocalDB(open_db(p)) for r,p in {"baseline":root/"baseline.sqlite",**paths}.items()}
+        try:
+            rt=Runtime(cfg,clients)
+            before={r:database_fingerprint(c.c) for r,c in clients.items()}
+            rejected(lambda:checkpoint(rt,t/"anchor",anchor_sha,rec,t/"quota-refused",{"read":4499500,"write":67480,"date":today}))
+            assert not (t/"quota-refused").exists()
+            rejected(lambda:allowance({"read":0,"write":90000,"date":today},100000))
+            rejected(lambda:allowance({"read":0,"write":0,"date":"2000-01-01"},100000))
+            daily=checkpoint(rt,t/"anchor",anchor_sha,rec,t/"daily",usage)
+            assert daily["assets"]==5 and daily["capture_reads"]<=daily["read_allowance"]
+            assert restore(t/"anchor",anchor_sha,t/"daily",k1,t/"daily-restore")["state"]==second["state"]
+            assert before=={r:database_fingerprint(c.c) for r,c in clients.items()}
+            print("STAGE29_DAILY_DRIVER "+json.dumps({**daily,"quota_refusal_verified":True,"stale_usage_rejected":True,"restore_verified":True,"all_source_files_unchanged":True}),flush=True)
+        finally:
+            for c in clients.values():c.c.close()
         print("STAGE29_SPARSE_CHECKPOINT "+json.dumps({"archive_rows":3500,"archive_packets":18,"logical_rows_verified":total,"physical_files":second["physical_files"],"anchor_assets":len(am["files"]),"daily_assets":len(dm2["files"]),"baseline_repeated_in_daily":False,"anchor_ciphertext_bytes":sum(x["bytes"] for x in am["files"]),"daily_ciphertext_bytes":sum(x["bytes"] for x in dm2["files"]),"independent_keys":2,"pending_and_versions_preserved":True,"tick_ledger_preserved":True,"active_capture_rejected":True,"corrupt_restore_rejected":True,"production_writes":0},sort_keys=True),flush=True)
 if __name__=="__main__":main()
