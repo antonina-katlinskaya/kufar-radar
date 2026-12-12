@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {legacyWorker,runGated} from './worker_gate.mjs';
+import bir from './legacy_bir_worker.mjs';
+import bridge from './legacy_bridge_worker.mjs';
+const c=new DatabaseSync(':memory:');
+c.exec("CREATE TABLE cutover_control(id INTEGER PRIMARY KEY,mode TEXT,epoch INTEGER,closed INTEGER);INSERT INTO cutover_control VALUES(1,'legacy',0,0);CREATE TABLE cutover_owners(run_id TEXT PRIMARY KEY,epoch INTEGER,mode TEXT);CREATE TRIGGER admission BEFORE INSERT ON cutover_owners WHEN NOT EXISTS(SELECT 1 FROM cutover_control WHERE id=1 AND closed=0 AND epoch=NEW.epoch AND mode=NEW.mode) BEGIN SELECT RAISE(ABORT,'cutover admission refused'); END;");
+let race=false,calls=0,group=null;
+const db={prepare(sql){function stmt(...p){return {first:async()=>c.prepare(sql).get(...p),run:async()=>{if(race&&sql.startsWith('INSERT INTO cutover_owners')){race=false;c.exec('UPDATE cutover_control SET closed=1');}c.prepare(sql).run(...p);return {success:true};}};}return {...stmt(),bind:stmt};}};
+const env={CUTOVER_GATE_DB:db,BRIDGE_SCAN_TOKEN:'fixture-token',BIR_SCAN_TOKEN:'fixture-token'};
+const count=()=>c.prepare('SELECT COUNT(*) n FROM cutover_owners').get().n;
+const original={fetch:async()=>new Response('old handler',{status:401})};
+const worker=legacyWorker(original,async(_env,g)=>{calls++;group=g;assert.equal(count(),1);return {ok:true};},'BRIDGE_SCAN_TOKEN',{group:true});
+for(const w of [bir,bridge]){
+ assert.equal((await w.fetch(new Request('https://test.invalid/health'),{})).status,200);
+ assert.equal((await w.fetch(new Request('https://test.invalid/scan',{method:'POST'}),env)).status,401);
+}
+assert.equal(count(),0);
+let res=await worker.fetch(new Request('https://test.invalid/scan?group=1',{method:'POST',headers:{authorization:'Bearer fixture-token'}}),env);
+assert.equal(res.status,200);assert.equal(group,1);assert.equal(calls,1);assert.equal(count(),0);
+let work;await worker.scheduled({},env,{waitUntil(p){work=p;}});await work;assert.equal(calls,2);assert.equal(count(),0);
+race=true;res=await worker.fetch(new Request('https://test.invalid/scan',{method:'POST',headers:{authorization:'Bearer fixture-token'}}),env);
+assert.equal(res.status,503);assert.equal(calls,2);assert.equal(count(),0);
+c.exec("UPDATE cutover_control SET closed=0");
+await assert.rejects(runGated(env,'legacy',async()=>({ok:false}),{runId:'uncertain'}),/retained/);
+assert.equal(count(),1);
+c.exec("DELETE FROM cutover_owners WHERE run_id='uncertain';UPDATE cutover_control SET mode='overlay',epoch=1");
+await assert.rejects(runGated(env,'legacy',async()=>({ok:true})),/refused/);
+assert.equal(count(),0);assert.equal(calls,2);
+await assert.rejects(runGated({},'legacy',async()=>({ok:true})),/missing/);
+c.close();
+console.log('STAGE29_WORKER_GATE '+JSON.stringify({health_preserved:true,authorization_preserved:true,scheduled_and_http_admission:true,admission_race_blocked:true,uncertain_owner_retained:true,legacy_mode_blocked_after_switch:true,production_deployment:false}));
