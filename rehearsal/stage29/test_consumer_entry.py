@@ -10,7 +10,7 @@ def main():
     from rehearsal.stage29.runtime_entry import Runtime
     from rehearsal.stage29.consumer_entry import radar_job,alerts_job,export_job
     from radar import main as radar_main,source_snapshot
-    from realt_test import export_bir
+    from realt_test import export_bir,bir_snapshot
     assert not os.getenv("CF_D1_API_TOKEN") and not os.getenv("CF_ACCOUNT_ID") and not os.getenv("TELEGRAM_BOT_TOKEN")
     root=Path(sys.argv[1]);config=json.loads((root/"config.json").read_text())
     clients={"baseline":LocalDB(dbopen(root/"baseline.sqlite",True))}
@@ -47,7 +47,12 @@ def main():
             def read(self):return self.current
             def write(self,payload):self.current=copy.deepcopy(payload);self.writes+=1
         store=Store()
-        ex=export_job(rt,{"ok":True,"checked_at":latest},clock=clock,store=store,export_module=export_bir)
+        # Both the original payload builder and its decoder check the real
+        # clock; freeze only the fixture clock, not the freshness rule.
+        original_export_clock=export_bir.datetime;original_decode_clock=bir_snapshot.datetime
+        export_bir.datetime=bir_snapshot.datetime=Frozen
+        try:ex=export_job(rt,{"ok":True,"checked_at":latest},clock=clock,store=store,export_module=export_bir)
+        finally:export_bir.datetime=original_export_clock;bir_snapshot.datetime=original_decode_clock
         assert ex["exported"]==1049 and store.writes==1
         again=export_job(rt,{"ok":True,"checked_at":latest},clock=clock,store=store,export_module=export_bir)
         assert again["export_skipped"]=="already exported" and store.writes==1
