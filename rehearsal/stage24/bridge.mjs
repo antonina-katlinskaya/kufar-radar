@@ -90,9 +90,10 @@ function enqueue(db,r,version){
  const payload={id:r.id,area:r.area,rooms:r.rooms,floor:r.floor,address:r.address,raw_json:JSON.stringify({category:raw.category,ad_parameters:(raw.ad_parameters||[]).filter(x=>x?.p==='category')})};
  return db.prepare("INSERT INTO pending_proposals(ad_id,version,payload) VALUES(?,?,?) ON CONFLICT(ad_id) DO UPDATE SET version=excluded.version,payload=excluded.payload WHERE excluded.version>pending_proposals.version").bind(r.id,version,JSON.stringify(payload));
 }
-async function drain(env){
+async function drain(env,limit=100){
+ if(!Number.isInteger(limit)||limit<1||limit>100)throw Error('Invalid drain limit');
  const db=env.ADS_DB;
- const pending=(await db.prepare("SELECT ad_id,version,payload FROM pending_proposals ORDER BY version,ad_id LIMIT 100").all()).results;
+ const pending=(await db.prepare("SELECT ad_id,version,payload FROM pending_proposals ORDER BY version,ad_id LIMIT "+limit).all()).results;
  let processed=0,acks=[];
  async function flush(){
   if(!acks.length)return;
@@ -108,7 +109,7 @@ async function drain(env){
   if(acks.length>=20)await flush();
  }
  await flush();
- return {processed,limitReached:pending.length===100};
+ return {processed,limitReached:pending.length===limit};
 }
 // Retry once per full scheduled scan; failure must not block gathering new history.
 async function tryDrain(env){
