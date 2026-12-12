@@ -1,19 +1,19 @@
 """Exercise final anchor creation before gate activation on isolated real backup data."""
-import contextlib,json,sys,tempfile
-from pathlib import Path
-from cryptography.hazmat.primitives.asymmetric import rsa
-from rehearsal.stage27.envelope import b64
-from rehearsal.stage28.overlay_runtime import LocalDB,ROLES
-from rehearsal.stage28.cutover_rehearsal import dbopen
-from rehearsal.stage29.runtime_entry import Runtime
-from rehearsal.stage29.finalize_inactive_roles import finalize
-from rehearsal.stage29.prepare_inactive_roles import prepare
-from rehearsal.stage29.baseline_freeze import install,freeze
-from rehearsal.stage29.runtime_entry import ORIGINAL
-from rehearsal.stage29.final_anchor import build,check_closed
-from rehearsal.stage29.sparse_checkpoint import load_anchor_manifest,decrypt_set
-import uuid
 def main():
+    import contextlib,json,sys,tempfile
+    from pathlib import Path
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from rehearsal.stage27.envelope import b64
+    from rehearsal.stage28.overlay_runtime import LocalDB,ROLES
+    from rehearsal.stage28.cutover_rehearsal import dbopen
+    from rehearsal.stage29.runtime_entry import Runtime
+    from rehearsal.stage29.finalize_inactive_roles import finalize
+    from rehearsal.stage29.prepare_inactive_roles import prepare
+    from rehearsal.stage29.baseline_freeze import install,freeze
+    from rehearsal.stage29.runtime_entry import ORIGINAL
+    from rehearsal.stage29.final_anchor import build,check_closed
+    from rehearsal.stage29.sparse_checkpoint import load_anchor_manifest,decrypt_set
+    import uuid
     source,archive=map(Path,sys.argv[1:3])
     with tempfile.TemporaryDirectory() as t,contextlib.ExitStack() as stack:
         root=Path(t)
