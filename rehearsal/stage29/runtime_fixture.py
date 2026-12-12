@@ -58,8 +58,12 @@ def main():
     elif command=="serve":
         kind=args[0]
         cfg=json.loads((root/"config.json").read_text())
-        clients={"baseline":LocalDB(dbopen(root/"baseline.sqlite",True))}
-        clients.update({role:LocalDB(dbopen(root/(role+".sqlite"))) for role in ROLES})
+        cls=LocalDB
+        if os.getenv("STAGE29_LOCAL_METER")=="1":
+            from rehearsal.stage29.quota_replay import Meter
+            cls=Meter
+        clients={"baseline":cls(dbopen(root/"baseline.sqlite",True))}
+        clients.update({role:cls(dbopen(root/(role+".sqlite"))) for role in ROLES})
         try:
             rt=Runtime(cfg,clients)
             if not serve(rt,sys.stdin,sys.stdout,kind):raise RuntimeError("Fixture owner retained")
