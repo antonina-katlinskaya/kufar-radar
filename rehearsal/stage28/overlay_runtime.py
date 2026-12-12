@@ -97,7 +97,8 @@ class Overlay:
         if not m["base"]:return self.delta.query(query,list(params))
         a=self.base.query(query,list(params));b=self.delta.query(query,list(params))
         if t in APPEND:return a+b
-        keys=[self.key(t,r) for r in a]
+        newkeys={self.key(t,r) for r in b}
+        keys=[self.key(t,r) for r in a if self.key(t,r) not in newkeys]
         fields=",".join(map(ident,m["pk"]))
         changed=self.fetch_keys(self.delta,t,keys,fields)
         # Tombstone tables share the base primary key, use explicit queries.
@@ -106,7 +107,7 @@ class Overlay:
             cond=" OR ".join("("+" AND ".join(ident(k)+"=?" for k in m["pk"])+")" for _ in part)
             if len(m["pk"])==1:cond=ident(m["pk"][0])+" IN ("+",".join("?" for _ in part)+")"
             dead+=self.delta.query("SELECT "+fields+" FROM "+ident(tomb(t))+" WHERE "+cond,[x for k in part for x in k])
-        blocked={self.key(t,r) for r in changed+dead}
+        blocked=newkeys|{self.key(t,r) for r in changed+dead}
         out=[r for r in a if self.key(t,r) not in blocked]+b
         if len(out)!=len({self.key(t,r) for r in out}):raise RuntimeError("Duplicate merged key")
         return out
@@ -150,6 +151,14 @@ class Overlay:
             match=re.search(r"\bFROM\s+(\w+)(?:\s+INDEXED BY\s+\w+)?(.*)$",sql,re.I|re.S)
             if not match or match[1] not in self.meta:raise ValueError("Unsupported table or role")
             t,rest=match[1],match[2].strip();tables=[t]
+            if not self.meta[t]["base"]:return self.delta.query(sql,params)
+            # Candidate discovery on append-only history needs only projected
+            # IDs, not complete historical payloads.
+            if t in APPEND and re.fullmatch(r"SELECT (?:DISTINCT )?(?:ad_id|object_id) FROM "+t+r"(?: INDEXED BY \w+)? WHERE observed_at > \?",sql,re.I):
+                # The baseline has its original indexes; the delta has them too.
+                a=self.base.query(sql,params);b=self.delta.query(sql,params)
+                if "DISTINCT" in sql.upper():return list({tuple(x.items()):x for x in a+b}.values())
+                return a+b
             # Do not push LIMIT into mutable tables: an override can suppress
             # the newest baseline row. Append-only logs safely take top N.
             tail=""
