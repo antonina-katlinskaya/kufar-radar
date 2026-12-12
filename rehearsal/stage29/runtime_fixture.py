@@ -29,7 +29,19 @@ def main():
                 clients[role]=db;over[role]=Overlay(client,db,meta,role)
             seed(a,b,over,meta)
             gate=RemoteGate(clients["shared"]);gate.initialize();clients["shared"].execute(SCOPED_GATE_DDL);clients["shared"].execute(TICK_DDL);install_capture_guards(clients["shared"])
-            gate.close(0);gate.switch(0,"overlay",roles_verified=True,backup_verified=True,quota_verified=True,all_writers_routed=True)
+            gate.close(0)
+            if os.getenv("STAGE29_INSTALL_NATIVE_GUARDS")=="1":
+                from rehearsal.stage29.install_native_guards import install as install_native
+                plan=install_native(clients,cfg)
+                result=install_native(clients,cfg,apply=True)
+                assert plan["missing"]==result["missing"] and sum(result["guard_counts"].values())>0
+                assert not any(install_native(clients,cfg)["missing"].values())
+                print("STAGE29_GUARD_INSTALL "+json.dumps(result,sort_keys=True),flush=True)
+            gate.switch(0,"overlay",roles_verified=True,backup_verified=True,quota_verified=True,all_writers_routed=True)
+            if os.getenv("STAGE29_INSTALL_NATIVE_GUARDS")=="1":
+                try:install_native(clients,cfg,apply=True)
+                except RuntimeError:pass
+                else:raise AssertionError("Native guard installation allowed while gate open")
             rt=Runtime(cfg,clients);rt.acquire(new_run_id("bir"))
             other=Runtime(cfg,clients)
             try:other.acquire(new_run_id("nightly"))
