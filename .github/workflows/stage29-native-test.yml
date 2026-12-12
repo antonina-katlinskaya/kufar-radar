@@ -44,3 +44,5 @@ jobs:
         run: rm -rf "${RUNNER_TEMP}/stage29-native"
 
 # Isolated native D1 adapter replay; no live writes.
+
+# Retry after batching independent market discoveries.
