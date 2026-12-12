@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {NativeBudget,nativeBindings} from './native_overlay.mjs';
+import {parent,child,planBridge} from './native_schedule.mjs';
 import {scan as birScan} from '../stage24/bir.mjs';
 import {scanProfile,scanMarket,drain,drainNative,propose} from '../stage24/bridge.mjs';
 import {startRpc} from '../stage28/overlay_node.mjs';
@@ -173,6 +174,41 @@ try{
   assert(batchCalls<referenceCalls&&batchCalls<=40);
   console.log('STAGE29_NATIVE_MATCH_BATCH '+JSON.stringify({jobs:20,reference_calls:referenceCalls,grouped_calls:batchCalls,exact_proposals:true,exact_versions:true,all_acknowledged:true,production_writes:0}));
  }finally{refBridge.close();}
+ // A full-capacity scheduler tick cannot truncate profiles or reduce the
+ // original 100-job queue cap to fit the 32-invocation chain.
+ const allDue=profiles.map(p=>({...p,last_success_at:null}));
+ let calls=0;
+ const stress=await planBridge(allDue,async(op,arg)=>{calls++;return {ok:true,result:op==='drain'?{processed:20,limitReached:true}:{fixture:true}};},clock);
+ assert.equal(stress.selectedProfiles,25);assert.equal(stress.proposalRecovery.processed,100);assert.equal(calls,31);
+ let over=0;
+ await assert.rejects(planBridge([...allDue,{profile_id:'123456789',last_success_at:null}],async()=>{over++;return {ok:true};},clock),/capacity/);assert.equal(over,0);
+ // Actual parent and actual child run over the real saved-data bindings.
+ // The service transport is simulated locally; no public endpoint/dispatch.
+ const cfg=JSON.parse(readFileSync(join(root,'config.json')));
+ const workerEnv={BASELINE:bb,BIR_DELTA:bindings.bir,ADS_DELTA:bindings.ads,BRIDGE_DELTA:bindings.bridge,SHARED_DELTA:bindings.shared,STAGE29_NATIVE_ENABLED:'1',NATIVE_INTERNAL_TOKEN:'fixture-internal',BIR_SCAN_TOKEN:'fixture-bir',BRIDGE_SCAN_TOKEN:'fixture-bridge'};
+ const workerChild=child(cfg,meta);let invoked=0,maxChild=0;
+ workerEnv.NATIVE_CHILD={fetch:async req=>{
+  invoked++;const v=await workerChild.fetch(req,workerEnv),copy=v.clone();
+  const data=await copy.json();maxChild=Math.max(maxChild,data.usage?.calls||0);return v;
+ }};
+ const bridgeParent=parent('bridge',cfg,meta);
+ assert.equal((await bridgeParent.fetch(new Request('https://fixture.invalid/scan',{method:'POST'}),workerEnv)).status,401);
+ clock=Math.floor((clock+24*3600000)/900000)*900000+120000;
+ let work;
+ const event={cron:'2,17,32,47 * * * *',scheduledTime:clock};
+ await bridgeParent.scheduled(event,workerEnv,{waitUntil(p){work=p;}});const bridgeResult=await work;
+ assert(bridgeResult.ok&&bridgeResult.selectedProfiles===25&&bridgeResult.market);
+ const completedCalls=invoked;
+ await bridgeParent.scheduled(event,workerEnv,{waitUntil(p){work=p;}});const duplicate=await work;
+ assert(duplicate.skipped&&invoked===completedCalls);
+ const birParent=parent('bir',cfg,meta);
+ const beforeBir=invoked;
+ const response=await birParent.fetch(new Request('https://fixture.invalid/scan',{method:'POST',headers:{authorization:'Bearer fixture-bir'}}),workerEnv);
+ const birResult=await response.json();assert(response.ok&&birResult.ok&&birResult.parsed===1049&&invoked===beforeBir+1);
+ assert.equal(physical.shared.prepare('SELECT COUNT(*) AS n FROM cutover_owners').get().n,0);
+ assert.equal(physical.shared.prepare("SELECT COUNT(*) AS n FROM stage29_tick_runs WHERE state='completed'").get().n,1);
+ assert(maxChild<=40&&completedCalls<=31);
+ console.log('STAGE29_NATIVE_SCHEDULER '+JSON.stringify({full_stress_profiles:25,full_stress_proposals:100,full_stress_child_calls:31,excess_capacity_rejected_before_fetch:true,actual_profiles:bridgeResult.selectedProfiles,actual_market:true,actual_bir_rows:birResult.parsed,duplicate_tick_skipped:true,synchronous_http_preserved:true,max_child_d1_calls:maxChild,owners_after:0,real_service_binding_deployed:false,production_writes:0}));
  for(const r of roles)assert.equal(physical[r].prepare('PRAGMA integrity_check').get().integrity_check,'ok');
  assert.equal(base.prepare('SELECT price_eur FROM kufar_ads_live WHERE ad_id=?').get(id).price_eur,prior.price_eur);
  console.log('STAGE29_NATIVE_CORE '+JSON.stringify({bir:birMetrics,profiles:runs.length,profile_max_calls:Math.max(...runs.map(r=>r.calls)),profile_total_calls:runs.reduce((a,r)=>a+r.calls,0),profile_source_requests:sourceCalls,market:marketMetrics,one_proposal_calls:budget.calls,original_guard_preserved:true,atomic_seed_rollback:true,baseline_unchanged:true,per_child_budget:40,actual_worker_cpu_verified:false,production_writes:0}));
