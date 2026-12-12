@@ -1,10 +1,11 @@
 import json, tempfile, sqlite3, hashlib
 from pathlib import Path
-from cryptography.hazmat.primitives.asymmetric import rsa
-from .envelope import b64, sha
-from .future_checkpoint import REQUIRED,write_set,read_set
-
 def main():
+    # This isolated CLI selftest owns its crypto dependency. Generic pytest
+    # collection must not require adding recovery tooling to production dependencies.
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from .envelope import b64, sha
+    from .future_checkpoint import REQUIRED,write_set,read_set
     key1=rsa.generate_private_key(public_exponent=65537,key_size=3072)
     key2=rsa.generate_private_key(public_exponent=65537,key_size=3072)
     def recipient(k,i):
