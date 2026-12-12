@@ -8,7 +8,8 @@ import {scanProfile,scanMarket,drain,propose} from '../stage24/bridge.mjs';
 const root=process.argv[2];
 assert(root&&process.argv[3],'missing disposable fixture path or clock');
 assert(!process.env.CF_D1_API_TOKEN,'production credential present');
-let clock=Date.parse(process.argv[3])+3600000;
+// The preceding notification rehearsal advanced selected copies to daytime.
+let clock=Date.parse(process.argv[3])+24*3600000;
 const RealDate=Date,realTimeout=setTimeout;
 globalThis.Date=class extends RealDate{constructor(...a){super(...(a.length?a:[clock]));}static now(){return clock;}};
 globalThis.setTimeout=(fn,_ms,...args)=>realTimeout(fn,0,...args);
@@ -88,10 +89,10 @@ try{
  const price=Number(details.get(target.id).Rassrochka10_cena)+100;
  details.set(target.id,{...details.get(target.id),Rassrochka10_cena:price});
  let injected=false;
- fault=(role,item)=>{if(!injected&&role==='bir'&&item.sql.startsWith('INSERT INTO bir_events')&&item.args[0]===target.id&&item.args[4]==='Rassrochka10_cena'){injected=true;return true;}return false;};
+ fault=(role,item)=>{if(!injected&&role==='bir'&&item.sql.startsWith('INSERT INTO bir_events')&&item.args[0]===target.id&&item.args[3]==='Rassrochka10_cena'){injected=true;return true;}return false;};
  tick();
  const sweep=await refreshAllDetails(env);fault=null;
- assert(injected&&sweep.ok&&sweep.details===stock.length,'full detail recovery failed');
+ assert(injected&&sweep.ok&&sweep.details===stock.length,'full detail recovery failed '+JSON.stringify({injected,ok:sweep.ok,details:sweep.details,expected:stock.length,fresh:sweep.activeFresh,errors:sweep.errors.length}));
  assert(one('bir',"SELECT COUNT(*) n FROM bir_events WHERE event_id>? AND object_id=? AND field='Rassrochka10_cena'",beforePrice,target.id).n===1,'detail price history missing or duplicated');
  assert(Number(one('bir',"SELECT json_extract(detail_json,'$.Rassrochka10_cena') price FROM bir_objects WHERE id=?",target.id).price)===price,'detail price not recovered');
  const addressMap={'Дом 4.2':'Николы Теслы ул, 33, Минск','Дом 11.1':'Игоря Лученка ул, 18, Минск','Дом 11.2':'Игоря Лученка ул, 22, Минск','Дом 11.5':'Михаила Савицкого ул, 25, Минск','Дом 16.39':'Михаила Савицкого ул, 24, Минск','Дом 18.1':'Белградская ул, 1, Минск','Дом 21.1':'Брилевская ул, 54, Минск','Дом 22.7':'проспект Мира, 8, Минск','Дом 27.5':'Леонида Левина ул, 3, Минск','Дом 27.6':'Игоря Лученка ул, 4, Минск','Дом 27.11.1':'Михаила Савицкого ул, 9, Минск'};
