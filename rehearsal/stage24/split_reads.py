@@ -54,14 +54,19 @@ def keyed(db, table, key, values, fields="*", condition="", params=()):
         marks = ",".join("?" for _ in part)
         yield from db.query(f"SELECT {fields} FROM {table} WHERE {key} IN ({marks})" + condition, [*part, *params])
 
-def read_changed_matches(ads, bir, bridge, since, clock):
+def read_changed_matches(ads, bir, bridge, since, clock, *, with_deferred=False):
     # Read each physical database independently; no SQLite ATTACH or cross-D1 JOIN.
     ids = {x["ad_id"] for x in ads.query("SELECT ad_id FROM kufar_bridge_events INDEXED BY kufar_bridge_events_time_ad WHERE observed_at > ?", [since])}
     ids.update(x["ad_id"] for x in bridge.query("SELECT ad_id FROM kufar_match_proposals INDEXED BY kufar_proposals_computed_ad WHERE computed_at > ?", [since]))
     bir_ids = {x["object_id"] for x in bir.query("SELECT DISTINCT object_id FROM bir_events INDEXED BY bir_events_time_object WHERE observed_at > ?", [since])}
     ids.update(x["ad_id"] for x in keyed(bridge, "kufar_match_proposals", "proposed_bir_id", bir_ids, "ad_id"))
+    # A proposal waiting for durable delivery is not safe to use for a price alert.
+    deferred = {r["ad_id"] for r in keyed(ads, "pending_proposals", "ad_id", ids, "ad_id")}
+    ids.difference_update(deferred)
     if not ids:
-        return []
+        return ([], deferred) if with_deferred else []
+    # Observe the target's version before and after the independent reads.
+    versions_before = {r["ad_id"]:r["version"] for r in keyed(bridge, "proposal_applied_versions", "ad_id", ids)}
     p = list(keyed(bridge, "kufar_match_proposals", "ad_id", ids, condition=" AND level='ADDRESS_UNIQUE'"))
     b = list(keyed(bir, "bir_objects", "id", (r["proposed_bir_id"] for r in p),
                    condition=" AND present=1 AND json_extract(detail_json,'$.Rassrochka10_cena')>0 AND json_extract(detail_json,'$.status')='Свободен' AND julianday(?)-julianday(detail_fetched_at)<1.0", params=[clock]))
@@ -69,6 +74,10 @@ def read_changed_matches(ads, bir, bridge, since, clock):
     k = list(keyed(ads, "kufar_ads_live", "ad_id", (r["ad_id"] for r in p if r["proposed_bir_id"] in valid),
                    condition=" AND present=1 AND price_eur>0 AND julianday(?)-julianday(observed_at)<2.0/24", params=[clock]))
     eligible = {r["ad_id"] for r in k}
+    deferred.update(r["ad_id"] for r in keyed(ads, "pending_proposals", "ad_id", eligible, "ad_id"))
+    versions_after = {r["ad_id"]:r["version"] for r in keyed(bridge, "proposal_applied_versions", "ad_id", eligible)}
+    deferred.update(i for i in eligible if versions_before.get(i) != versions_after.get(i))
+    eligible.difference_update(deferred)
     ref = list(keyed(bridge, "kufar_reference_snapshot", "ad_id", eligible, "ad_id,bir_id"))
     state = list(keyed(bridge, "kufar_price_alert_state", "ad_id", eligible))
     db = sqlite3.connect(":memory:")
@@ -83,7 +92,8 @@ def read_changed_matches(ads, bir, bridge, since, clock):
                 for record in records:
                     cols = [col for col in record if col in allowed]
                     db.execute(f"INSERT INTO {table}("+",".join(cols)+") VALUES("+",".join("?" for _ in cols)+")", [record[col] for col in cols])
-        return [dict(row) for row in db.execute(LOCAL_SQL,[clock,clock])]
+        result = [dict(row) for row in db.execute(LOCAL_SQL,[clock,clock])]
+        return (result, deferred) if with_deferred else result
     finally:
         db.close()
 
