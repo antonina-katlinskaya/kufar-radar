@@ -1,4 +1,4 @@
-"""External scheduling fence. Requires a durable D1 gate and separate HTTP exclusion."""
+"""External scheduling fence. Requires a durable D1 gate and verified route configuration."""
 import json, os, urllib.request, urllib.error, re
 from pathlib import Path
 
@@ -47,6 +47,26 @@ def schedules(worker, desired=None):
     return actual
 
 
+def public(worker, desired=None):
+    if worker not in WORKERS or (worker==CHILD and desired is True):
+        raise ValueError("Unsafe public target")
+    account = os.environ["CF_ACCOUNT_ID"]
+    if not re.fullmatch("[a-f0-9]{32}",account): raise ValueError("Invalid account")
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/{worker}/subdomain"
+    token = os.environ["CF_WORKERS_API_TOKEN"]
+    if desired is not None:
+        if type(desired) is not bool: raise ValueError("Invalid endpoint switch")
+        result = request(url,token,"POST",{"enabled":desired,"previews_enabled":False})
+        if not result["success"]: raise RuntimeError("Public endpoint switch failed")
+    result = request(url,token)
+    if not result["success"] or result["result"]["previews_enabled"] is not False:
+        raise RuntimeError("Unverified preview exclusion")
+    actual = result["result"]["enabled"]
+    if type(actual) is not bool or (desired is not None and actual!=desired):
+        raise RuntimeError("Public endpoint readback mismatch")
+    return actual
+
+
 def states():
     result = {}
     for job in JOBS:
@@ -80,34 +100,45 @@ def park(snapshot, check_lease):
             if current!={**OLD,**NEW}.get(worker) or check_lease() is not True:
                 raise RuntimeError("Control lease or schedule drift")
             schedules(worker,[])
+    for worker in WORKERS:
+        if public(worker):
+            if worker==CHILD or check_lease() is not True: raise RuntimeError("HTTP exclusion failed")
+            public(worker,False)
     return parked()
 
 
 def parked():
     return (all(v=="disabled_manually" for v in states().values())
-            and all(not schedules(k) for k in WORKERS) and idle())
+            and all(not schedules(k) and not public(k) for k in WORKERS) and idle())
 
 
-def resume(snapshot, mode, validate_route):
+def resume(snapshot, mode, validate_route, *, overlay_states=None):
     if mode not in ("legacy","overlay") or set(snapshot)!=set(JOBS):
         raise ValueError("Unknown route")
     desired = OLD if mode=="legacy" else NEW
-    if any(schedules(k) for k in WORKERS if k not in desired):
+    if mode=="overlay":
+        if not overlay_states or set(overlay_states)!=set(JOBS):
+            raise RuntimeError("Explicit migrated workflow inventory required")
+        for job in ("bir-separate-storage-proof.yml","bir-cold-offload.yml","bir-lossless-migration.yml","optimize-new-d1.yml"):
+            if overlay_states[job]!="disabled_manually": raise RuntimeError("Legacy writer not excluded")
+        snapshot=overlay_states
+    if set(snapshot.values())-{"active","disabled_manually"}: raise ValueError("Invalid target state")
+    if any(schedules(k) or public(k) for k in WORKERS if k not in desired):
         raise RuntimeError("Conflicting schedule")
     for worker,cron in desired.items():
         if validate_route(mode) is not True: raise RuntimeError("Route not verified")
+        if not public(worker): public(worker,True)
+        if validate_route(mode) is not True: raise RuntimeError("Route changed")
         if schedules(worker)!=cron: schedules(worker,cron)
     for job,state in states().items():
         if snapshot[job]=="active" and state!="active":
             if validate_route(mode) is not True: raise RuntimeError("Route not verified")
             gh(job+"/enable","PUT")
+    if any(not public(k) or schedules(k)!=v for k,v in desired.items()):
+        raise RuntimeError("Incomplete worker restore")
     if states()!=snapshot: raise RuntimeError("Workflow readback mismatch")
 
 
 if __name__=="__main__":
     if os.environ.get("GITHUB_REPOSITORY")!=REPO: raise RuntimeError("Wrong repository")
-    print("WRITER_STATES",states(),flush=True)
-    # Confirm edit scope with an empty-to-empty PUT on the unscheduled child only.
-    if schedules(CHILD): raise RuntimeError("Unexpected child schedule")
-    schedules(CHILD,[])
-    print("CHILD_EMPTY_PUT_OK",flush=True)
+    print("HTTP_EXPOSURE",{k:public(k) for k in WORKERS},flush=True)
