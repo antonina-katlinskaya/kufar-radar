@@ -49,6 +49,8 @@ jobs:
         run: python -m rehearsal.stage28.test_overlay_runtime "${RUNNER_TEMP}/stage29/a.sqlite" "${RUNNER_TEMP}/stage29/b.sqlite"
       - name: Full nominal day quota replay
         run: python -m rehearsal.stage29.quota_replay "${RUNNER_TEMP}/stage29/a.sqlite" "${RUNNER_TEMP}/stage29/b.sqlite"
+      - name: Exact matching projection and daily workload
+        run: python -m rehearsal.stage29.test_match_cache "${RUNNER_TEMP}/stage29/a.sqlite" "${RUNNER_TEMP}/stage29/b.sqlite"
       - name: Verify independent sparse rollback
         run: python -m rehearsal.stage29.rollback_replay "${RUNNER_TEMP}/stage29/a.sqlite" "${RUNNER_TEMP}/stage29/b.sqlite"
       - name: Clear temporary restored files
