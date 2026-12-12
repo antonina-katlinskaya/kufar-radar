@@ -82,6 +82,11 @@ class Overlay:
     def __init__(self,base,delta,meta,role):
         self.base=base;self.delta=delta;self.meta={k:v for k,v in meta.items() if v["role"]==role};self.role=role
         self.metrics=collections.Counter()
+        # The baseline is immutable for this entire runtime, unlike the
+        # logical overlay. Keep exact baseline rows (including misses) across
+        # local revisions. Bounded separately from the overlay cache.
+        self._base_rows={}
+        self._base_bytes=0
         self.reset_read_cache()
     def reset_read_cache(self):
         self._cache_rev=None
@@ -124,6 +129,19 @@ class Overlay:
             if len(pk)==1:cond=ident(pk[0])+" IN ("+",".join("?" for _ in part)+")"
             out+=db.query("SELECT "+fields+" FROM "+ident(t)+" WHERE "+cond,[x for k in part for x in k])
         return out
+    def base_keys(self,t,keys):
+        keys=set(keys)
+        known={k:self._base_rows[t,k] for k in keys if (t,k) in self._base_rows}
+        todo=keys-set(known)
+        fresh=self.fetch_keys(self.base,t,todo)
+        bykey={self.key(t,r):r for r in fresh}
+        for k in todo:
+            row=bykey.get(k)
+            size=len(json.dumps(row,ensure_ascii=False,default=str).encode()) if row is not None else 32
+            if len(self._base_rows)<4096 and self._base_bytes+size<=32_000_000:
+                self._base_rows[t,k]=row;self._base_bytes+=size
+        self.metrics["immutable_cache_hits"]+=len(known)
+        return [r for r in known.values() if r is not None]+fresh
     def merged(self,t,where="",params=(),tail=""):
         m=self.meta[t];query="SELECT * FROM "+ident(t)+where+tail
         if not m["base"]:return self.delta.query(query,list(params))
@@ -156,7 +174,7 @@ class Overlay:
         if not m["base"]:return new
         remaining=todo-{self.key(t,r) for r in new}
         if t not in APPEND:remaining-=self.deleted_keys(t,remaining)
-        found=new+self.fetch_keys(self.base,t,remaining)
+        found=new+self.base_keys(t,remaining)
         bykey={self.key(t,r):r for r in found}
         for k in todo:self.remember(t,k,bykey.get(k))
         return [r for r in known.values() if r is not None]+found
@@ -286,12 +304,14 @@ class Overlay:
                 for sql,p in stmts:c.execute(sql,p)
             physical=[("UPDATE overlay_revision SET rev=?,expected=? WHERE id=1",[rev+1,rev])]
             logical=0
+            committed_rows={}
             for t,old in before.items():
                 m=self.meta[t]
                 a={self.key(t,r):r for r in old};b={self.key(t,r):dict(r) for r in c.execute("SELECT * FROM "+ident(t))}
                 for k,r in b.items():
                     if a.get(k)==r:continue
                     logical+=1
+                    committed_rows[t,k]=r
                     if m["base"] and t not in APPEND:
                         # Only delete tombstone if one exists, not on every update.
                         pk=m["pk"];cond=" AND ".join(ident(x)+"=?" for x in pk)
@@ -300,6 +320,7 @@ class Overlay:
                     physical.append((upsert_sql(t,m["cols"],m["pk"]),[r[x] for x in m["cols"]]))
                 for k in a.keys()-b.keys():
                     logical+=1
+                    committed_rows[t,k]=None
                     cond=" AND ".join(ident(x)+"=?" for x in m["pk"])
                     physical.append(("DELETE FROM "+ident(t)+" WHERE "+cond,list(k)))
                     if m["base"] and t not in APPEND:physical.append((values_sql(tomb(t),m["pk"],True),list(k)))
@@ -314,7 +335,22 @@ class Overlay:
             if logical or len(physical)>1:
                 # Revision guard is the first statement of the atomic batch.
                 try:self.delta.batch(physical)
-                finally:self.reset_read_cache()
+                except Exception:
+                    self.reset_read_cache()
+                    raise
+                else:
+                    # The CAS guard proves no intervening commit before ours.
+                    # Retain exact unaffected rows; a subsequent external
+                    # revision still invalidates the entire logical cache.
+                    # Tombstone lists may have changed; re-read lazily.
+                    self._cache_rev=rev+1
+                    self._tombs={}
+                    for (t,k),row in committed_rows.items():
+                        key=(t,k)
+                        if key in self._cache:
+                            old=self._cache.pop(key)
+                            self._cache_bytes-=len(json.dumps(old,ensure_ascii=False,default=str).encode()) if old is not None else 32
+                        self.remember(t,k,row)
             elif self.rev()!=rev:raise RuntimeError("Concurrent overlay changes; retry write")
             self.metrics["logical_mutations"]+=logical;self.metrics["physical_statements"]+=len(physical) if logical or len(physical)>1 else 0
             self.metrics["batches"]+=1
