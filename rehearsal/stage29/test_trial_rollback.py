@@ -1,6 +1,7 @@
 """Reconcile a small trial on actual historic schema, not production."""
 def main():
-    import contextlib,json,sqlite3,sys,tempfile,uuid
+    import contextlib,json,sys,tempfile,uuid
+    import pysqlite3 as sqlite3
     from rehearsal.stage28.cutover_rehearsal import dbopen
     from rehearsal.stage28.overlay_runtime import LocalDB,ROLES
     from rehearsal.stage29.prepare_inactive_roles import prepare
@@ -9,13 +10,19 @@ def main():
     from rehearsal.stage29.finalize_inactive_roles import finalize
     from rehearsal.stage29.trial_rollback import plan,reconcile,unseal_local
     from rehearsal.stage27.verify import database_fingerprint
+    class AtomicLocalDB(LocalDB):
+        def batch(self,stmts):
+            self.c.execute('BEGIN IMMEDIATE')
+            try:return super().batch(stmts)
+            except BaseException:
+                self.c.rollback();raise
     def reject(fn):
         try:fn()
         except (RuntimeError,sqlite3.DatabaseError):return
         raise AssertionError("Unsafe operation accepted")
     with contextlib.ExitStack() as stack:
         original=stack.enter_context(contextlib.closing(dbopen(sys.argv[1],True)))
-        clients={r:LocalDB(stack.enter_context(contextlib.closing(sqlite3.connect(":memory:")))) for r in ("baseline",*ROLES)}
+        clients={r:AtomicLocalDB(stack.enter_context(contextlib.closing(sqlite3.connect(":memory:")))) for r in ("baseline",*ROLES)}
         base=clients["baseline"];original.backup(base.c)
         meta,_=schema_metadata(base)
         prepare(clients)

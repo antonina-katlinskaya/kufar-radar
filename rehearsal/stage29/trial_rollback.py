@@ -3,8 +3,9 @@ all delta records and sequences are reconciled. Never accept a remote client.
 The production coordinator must separately fence every writer and retain an
 independent checkpoint. A partial failure leaves the source sealed.
 """
-import json, re, sqlite3
-from rehearsal.stage28.overlay_runtime import APPEND,ROLES,ident,tomb,upsert_sql
+import json, sqlite3
+import pysqlite3
+from rehearsal.stage28.overlay_runtime import APPEND,ROLES,LocalDB,ident,tomb,upsert_sql
 from rehearsal.stage29.runtime_entry import ORIGINAL,schema_metadata
 from rehearsal.stage29.baseline_freeze import verify,guard_definitions,SEAL
 from rehearsal.stage29.d1_cutover_gate import RemoteGate
@@ -15,7 +16,7 @@ MAX_BYTES=2_000_000
 def require(ok,message):
     if not ok:raise RuntimeError(message)
 def local_only(db):
-    require(isinstance(getattr(db,"c",None),sqlite3.Connection),"Local rehearsal only")
+    require(isinstance(db,LocalDB) and isinstance(getattr(db,"c",None),(sqlite3.Connection,pysqlite3.Connection)),"Local rehearsal only")
 def key_where(m):
     return " AND ".join(ident(k)+" IS ?" for k in m["pk"])
 def key(m,row):
