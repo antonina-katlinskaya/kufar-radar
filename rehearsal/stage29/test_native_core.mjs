@@ -74,7 +74,10 @@ for(const t of [...baseTables,'pending_proposals','proposal_applied_versions']){
  const cols=src.prepare('PRAGMA table_info("'+t+'")').all();
  const triggers=isBase?base.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name=? AND name NOT LIKE 'stage29_%'").all(t).map(r=>r.sql):[];
  meta[t]={role,base:isBase,cols:cols.map(r=>r.name),pk:cols.filter(r=>r.pk).sort((a,b)=>a.pk-b.pk).map(r=>r.name),seq:seq.get(t)??null,triggers};
- for(const sql of triggers)physical[role].exec(sql);
+ for(const sql of triggers){
+  const actual=physical[role].prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name=? AND sql=?").get(t,sql);
+  if(!actual)throw Error('Missing installed native guard '+t);
+ }
 }
 let fault=null;
 function binding(db,readonly=false){
