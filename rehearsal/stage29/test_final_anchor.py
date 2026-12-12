@@ -12,7 +12,8 @@ def main():
     from rehearsal.stage29.baseline_freeze import install,freeze
     from rehearsal.stage29.runtime_entry import ORIGINAL
     from rehearsal.stage29.final_anchor import build,check_closed
-    from rehearsal.stage29.sparse_checkpoint import load_anchor_manifest,decrypt_set
+    from rehearsal.stage29.sparse_checkpoint import load_anchor_manifest
+    from rehearsal.stage29.verify_final_anchor_windows import verify_files
     import uuid
     source,archive=map(Path,sys.argv[1:3])
     with tempfile.TemporaryDirectory() as t,contextlib.ExitStack() as stack:
@@ -34,10 +35,9 @@ def main():
         out=root/"anchor"
         report=build(rt,root/"baseline.sqlite",archive,rec,out)
         m,_=load_anchor_manifest(out,report["anchor_sha256"])
-        dest=root/"restore";dest.mkdir()
-        files,other=decrypt_set(out,m,k,dest)
-        assert set(files)=={"baseline","bir-raw-history-01"}
-        assert "sparse-archive-packets" in other
+        verified=verify_files(out,report["anchor_sha256"],k)
+        assert verified["seal_verified"] and verified["archive_rows"]==3500 and verified["archive_packets"]==18
+        assert not list(out.glob("final-anchor-restore-*"))
         assert before==check_closed(rt)
         rt.gate.switch(0,"overlay",roles_verified=True,backup_verified=True,quota_verified=True,all_writers_routed=True)
         try:check_closed(rt)

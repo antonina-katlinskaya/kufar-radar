@@ -49,3 +49,5 @@ jobs:
 # Repeat with guarded recurring read-only capture driver.
 
 # Confirm offline analytics on a verified recovered checkpoint.
+
+# Exercise final standalone Windows verifier against the actual sealed fixture.

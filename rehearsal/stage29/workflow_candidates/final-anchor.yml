@@ -1,0 +1,81 @@
+# Inactive candidate; install only during coordinated cutover.
+name: Stage 29 publish final immutable recovery anchor
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Enter SEALED_CLOSED_CUT"
+        required: true
+        type: string
+      cut_id:
+        description: "Exact sealed cut identifier"
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: bir-encrypted-backup
+  cancel-in-progress: false
+jobs:
+  anchor:
+    if: github.ref == 'refs/heads/main' && inputs.confirm == 'SEALED_CLOSED_CUT'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      STAGE29_FINAL_ANCHOR: '1'
+      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+      CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+      CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Verify sealed source, closed gate and current free quota
+        env:
+          CONFIG: ${{ vars.STAGE29_RUNTIME_CONFIG }}
+          EXPECTED_CUT: ${{ inputs.cut_id }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "${RUNNER_TEMP}/stage29-final/packets"
+          python - <<'PY'
+          import json,os
+          from pathlib import Path
+          from rehearsal.stage29.runtime_entry import validate_config
+          cfg=validate_config(json.loads(os.environ["CONFIG"]))
+          assert cfg["cut_id"]==os.environ["EXPECTED_CUT"]
+          Path(os.environ["RUNNER_TEMP"],"stage29-final","config.json").write_text(json.dumps(cfg))
+          PY
+          python -m rehearsal.stage29.final_anchor --preflight "${RUNNER_TEMP}/stage29-final/config.json"
+      - name: Fetch archived ciphertext
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download bir-payload-2026-12 -R "$GITHUB_REPOSITORY" -p '*.enc' -D "${RUNNER_TEMP}/stage29-final/packets"
+      - name: Verify existing archive metadata
+        run: python -m rehearsal.stage29.prepare_archive_input "${RUNNER_TEMP}/stage29-final/packets" "${RUNNER_TEMP}/stage29-final/archive"
+      - name: Export sealed immutable baseline and encrypt
+        run: python -m rehearsal.stage29.final_anchor "${RUNNER_TEMP}/stage29-final/config.json" "${RUNNER_TEMP}/stage29-final/archive" "${RUNNER_TEMP}/stage29-final/source.sqlite" "${RUNNER_TEMP}/stage29-final/encrypted"
+      - name: Publish ciphertext after exact readback and closed gate verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          root="${RUNNER_TEMP}/stage29-final"
+          cd "$root/encrypted"
+          tag="bir-overlay-anchor-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          digest="$(sha256sum manifest.json | cut -d' ' -f1)"
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --latest=false --title "Encrypted final immutable Bir anchor" --notes "Final sealed baseline. Independent Windows recovery must pass before opening the gate." manifest.json archive-index.json *.krb
+          mkdir "$root/readback"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p '*.krb' -p manifest.json -p archive-index.json -D "$root/readback"
+          for file in manifest.json archive-index.json *.krb; do cmp "$file" "$root/readback/$file"; done
+          cd "$GITHUB_WORKSPACE"
+          python -m rehearsal.stage29.final_anchor --verify-publication "$root/config.json" "$root/readback" "$digest"
+          gh release edit "$tag" -R "$GITHUB_REPOSITORY" --draft=false --latest=false
+          echo "STAGE29_FINAL_ANCHOR_PUBLISHED tag=$tag manifest_sha256=$digest"
+      - name: Clear temporary plaintext
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/stage29-final"
