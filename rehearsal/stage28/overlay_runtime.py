@@ -167,7 +167,7 @@ class Overlay:
             records=rows.get(t,[])
             if records:c.executemany(values_sql(t,m["cols"]),[tuple(r[k] for k in m["cols"]) for r in records])
             for ddl in m["indexes"]:c.execute(ddl)
-            if m["seq"] is not None:
+            if triggers and m["seq"] is not None:
                 seq=self.delta.query("SELECT seq FROM sqlite_sequence WHERE name=?",[t])[0]["seq"]
                 c.execute("DELETE FROM sqlite_sequence WHERE name=?",(t,));c.execute("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)",(t,seq))
             if triggers:
@@ -232,6 +232,13 @@ class Overlay:
             else:data={t:self.merged(t," "+cond if cond else "",params[before:before+n],tail)}
         with contextlib.closing(self.stage(tables,data)) as c:return [dict(r) for r in c.execute(sql,params)]
     def query(self,sql,params=None):
+        params=list(params or [])
+        # A query confined to a delta-only table is already an atomic D1
+        # read. No multi-database consistency check or local SQLite staging.
+        if re.match(r"^\s*SELECT\b",sql,re.I) and ";" not in sql and not re.search(r"\b(?:JOIN|UNION|WITH|SELECT\s+.*\bSELECT)\b",sql,re.I|re.S):
+            m=re.search(r"\bFROM\s+(\w+)\b",sql,re.I)
+            if m and m[1] in self.meta and not self.meta[m[1]]["base"] and len(re.findall(r"\bFROM\b",sql,re.I))==1:
+                return self.delta.query(sql,params)
         for _ in range(3):
             rev=self.rev();self.cache_at(rev);out=self._query(sql,list(params or []))
             if self.rev()==rev:return out
@@ -274,6 +281,7 @@ class Overlay:
                 keys["proposal_applied_versions"].update(k)
         before={t:self.read_keys(t,k) for t,k in keys.items()}
         with contextlib.closing(self.stage(keys,before,triggers=True)) as c:
+            oldseqs={t:c.execute("SELECT seq FROM sqlite_sequence WHERE name=?",(t,)).fetchone()[0] for t in keys if self.meta[t]["seq"] is not None}
             with c:
                 for sql,p in stmts:c.execute(sql,p)
             physical=[("UPDATE overlay_revision SET rev=?,expected=? WHERE id=1",[rev+1,rev])]
@@ -300,7 +308,7 @@ class Overlay:
                 # inserts are retained as well.
                 if m["seq"] is not None:
                     seq=c.execute("SELECT seq FROM sqlite_sequence WHERE name=?",(t,)).fetchone()[0]
-                    oldseq=self.delta.query("SELECT seq FROM sqlite_sequence WHERE name=?",[t])[0]["seq"]
+                    oldseq=oldseqs[t]
                     if seq!=oldseq and not any(r[m["pk"][0]]==seq for r in b.values()):physical.append(("UPDATE sqlite_sequence SET seq=? WHERE name=?",[seq,t]))
             if len(physical)>100:raise RuntimeError("Overlay atomic batch exceeds safe statement bound")
             if logical or len(physical)>1:
