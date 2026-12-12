@@ -6,6 +6,11 @@ import {startRpc} from '../stage28/overlay_node.mjs';
 import {scan as birScan,refreshAllDetails} from '../stage24/bir.mjs';
 import {scan as bridgeScan} from '../stage24/bridge.mjs';
 export async function collect(rpc,kind,options={},workers={birScan,refreshAllDetails,bridgeScan}){
+ const admission=await rpc.call({op:'admission'});
+ if(!admission?.admitted){
+  if(!admission?.duplicate_tick)throw Error('Collector admission refused');
+  return {result:{ok:true,skipped:true,reason:'duplicate_scheduled_tick'},usage:await rpc.call({op:'metrics'})};
+ }
  const env={BIR_DB:rpc.binding('bir'),ADS_DB:rpc.binding('ads'),BRIDGE_DB:rpc.binding('bridge'),SHARED_DB:rpc.binding('shared')};
  let result;
  if(kind==='bridge'){
