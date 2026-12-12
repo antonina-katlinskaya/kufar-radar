@@ -29,6 +29,6 @@ jobs:
           gh release download bir-history-2026-12 -R "$GITHUB_REPOSITORY" -p 'bir-20261212T010808Z-48910740964-490a003cc9112ec8.enc' -D "$RUNNER_TEMP/trial-rollback"
           python -m rehearsal.stage28.restore_pair "$RUNNER_TEMP/trial-rollback" "$RUNNER_TEMP/trial-rollback"
       - name: Reconcile new records, test interrupted return and preserve seal until readback
-        run: python -m rehearsal.stage29.test_trial_rollback "$RUNNER_TEMP/trial-rollback/a.sqlite"
+        run: python -m rehearsal.stage29.test_trial_rollback "$RUNNER_TEMP/trial-rollback/a.sqlite" "$RUNNER_TEMP/trial-rollback/b.sqlite"
       - if: always()
         run: rm -rf "$RUNNER_TEMP/trial-rollback"

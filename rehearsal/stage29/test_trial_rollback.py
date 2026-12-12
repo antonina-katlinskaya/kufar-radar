@@ -3,13 +3,15 @@ def main():
     import contextlib,json,sys,tempfile,uuid
     import pysqlite3 as sqlite3
     from rehearsal.stage28.cutover_rehearsal import dbopen
-    from rehearsal.stage28.overlay_runtime import LocalDB,ROLES
+    from rehearsal.stage28.overlay_runtime import LocalDB,ROLES,APPEND,ident,tomb,values_sql
     from rehearsal.stage29.prepare_inactive_roles import prepare
     from rehearsal.stage29.runtime_entry import ORIGINAL,Runtime,schema_metadata
     from rehearsal.stage29.baseline_freeze import install,freeze,verify
     from rehearsal.stage29.finalize_inactive_roles import finalize
     from rehearsal.stage29.trial_rollback import plan,reconcile,unseal_local
     from rehearsal.stage27.verify import database_fingerprint
+    from rehearsal.stage28.overlay_proof import ordered,compare_rows,key_for
+    from rehearsal.stage28.cutover_rehearsal import sequence_map
     class AtomicLocalDB(LocalDB):
         def batch(self,stmts):
             self.c.execute('BEGIN IMMEDIATE')
@@ -53,4 +55,40 @@ def main():
         assert base.c.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
         assert rt.gate.state()==({"mode":"overlay","epoch":1,"closed":1},[])
         print("STAGE29_TRIAL_ROLLBACK "+json.dumps({**report,"interruption_recovered":True,"repeat_mutations":0,"new_history_preserved":True,"original_tables":17,"gate_still_closed":True,"production_writes":0,"remote_rollback_verified":False}),flush=True)
+        # Also replay the actual 4,712 changes between two retained
+        # snapshots, not just the two synthetic mutations above. Fresh
+        # isolated baseline and empty deltas; production is inaccessible.
+        other=stack.enter_context(contextlib.closing(dbopen(sys.argv[2],True)))
+        actual={r:AtomicLocalDB(stack.enter_context(contextlib.closing(sqlite3.connect(":memory:")))) for r in ("baseline",*ROLES)}
+        target=actual["baseline"];original.backup(target.c)
+        before_pages=target.c.execute("PRAGMA page_count").fetchone()[0]
+        page_size=target.c.execute("PRAGMA page_size").fetchone()[0]
+        prepare(actual);install(target,ORIGINAL);freeze(target,ORIGINAL,"rollback-actual-fixture","2026-12-12T12:00:00Z")
+        cfg2=finalize(actual,bindings,"rollback-actual-fixture",apply=True)["config"]
+        live=Runtime(cfg2,actual)
+        live.gate.switch(0,"overlay",roles_verified=True,backup_verified=True,quota_verified=True,all_writers_routed=True)
+        live.gate.close(1)
+        total=0
+        for name in sorted(ORIGINAL):
+            m=meta[name];d=actual[m["role"]];pk=m["pk"];cols=m["cols"]
+            idx=[cols.index(k) for k in pk]
+            triggers=d.query("SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND tbl_name=?",[name])
+            stmts=[("DROP TRIGGER "+ident(r["name"]),[]) for r in triggers]
+            for change,row in compare_rows(ordered(original,name,pk),ordered(other,name,pk),idx):
+                if change=="delete":
+                    assert name not in APPEND
+                    stmts.append((values_sql(tomb(name),pk),list(key_for(row,idx))))
+                else:stmts.append((values_sql(name,cols),list(row)))
+                total+=1
+            if m["seq"] is not None:stmts.append(("UPDATE sqlite_sequence SET seq=? WHERE name=?",[sequence_map(other)[name],name]))
+            stmts.extend((r["sql"],[]) for r in triggers)
+            if stmts:d.batch(stmts)
+        assert total==4712
+        plan2=plan(actual,cfg2,meta)
+        size=sum(len(json.dumps(p,ensure_ascii=False).encode()) for p in plan2.values())
+        report2=reconcile(actual,cfg2,meta,plan2)
+        assert unseal_local(actual,cfg2,meta,plan2)["source_unsealed"]
+        assert database_fingerprint(target.c)==database_fingerprint(other)
+        growth=(target.c.execute("PRAGMA page_count").fetchone()[0]-before_pages)*page_size
+        print("STAGE29_TRIAL_ACTUAL_DIFF "+json.dumps({"historical_delta_rows":total,"serialized_delta_bytes":size,"local_file_growth_bytes":growth,"full_original_fingerprint_matched":True,"batches":report2["batches"],"mutations":report2["mutations"],"production_writes":0}),flush=True)
 if __name__=="__main__":main()
