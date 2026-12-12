@@ -1,0 +1,19 @@
+name: Stage 29 schedule relay isolated test
+on:
+  push:
+    branches: [rehearsal/stage29-readiness]
+    paths: ['rehearsal/stage29/schedule_relay.mjs','rehearsal/stage29/schedule_relay.test.mjs','.github/workflows/stage29-relay-test.yml']
+permissions:
+  contents: read
+jobs:
+  relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: node rehearsal/stage29/schedule_relay.test.mjs
