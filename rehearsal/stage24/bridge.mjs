@@ -79,26 +79,33 @@ function enqueue(db,r,version){
 async function drain(env){
  const db=env.ADS_DB;
  const pending=(await db.prepare("SELECT ad_id,version,payload FROM pending_proposals ORDER BY version,ad_id LIMIT 100").all()).results;
+ let processed=0;
  for(const p of pending){
   await propose(env.BIR_DB,env.BRIDGE_DB,JSON.parse(p.payload),p.version);
   await db.prepare("DELETE FROM pending_proposals WHERE ad_id=? AND version=?").bind(p.ad_id,p.version).run();
+  processed++;
  }
+ return {processed,limitReached:pending.length===100};
 }
 // Retry once per full scheduled scan; failure must not block gathering new history.
 async function tryDrain(env){
- try { await drain(env); return {ok:true}; }
+ try { return {ok:true,...await drain(env)}; }
  catch(e){ return {ok:false,error:String(e)}; }
 }
 async function ensureSchema(db) {
  await db.prepare("CREATE TABLE IF NOT EXISTS kufar_bridge_seen_state(profile_id TEXT PRIMARY KEY,seen_ids_json TEXT NOT NULL,pending_missing_json TEXT NOT NULL)").run();
+ await db.prepare("CREATE TABLE IF NOT EXISTS proposal_applied_versions(ad_id TEXT PRIMARY KEY,version TEXT NOT NULL)").run();
 }
 function event(db,id,now,scanId,type,field=null,oldValue=null,newValue=null) {return db.prepare('INSERT INTO kufar_bridge_events(ad_id,observed_at,event_type,field,old_value,new_value,scan_id) VALUES(?,?,?,?,?,?,?)').bind(id,now,type,field,oldValue,newValue,scanId);}
 const addressTokens=s=>String(s||'').toLowerCase().replaceAll('ё','е').match(/[а-яa-z0-9]+/g)?.filter(x=>!['минск','ул','улица','дом','д','площадь','пл','проспект','пр'].includes(x))||[];
 function addressMatch(a,b) {const aa=addressTokens(a),bb=addressTokens(b),nums=new Set(aa.filter(x=>/\d/.test(x)));return !!(nums.size && bb.some(x=>nums.has(x)) && aa.some(x=>bb.includes(x)&&!/\d/.test(x)));}
 async function propose(bir,db,r,now) {
- if(r.area==null||r.rooms==null||r.floor==null)return;
+ // Keep the high-water mark independent of computed_at: the existing D1
+ // trigger deliberately ignores updates with identical matching fields.
+ const mark=db.prepare('INSERT INTO proposal_applied_versions(ad_id,version) VALUES(?,?) ON CONFLICT(ad_id) DO UPDATE SET version=excluded.version WHERE excluded.version>proposal_applied_versions.version').bind(r.id,now);
+ if(r.area==null||r.rooms==null||r.floor==null){await mark.run();return;}
  const raw=JSON.parse(r.raw_json);
- if(String(raw.category)==='1050'||String(param(raw.ad_parameters,'category'))==='1050')return;
+ if(String(raw.category)==='1050'||String(param(raw.ad_parameters,'category'))==='1050'){await mark.run();return;}
  const query=await bir.prepare("SELECT id,house,CAST(json_extract(detail_json,'$.obschPloschad') AS REAL) AS area FROM bir_objects WHERE present=1 AND json_extract(detail_json,'$.comnat')=? AND json_extract(detail_json,'$.etaj')=? AND CAST(json_extract(detail_json,'$.obschPloschad') AS REAL) BETWEEN ? AND ?").bind(r.rooms,r.floor,r.area-0.11,r.area+0.11).all();
  const candidates=query.results.filter(x=>Number(x.area)===r.area || Math.round((Number(x.area)+1e-9)*10)/10===r.area);
  const addressed=candidates.filter(x=>addressMatch(r.address,HOUSE_ADDRESS[x.house]));
@@ -107,8 +114,9 @@ async function propose(bir,db,r,now) {
  else if(addressed.length>1)level='AMBIGUOUS_ADDRESS';
  else if(candidates.length===1){level='UNIQUE_NO_ADDRESS';selected=candidates[0];}
  else if(candidates.length>1)level='AMBIGUOUS';
- await db.prepare('INSERT INTO kufar_match_proposals(ad_id,proposed_bir_id,level,candidate_count,address_count,area,rooms,floor,address,computed_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(ad_id) DO UPDATE SET proposed_bir_id=excluded.proposed_bir_id,level=excluded.level,candidate_count=excluded.candidate_count,address_count=excluded.address_count,area=excluded.area,rooms=excluded.rooms,floor=excluded.floor,address=excluded.address,computed_at=excluded.computed_at WHERE excluded.computed_at>kufar_match_proposals.computed_at')
- .bind(r.id,selected?.id||null,level,candidates.length,addressed.length,r.area,r.rooms,r.floor,r.address||null,now).run();
+ const write=db.prepare('INSERT INTO kufar_match_proposals(ad_id,proposed_bir_id,level,candidate_count,address_count,area,rooms,floor,address,computed_at) SELECT ?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM proposal_applied_versions WHERE ad_id=? AND version>=?) ON CONFLICT(ad_id) DO UPDATE SET proposed_bir_id=excluded.proposed_bir_id,level=excluded.level,candidate_count=excluded.candidate_count,address_count=excluded.address_count,area=excluded.area,rooms=excluded.rooms,floor=excluded.floor,address=excluded.address,computed_at=excluded.computed_at WHERE excluded.computed_at>kufar_match_proposals.computed_at')
+ .bind(r.id,selected?.id||null,level,candidates.length,addressed.length,r.area,r.rooms,r.floor,r.address||null,now,r.id,now);
+ await db.batch([write,mark]);
 }
 async function scanProfile(env,profile) {
  const db=env.BRIDGE_DB,adsDb=env.ADS_DB,now=new Date().toISOString(),scanId=crypto.randomUUID();
@@ -218,4 +226,4 @@ export async function scan(env,group=null,priorityProfiles=[]) {
 export default {async fetch(request,env){const u=new URL(request.url),path=u.pathname;if(path==='/health')return Response.json({ok:true,service:'kufar-bir-bridge',profileCoverage:'v7-census-plus-market'});if(path!=='/scan'||request.method!=='POST')return new Response('Not found',{status:404});if(!env.BRIDGE_SCAN_TOKEN||request.headers.get('authorization')!==`Bearer ${env.BRIDGE_SCAN_TOKEN}`)return new Response('Unauthorized',{status:401});try{const g=u.searchParams.get('group');return Response.json(await scan(env,g==='0'||g==='1'?Number(g):null));}catch(e){return Response.json({ok:false,error:String(e)},{status:503});}},async scheduled(_event,env,ctx){ctx.waitUntil(scan(env));}};
 
 
-export {scanProfile,scanMarket,drain,batches,tryDrain};
+export {scanProfile,scanMarket,drain,batches,tryDrain,propose};
