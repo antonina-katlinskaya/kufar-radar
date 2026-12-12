@@ -103,7 +103,7 @@ def main(*, owner_db, ads_db, bir_db, bridge_db, shared_db, telegram_factory, cl
     run_started = clock.astimezone(timezone.utc).isoformat()
     state_rows = shared_db.query("SELECT value FROM service_state WHERE key='price_alerts_last_checked' LIMIT 1")
     since = state_rows[0]['value'] if state_rows else '1970-01-01T00:00:00+00:00'
-    rows = read_changed_matches(ads_db, bir_db, bridge_db, since, run_started)
+    rows, deferred = read_changed_matches(ads_db, bir_db, bridge_db, since, run_started, with_deferred=True)
     queued = 0
     for row in rows:
         k, b = whole(row['kufar_eur']), whole(row['bir_quick_eur'])
@@ -143,12 +143,17 @@ def main(*, owner_db, ads_db, bir_db, bridge_db, shared_db, telegram_factory, cl
         sent += 1
     if quiet_hours:
         print('TELEGRAM_QUIET_HOURS: price alerts retained until 08:00 Minsk')
-    shared_db.execute(
-        "INSERT INTO service_state(key,value,updated_at) VALUES(?,?,?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
-        ['price_alerts_last_checked', run_started, run_started],
-    )
+    # Keep the last successful detection watermark if matching is incomplete.
+    # Otherwise the event behind a deferred job could fall outside the next scan.
+    outstanding = ads_db.query("SELECT ad_id FROM pending_proposals ORDER BY version,ad_id LIMIT 1")
+    held = bool(deferred or outstanding)
+    if not held:
+        shared_db.execute(
+            "INSERT INTO service_state(key,value,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+            ['price_alerts_last_checked', run_started, run_started],
+        )
     print(f'Checked {len(rows)} changed matches; queued {queued}; sent {sent}; pending {max(0,len(pending)-sent)}')
 
-    return {'checked':len(rows),'queued':queued,'sent':sent,'quiet_hours':quiet_hours}
+    return {'checked':len(rows),'queued':queued,'sent':sent,'quiet_hours':quiet_hours,'deferred':len(deferred),'watermark_held':held}
 
