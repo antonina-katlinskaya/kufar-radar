@@ -30,10 +30,9 @@ def account_usage(account,token):
     import re
     if not re.fullmatch(r"[a-f0-9]{32}",account) or not token:raise ValueError("Invalid credentials")
     day=datetime.now(timezone.utc).date().isoformat()
-    query="""query($a:string,$d:Date){viewer{accounts(filter:{accountTag:$a}){d1AnalyticsAdaptiveGroups(limit:100,filter:{date_geq:$d,date_leq:$d},orderBy:[date_ASC]){dimensions{date databaseId}sum{rowsRead rowsWritten}}}}}"""
-    # GraphQL scalar names are case-sensitive; use the documented String type.
-    query=query.replace("$a:string","$a:String")
-    req=urllib.request.Request("https://api.cloudflare.com/client/v4/graphql",data=json.dumps({"query":query,"variables":{"a":account,"d":day}}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+    # Both values are strictly validated/generated locally.
+    query='query { viewer { accounts(filter:{accountTag:"'+account+'"}) { d1AnalyticsAdaptiveGroups(limit:100,filter:{date_geq:"'+day+'",date_leq:"'+day+'"},orderBy:[date_ASC]) { dimensions { date databaseId } sum { rowsRead rowsWritten } } } } }'
+    req=urllib.request.Request("https://api.cloudflare.com/client/v4/graphql",data=json.dumps({"query":query}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
     with urllib.request.urlopen(req,timeout=30) as f:obj=json.load(f)
     if obj.get("errors"):raise RuntimeError("Account D1 quota analytics unavailable")
     accounts=obj["data"]["viewer"]["accounts"]
