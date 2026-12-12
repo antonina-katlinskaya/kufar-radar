@@ -9,6 +9,7 @@ def main():
     from rehearsal.stage29.d1_cutover_gate import RemoteGate
     from rehearsal.stage29.runtime_entry import Runtime,ORIGINAL,schema_metadata,SCOPED_GATE_DDL,new_run_id
     from rehearsal.stage29.remote_rpc import serve
+    from rehearsal.stage29.tick_ledger import DDL as TICK_DDL
     from rehearsal.stage27.verify import database_fingerprint
     assert not os.getenv("CF_D1_API_TOKEN") and not os.getenv("CF_ACCOUNT_ID")
     command,folder,*args=sys.argv[1:];root=Path(folder)
@@ -26,7 +27,7 @@ def main():
                 db.batch([("CREATE TABLE overlay_identity(id INTEGER PRIMARY KEY CHECK(id=1),role TEXT NOT NULL,cut_id TEXT NOT NULL,schema_digest TEXT NOT NULL)",[]),("INSERT INTO overlay_identity VALUES(1,?,?,?)",[role,cfg["cut_id"],fp])])
                 clients[role]=db;over[role]=Overlay(client,db,meta,role)
             seed(a,b,over,meta)
-            gate=RemoteGate(clients["shared"]);gate.initialize();clients["shared"].execute(SCOPED_GATE_DDL)
+            gate=RemoteGate(clients["shared"]);gate.initialize();clients["shared"].execute(SCOPED_GATE_DDL);clients["shared"].execute(TICK_DDL)
             gate.close(0);gate.switch(0,"overlay",roles_verified=True,backup_verified=True,quota_verified=True,all_writers_routed=True)
             rt=Runtime(cfg,clients);rt.acquire(new_run_id("bir"))
             other=Runtime(cfg,clients)
