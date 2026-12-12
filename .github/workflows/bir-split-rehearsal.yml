@@ -759,3 +759,27 @@ jobs:
                   a.close();b.close()
           print(json.dumps({"experiment23":True,"scenarios":results,"model_only":True,"production_writes":0}))
           PY
+
+      - name: Stage 24 integrated bridge smoke and recovery
+        run: |
+          node --check rehearsal/stage24/bridge.mjs
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {batches,drain} from './rehearsal/stage24/bridge.mjs';
+          const pending=new Map(),target=new Map(),sizes=[];
+          const ads={async batch(stmts){sizes.push(stmts.length);for(const s of stmts)pending.set(s.id,s);},prepare(sql){return {bind(...args){this.args=args;return this;},async all(){assert.match(sql,/FROM pending_proposals/);return {results:[...pending.values()]};},async run(){assert.match(sql,/DELETE FROM pending_proposals/);if(pending.get(this.args[0])?.version===this.args[1])pending.delete(this.args[0]);}}}};
+          let fail=true;
+          const bir={prepare(sql){assert.match(sql,/FROM bir_objects/);return {bind(){return this;},async all(){return {results:[{id:'b1',house:'Дом 4.2',area:40}]};}}}};
+          const bridge={prepare(sql){assert.match(sql,/INSERT INTO kufar_match_proposals/);return {bind(...args){this.args=args;return this;},async run(){if(fail)throw Error('injected target failure');target.set(this.args[0],this.args);}}}};
+          const groups=Array.from({length:20},(_,i)=>[{id:String(i),ad_id:String(i),version:'2026-12-12T00:00:00Z',payload:JSON.stringify({id:String(i),area:40,rooms:1,floor:2,address:'Николы Теслы ул, 33, Минск',raw_json:'{}'})}]);
+          await batches(ads,groups);
+          const env={ADS_DB:ads,BIR_DB:bir,BRIDGE_DB:bridge};
+          await assert.rejects(()=>drain(env),/injected target failure/);
+          assert.equal(pending.size,20);
+          fail=false;await drain(env);await drain(env);
+          assert.equal(pending.size,0);assert.equal(target.size,20);
+          assert.ok([...target.values()].every(x=>x[1]==='b1'&&x[2]==='ADDRESS_UNIQUE'));
+          sizes.length=0;await batches(ads,Array.from({length:20},()=>Array.from({length:3},()=>({id:'dummy'}))));
+          assert.deepEqual(sizes,[33,27]);
+          console.log(JSON.stringify({stage24_smoke:true,recovered:20,batch_sizes:sizes,adapter_only:true,full_scan_verified:false,production_writes:0}));
+          JS
