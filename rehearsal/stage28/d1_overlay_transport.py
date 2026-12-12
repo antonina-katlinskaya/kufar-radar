@@ -11,7 +11,7 @@ class D1Rest:
         if not re.fullmatch(r"[a-f0-9]{32}",account) or not token:raise ValueError("Invalid explicit credentials")
         self.url=f"https://api.cloudflare.com/client/v4/accounts/{account}/d1/database/{db_id}"
         self.headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"}
-        self.readonly=readonly;self.metrics=collections.Counter()
+        self.readonly=readonly;self.metrics=collections.Counter();self.uncertain_write=False
         info=self._req("",None)
         if info["uuid"]!=db_id or info["name"]!=expected_name:raise ValueError("Unexpected physical database")
     def _req(self,suffix,body):
@@ -33,8 +33,15 @@ class D1Rest:
             if self.readonly and not re.match(r"^\s*(SELECT|EXPLAIN QUERY PLAN SELECT)\b",s,re.I):raise ValueError("Baseline writes forbidden")
         payload={"sql":stmts[0][0],"params":stmts[0][1]} if len(stmts)==1 else {"batch":[{"sql":s,"params":p} for s,p in stmts]}
         self.metrics["http_requests"]+=1
-        rows=self._req("/query",payload)
-        if len(rows)!=len(stmts) or any(x.get("success") is False for x in rows):raise RuntimeError("D1 batch failure")
+        mutating=any(not re.match(r"^\s*(SELECT|EXPLAIN QUERY PLAN SELECT)\b",s,re.I) for s,p in stmts)
+        try:
+            rows=self._req("/query",payload)
+            if len(rows)!=len(stmts) or any(x.get("success") is False for x in rows):raise RuntimeError("D1 batch failure")
+        except Exception:
+            # Even an error response can be ambiguous at the network boundary.
+            # Do not let a process report a clean cutover release afterward.
+            if mutating:self.uncertain_write=True
+            raise
         for x in rows:
             m=x.get("meta",{})
             self.metrics["rows_read"]+=m.get("rows_read",0)
