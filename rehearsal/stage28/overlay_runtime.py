@@ -1,0 +1,238 @@
+"""Sparse D1 overlay candidate. No default connection or production IDs.
+
+The immutable baseline is queried independently. Only changed rows and
+explicit deletions are stored in the new databases. SQL is restricted to the
+known collector/snapshot/notification shapes. A per-role revision protects
+copy-on-write transactions against concurrent writers.
+"""
+import contextlib, re, json, sqlite3, collections
+from rehearsal.stage28.cutover_rehearsal import groups_for,ddl_for,colinfo,sequence_map
+from rehearsal.stage24.schema_additions import ADDITIONS
+
+ROLES=("bir","ads","bridge","shared")
+APPEND={"bir_events","bir_scans","kufar_bridge_events","kufar_import_scans","bir_excluded"}
+IDENT=re.compile(r"^[A-Za-z_][A-Za-z_0-9]*$")
+def ident(s):
+    if not IDENT.fullmatch(s):raise ValueError("Invalid identifier")
+    return '"'+s+'"'
+def tomb(t):return "overlay_deleted_"+t
+def chunks(a,n=75):
+    a=list(a)
+    for i in range(0,len(a),n):yield a[i:i+n]
+def values_sql(t,cols,replace=False):
+    return ("INSERT OR REPLACE" if replace else "INSERT")+" INTO "+ident(t)+"("+",".join(map(ident,cols))+") VALUES("+",".join("?" for _ in cols)+")"
+def upsert_sql(t,cols,pk):
+    other=[c for c in cols if c not in pk]
+    return values_sql(t,cols)+" ON CONFLICT("+",".join(map(ident,pk))+") "+("DO UPDATE SET "+",".join(ident(c)+"=excluded."+ident(c) for c in other) if other else "DO NOTHING")
+class LocalDB:
+    def __init__(self,c):self.c=c;self.reads=0;self.writes=0;self.queries=0
+    def query(self,s,p=None):
+        self.queries+=1
+        cur=self.c.execute(s,p or []);names=[x[0] for x in cur.description]
+        a=[dict(zip(names,r)) for r in cur]
+        self.reads+=len(a);return a
+    def batch(self,stmts):
+        self.queries+=1
+        old=self.c.total_changes
+        with self.c:
+            for s,p in stmts:self.c.execute(s,p)
+        self.writes+=self.c.total_changes-old
+    def execute(self,s,p=None):return self.batch([(s,p or [])])
+def metadata(source):
+    groups=groups_for(source);meta={}
+    for role,ts in groups.items():
+        for t in ts:
+            cols,pk=colinfo(source,t)
+            info={r[1]:r[2] for r in source.execute("PRAGMA table_info("+ident(t)+")")}
+            meta[t]={"role":role,"cols":cols,"pk":pk,"types":info,"ddl":ddl_for(source,"table",t)[0],"indexes":ddl_for(source,"index",t),"triggers":ddl_for(source,"trigger",t),"base":True,"seq":sequence_map(source).get(t)}
+    # Additional tables are delta-only; no historical rows to consult.
+    with contextlib.closing(sqlite3.connect(":memory:")) as d:
+        for role,ddls in ADDITIONS.items():
+            for sql in ddls:
+                if sql.startswith("CREATE TABLE"):
+                    d.execute(sql)
+                    t=re.search(r"EXISTS (\w+)",sql)[1]
+                    if t in meta:continue
+                    cols,pk=colinfo(d,t)
+                    meta[t]={"role":role,"cols":cols,"pk":pk,"types":{r[1]:r[2] for r in d.execute("PRAGMA table_info("+ident(t)+")")},"ddl":ddl_for(d,"table",t)[0],"indexes":[],"triggers":[],"base":False,"seq":None}
+    for role,ddls in ADDITIONS.items():
+        for sql in ddls:
+            if sql.startswith("CREATE INDEX"):
+                t=re.search(r"\bON (\w+)",sql)[1];meta[t]["indexes"].append(sql)
+    return meta
+def initialize(db,meta,role):
+    # This is a new EMPTY delta database. Never run on an existing baseline.
+    if db.query("SELECT name FROM sqlite_schema WHERE type='table'"):raise ValueError("Delta target must be empty")
+    stmts=[]
+    for t,m in meta.items():
+        if m["role"]!=role:continue
+        stmts.append((m["ddl"],[]))
+        stmts.extend((s,[]) for s in m["indexes"])
+        if m["base"] and t not in APPEND:
+            cols=m["pk"]
+            stmts.append(("CREATE TABLE "+ident(tomb(t))+"("+",".join(ident(k)+" "+m["types"][k]+" NOT NULL" for k in cols)+", PRIMARY KEY("+",".join(map(ident,cols))+")) WITHOUT ROWID",[]))
+        if m["seq"] is not None:
+            stmts.append(("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)",[t,m["seq"]]))
+    stmts.extend([("CREATE TABLE overlay_revision(id INTEGER PRIMARY KEY CHECK(id=1),rev INTEGER NOT NULL,expected INTEGER NOT NULL)",[]),
+                  ("INSERT INTO overlay_revision VALUES(1,0,0)",[]),
+                  ("CREATE TRIGGER overlay_revision_guard BEFORE UPDATE ON overlay_revision WHEN NEW.expected<>OLD.rev OR NEW.rev<>OLD.rev+1 BEGIN SELECT RAISE(ABORT,'overlay revision conflict'); END",[])])
+    for part in chunks(stmts,30):db.batch(part)
+
+class Overlay:
+    def __init__(self,base,delta,meta,role):
+        self.base=base;self.delta=delta;self.meta={k:v for k,v in meta.items() if v["role"]==role};self.role=role
+        self.metrics=collections.Counter()
+    def rev(self):return self.delta.query("SELECT rev FROM overlay_revision WHERE id=1")[0]["rev"]
+    def key(self,t,row):return tuple(row[k] for k in self.meta[t]["pk"])
+    def fetch_keys(self,db,t,keys,fields="*"):
+        pk=self.meta[t]["pk"];out=[]
+        for part in chunks(sorted(set(keys)),max(1,75//len(pk))):
+            cond=" OR ".join("("+ " AND ".join(ident(k)+"=?" for k in pk)+")" for _ in part)
+            # Single key IN is significantly cheaper than OR expansion.
+            if len(pk)==1:cond=ident(pk[0])+" IN ("+",".join("?" for _ in part)+")"
+            out+=db.query("SELECT "+fields+" FROM "+ident(t)+" WHERE "+cond,[x for k in part for x in k])
+        return out
+    def merged(self,t,where="",params=(),tail=""):
+        m=self.meta[t];query="SELECT * FROM "+ident(t)+where+tail
+        if not m["base"]:return self.delta.query(query,list(params))
+        a=self.base.query(query,list(params));b=self.delta.query(query,list(params))
+        if t in APPEND:return a+b
+        keys=[self.key(t,r) for r in a]
+        fields=",".join(map(ident,m["pk"]))
+        changed=self.fetch_keys(self.delta,t,keys,fields)
+        # Tombstone tables share the base primary key, use explicit queries.
+        dead=[]
+        for part in chunks(keys,max(1,75//len(m["pk"]))):
+            cond=" OR ".join("("+" AND ".join(ident(k)+"=?" for k in m["pk"])+")" for _ in part)
+            if len(m["pk"])==1:cond=ident(m["pk"][0])+" IN ("+",".join("?" for _ in part)+")"
+            dead+=self.delta.query("SELECT "+fields+" FROM "+ident(tomb(t))+" WHERE "+cond,[x for k in part for x in k])
+        blocked={self.key(t,r) for r in changed+dead}
+        out=[r for r in a if self.key(t,r) not in blocked]+b
+        if len(out)!=len({self.key(t,r) for r in out}):raise RuntimeError("Duplicate merged key")
+        return out
+    def read_keys(self,t,keys):
+        m=self.meta[t];pk=m["pk"]
+        if not keys:return []
+        out=[]
+        for part in chunks(sorted(set(keys)),75//len(pk)):
+            cond=" OR ".join("("+" AND ".join(ident(k)+"=?" for k in pk)+")" for _ in part)
+            if len(pk)==1:cond=ident(pk[0])+" IN ("+",".join("?" for _ in part)+")"
+            out+=self.merged(t," WHERE "+cond,[x for k in part for x in k])
+        return out
+    def stage(self,tables,rows,*,triggers=False):
+        c=sqlite3.connect(":memory:");c.row_factory=sqlite3.Row
+        for t in tables:
+            m=self.meta[t];c.execute(m["ddl"])
+            records=rows.get(t,[])
+            if records:c.executemany(values_sql(t,m["cols"]),[tuple(r[k] for k in m["cols"]) for r in records])
+            for ddl in m["indexes"]:c.execute(ddl)
+            if m["seq"] is not None:
+                seq=self.delta.query("SELECT seq FROM sqlite_sequence WHERE name=?",[t])[0]["seq"]
+                c.execute("DELETE FROM sqlite_sequence WHERE name=?",(t,));c.execute("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)",(t,seq))
+            if triggers:
+                for ddl in m["triggers"]:c.execute(ddl)
+        c.commit();return c
+    def _query(self,sql,params):
+        if not re.match(r"^\s*SELECT\b",sql,re.I) or ";" in sql:raise ValueError("Unsupported read")
+        # Only known census join. Everything else is a single-table statement.
+        if re.search(r"\bJOIN\b",sql,re.I):
+            expected="SELECT p.profile_id,s.last_success_at FROM kufar_profiles p LEFT JOIN kufar_bridge_state s ON s.profile_id=p.profile_id WHERE p.enabled=1 AND p.source='v7_census' ORDER BY p.profile_id"
+            if sql!=expected:raise ValueError("Unsupported join")
+            tables=["kufar_profiles","kufar_bridge_state"]
+            data={tables[0]:self.merged(tables[0]," WHERE enabled=1 AND source='v7_census'"),tables[1]:self.merged(tables[1])}
+        else:
+            match=re.search(r"\bFROM\s+(\w+)(?:\s+INDEXED BY\s+\w+)?(.*)$",sql,re.I|re.S)
+            if not match or match[1] not in self.meta:raise ValueError("Unsupported table or role")
+            t,rest=match[1],match[2].strip();tables=[t]
+            # Do not push LIMIT into mutable tables: an override can suppress
+            # the newest baseline row. Append-only logs safely take top N.
+            tail=""
+            suffix=re.search(r"\bORDER BY\b|\bLIMIT\b|\bGROUP BY\b",rest,re.I)
+            cond=rest[:suffix.start()].strip() if suffix else rest
+            if cond and not cond.upper().startswith("WHERE "):raise ValueError("Unsupported SELECT suffix")
+            if t in APPEND and suffix and re.match(r"ORDER BY \w+ DESC LIMIT 1$",rest[suffix.start():],re.I):
+                tail=" "+rest[suffix.start():]
+            # The actual consumers never bind projection placeholders except
+            # the Bir freshness aggregate; those belong to the local SQL.
+            before=sql[:match.start()].count("?")
+            n=cond.count("?")
+            data={t:self.merged(t," "+cond if cond else "",params[before:before+n],tail)}
+        with contextlib.closing(self.stage(tables,data)) as c:return [dict(r) for r in c.execute(sql,params)]
+    def query(self,sql,params=None):
+        for _ in range(3):
+            rev=self.rev();out=self._query(sql,list(params or []))
+            if self.rev()==rev:return out
+        raise RuntimeError("Concurrent overlay changes; retry read")
+    def _write_keys(self,sql,p):
+        # Extract exact affected PK for the known SQL shapes. Unknown writes
+        # fail closed instead of silently scanning or modifying the baseline.
+        insert=re.match(r"INSERT(?: OR (?:IGNORE|REPLACE))? INTO (\w+)\(([^)]+)\)\s*(VALUES\(|SELECT\s+)",sql,re.I)
+        if insert:
+            t=insert[1];m=self.meta[t];cols=insert[2].split(",")
+            if t in APPEND and (m["seq"] is not None or t!="bir_excluded"):return t,[]
+            if len(m["pk"])!=1:raise ValueError("Unsupported composite insert")
+            pk=m["pk"][0]
+            if pk not in cols and m["seq"] is not None:return t,[]
+            i=cols.index(pk)
+            expr=sql[insert.end():].split(")",1)[0] if insert[3].upper().startswith("VALUES") else sql[insert.end():].split(" WHERE ",1)[0]
+            vals=expr.split(",");v=vals[i].strip()
+            if v=="?":return t,[(p[sum(x.strip()=="?" for x in vals[:i])],)]
+            if re.fullmatch(r"'[^']*'",v):return t,[(v[1:-1],)]
+            raise ValueError("Unsupported insert key")
+        update=re.match(r"(?:UPDATE|DELETE FROM)\s+(\w+)\b",sql,re.I)
+        if update:
+            t=update[1];m=self.meta[t]
+            if len(m["pk"])!=1:raise ValueError("Unsupported composite mutation")
+            pk=m["pk"][0]
+            where=re.search(r"\bWHERE\s+"+pk+r"\s*=\s*(\?|'[^']*')",sql,re.I)
+            if not where:raise ValueError("Mutation requires explicit key")
+            v=where[1]
+            return t,[(p[sql[:where.start(1)].count("?")],)] if v=="?" else [(v[1:-1],)]
+        raise ValueError("Unknown mutation")
+    def batch(self,stmts):
+        # DDL statements emitted by old collectors are no-ops only if already
+        # initialized. Nothing else is accepted here.
+        stmts=[(s,list(p or [])) for s,p in stmts if not re.match(r"CREATE (?:TABLE|INDEX) IF NOT EXISTS (?:pending_proposals|pending_proposals_version_ad|proposal_applied_versions|kufar_bridge_seen_state)\b",s)]
+        if not stmts:return []
+        rev=self.rev();keys=collections.defaultdict(set)
+        for sql,p in stmts:
+            t,k=self._write_keys(sql,p);keys[t].update(k)
+            if "FROM proposal_applied_versions" in sql:
+                keys["proposal_applied_versions"].update(k)
+        before={t:self.read_keys(t,k) for t,k in keys.items()}
+        with contextlib.closing(self.stage(keys,before,triggers=True)) as c:
+            with c:
+                for sql,p in stmts:c.execute(sql,p)
+            physical=[("UPDATE overlay_revision SET rev=?,expected=? WHERE id=1",[rev+1,rev])]
+            logical=0
+            for t,old in before.items():
+                m=self.meta[t]
+                a={self.key(t,r):r for r in old};b={self.key(t,r):dict(r) for r in c.execute("SELECT * FROM "+ident(t))}
+                for k,r in b.items():
+                    if a.get(k)==r:continue
+                    logical+=1
+                    if m["base"] and t not in APPEND:
+                        # Only delete tombstone if one exists, not on every update.
+                        pk=m["pk"];cond=" AND ".join(ident(x)+"=?" for x in pk)
+                        if self.delta.query("SELECT 1 FROM "+ident(tomb(t))+" WHERE "+cond,list(k)):
+                            physical.append(("DELETE FROM "+ident(tomb(t))+" WHERE "+cond,list(k)))
+                    physical.append((upsert_sql(t,m["cols"],m["pk"]),[r[x] for x in m["cols"]]))
+                for k in a.keys()-b.keys():
+                    logical+=1
+                    cond=" AND ".join(ident(x)+"=?" for x in m["pk"])
+                    physical.append(("DELETE FROM "+ident(t)+" WHERE "+cond,list(k)))
+                    if m["base"] and t not in APPEND:physical.append((values_sql(tomb(t),m["pk"],True),list(k)))
+                # Explicit AUTOINCREMENT values in the physical INSERT update
+                # sqlite_sequence automatically. Sequence gaps from ignored
+                # inserts are retained as well.
+                if m["seq"] is not None:
+                    seq=c.execute("SELECT seq FROM sqlite_sequence WHERE name=?",(t,)).fetchone()[0]
+                    oldseq=self.delta.query("SELECT seq FROM sqlite_sequence WHERE name=?",[t])[0]["seq"]
+                    if seq!=oldseq and not any(r[m["pk"][0]]==seq for r in b.values()):physical.append(("UPDATE sqlite_sequence SET seq=? WHERE name=?",[seq,t]))
+            if len(physical)>100:raise RuntimeError("Overlay atomic batch exceeds safe statement bound")
+            if self.rev()!=rev:raise RuntimeError("Concurrent overlay changes; retry write")
+            if logical or len(physical)>1:self.delta.batch(physical)
+            self.metrics["logical_mutations"]+=logical;self.metrics["physical_statements"]+=len(physical) if logical or len(physical)>1 else 0
+            self.metrics["batches"]+=1
+        return []
+    def execute(self,sql,params=None):return self.batch([(sql,params or [])])
