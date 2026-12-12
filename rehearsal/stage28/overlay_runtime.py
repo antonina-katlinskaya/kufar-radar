@@ -82,6 +82,38 @@ class Overlay:
     def __init__(self,base,delta,meta,role):
         self.base=base;self.delta=delta;self.meta={k:v for k,v in meta.items() if v["role"]==role};self.role=role
         self.metrics=collections.Counter()
+        self.reset_read_cache()
+    def reset_read_cache(self):
+        self._cache_rev=None
+        self._cache={}
+        self._tombs={}
+        self._cache_bytes=0
+    def cache_at(self,rev):
+        if self._cache_rev!=rev:
+            self.reset_read_cache()
+            self._cache_rev=rev
+    def remember(self,t,k,row):
+        if t in APPEND or not self.meta[t]["base"]:return
+        key=(t,k)
+        if key in self._cache:return
+        size=len(json.dumps(row,ensure_ascii=False,default=str).encode()) if row is not None else 32
+        if len(self._cache)<4096 and self._cache_bytes+size<=32_000_000:
+            self._cache[key]=row
+            self._cache_bytes+=size
+    def deleted_keys(self,t,keys):
+        if not keys:return set()
+        pk=self.meta[t]["pk"];fields=",".join(map(ident,pk))
+        if t not in self._tombs:
+            small=self.delta.query("SELECT "+fields+" FROM "+ident(tomb(t))+" LIMIT 513")
+            self._tombs[t]={self.key(t,r) for r in small} if len(small)<=512 else None
+        known=self._tombs[t]
+        if known is not None:return set(keys)&known
+        dead=[]
+        for part in chunks(sorted(set(keys)),max(1,75//len(pk))):
+            cond=" OR ".join("("+" AND ".join(ident(k)+"=?" for k in pk)+")" for _ in part)
+            if len(pk)==1:cond=ident(pk[0])+" IN ("+",".join("?" for _ in part)+")"
+            dead+=self.delta.query("SELECT "+fields+" FROM "+ident(tomb(t))+" WHERE "+cond,[x for k in part for x in k])
+        return {self.key(t,r) for r in dead}
     def rev(self):return self.delta.query("SELECT rev FROM overlay_revision WHERE id=1")[0]["rev"]
     def key(self,t,row):return tuple(row[k] for k in self.meta[t]["pk"])
     def fetch_keys(self,db,t,keys,fields="*"):
@@ -98,34 +130,36 @@ class Overlay:
         a=self.base.query(query,list(params));b=self.delta.query(query,list(params))
         if t in APPEND:return a+b
         newkeys={self.key(t,r) for r in b}
-        keys=[self.key(t,r) for r in a if self.key(t,r) not in newkeys]
         fields=",".join(map(ident,m["pk"]))
-        changed=self.fetch_keys(self.delta,t,keys,fields)
-        # Tombstone tables share the base primary key, use explicit queries.
-        dead=[]
-        for part in chunks(keys,max(1,75//len(m["pk"]))):
-            cond=" OR ".join("("+" AND ".join(ident(k)+"=?" for k in m["pk"])+")" for _ in part)
-            if len(m["pk"])==1:cond=ident(m["pk"][0])+" IN ("+",".join("?" for _ in part)+")"
-            dead+=self.delta.query("SELECT "+fields+" FROM "+ident(tomb(t))+" WHERE "+cond,[x for k in part for x in k])
-        blocked=newkeys|{self.key(t,r) for r in changed+dead}
+        blocked=set(newkeys)
+        unknown=[]
+        for r in a:
+            k=self.key(t,r)
+            if k in blocked:continue
+            if (t,k) in self._cache:
+                if self._cache[t,k]!=r:blocked.add(k)
+            else:unknown.append(k)
+        if where:
+            blocked.update(self.key(t,r) for r in self.fetch_keys(self.delta,t,unknown,fields))
+        blocked.update(self.deleted_keys(t,unknown))
         out=[r for r in a if self.key(t,r) not in blocked]+b
         if len(out)!=len({self.key(t,r) for r in out}):raise RuntimeError("Duplicate merged key")
+        for r in out:self.remember(t,self.key(t,r),r)
         return out
     def read_keys(self,t,keys):
-        m=self.meta[t];pk=m["pk"]
+        m=self.meta[t]
         if not keys:return []
         keys=set(keys)
-        new=self.fetch_keys(self.delta,t,keys)
+        known={k:self._cache[t,k] for k in keys if (t,k) in self._cache}
+        todo=keys-set(known)
+        new=self.fetch_keys(self.delta,t,todo)
         if not m["base"]:return new
-        remaining=keys-{self.key(t,r) for r in new}
-        if t not in APPEND:
-            dead=[]
-            for part in chunks(sorted(remaining),75//len(pk)):
-                cond=" OR ".join("("+" AND ".join(ident(k)+"=?" for k in pk)+")" for _ in part)
-                if len(pk)==1:cond=ident(pk[0])+" IN ("+",".join("?" for _ in part)+")"
-                dead+=self.delta.query("SELECT "+",".join(map(ident,pk))+" FROM "+ident(tomb(t))+" WHERE "+cond,[x for k in part for x in k])
-            remaining-={self.key(t,r) for r in dead}
-        return new+self.fetch_keys(self.base,t,remaining)
+        remaining=todo-{self.key(t,r) for r in new}
+        if t not in APPEND:remaining-=self.deleted_keys(t,remaining)
+        found=new+self.fetch_keys(self.base,t,remaining)
+        bykey={self.key(t,r):r for r in found}
+        for k in todo:self.remember(t,k,bykey.get(k))
+        return [r for r in known.values() if r is not None]+found
     def stage(self,tables,rows,*,triggers=False):
         c=sqlite3.connect(":memory:");c.row_factory=sqlite3.Row
         for t in tables:
@@ -182,7 +216,7 @@ class Overlay:
         with contextlib.closing(self.stage(tables,data)) as c:return [dict(r) for r in c.execute(sql,params)]
     def query(self,sql,params=None):
         for _ in range(3):
-            rev=self.rev();out=self._query(sql,list(params or []))
+            rev=self.rev();self.cache_at(rev);out=self._query(sql,list(params or []))
             if self.rev()==rev:return out
         raise RuntimeError("Concurrent overlay changes; retry read")
     def _write_keys(self,sql,p):
@@ -216,7 +250,7 @@ class Overlay:
         # initialized. Nothing else is accepted here.
         stmts=[(s,list(p or [])) for s,p in stmts if not re.match(r"CREATE (?:TABLE|INDEX) IF NOT EXISTS (?:pending_proposals|pending_proposals_version_ad|proposal_applied_versions|kufar_bridge_seen_state)\b",s)]
         if not stmts:return []
-        rev=self.rev();keys=collections.defaultdict(set)
+        rev=self.rev();self.cache_at(rev);keys=collections.defaultdict(set)
         for sql,p in stmts:
             t,k=self._write_keys(sql,p);keys[t].update(k)
             if "FROM proposal_applied_versions" in sql:
@@ -236,7 +270,7 @@ class Overlay:
                     if m["base"] and t not in APPEND:
                         # Only delete tombstone if one exists, not on every update.
                         pk=m["pk"];cond=" AND ".join(ident(x)+"=?" for x in pk)
-                        if self.delta.query("SELECT 1 FROM "+ident(tomb(t))+" WHERE "+cond,list(k)):
+                        if k in self.deleted_keys(t,[k]):
                             physical.append(("DELETE FROM "+ident(tomb(t))+" WHERE "+cond,list(k)))
                     physical.append((upsert_sql(t,m["cols"],m["pk"]),[r[x] for x in m["cols"]]))
                 for k in a.keys()-b.keys():
@@ -252,8 +286,11 @@ class Overlay:
                     oldseq=self.delta.query("SELECT seq FROM sqlite_sequence WHERE name=?",[t])[0]["seq"]
                     if seq!=oldseq and not any(r[m["pk"][0]]==seq for r in b.values()):physical.append(("UPDATE sqlite_sequence SET seq=? WHERE name=?",[seq,t]))
             if len(physical)>100:raise RuntimeError("Overlay atomic batch exceeds safe statement bound")
-            if self.rev()!=rev:raise RuntimeError("Concurrent overlay changes; retry write")
-            if logical or len(physical)>1:self.delta.batch(physical)
+            if logical or len(physical)>1:
+                # Revision guard is the first statement of the atomic batch.
+                try:self.delta.batch(physical)
+                finally:self.reset_read_cache()
+            elif self.rev()!=rev:raise RuntimeError("Concurrent overlay changes; retry write")
             self.metrics["logical_mutations"]+=logical;self.metrics["physical_statements"]+=len(physical) if logical or len(physical)>1 else 0
             self.metrics["batches"]+=1
         return []
