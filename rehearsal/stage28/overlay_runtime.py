@@ -113,12 +113,18 @@ class Overlay:
     def read_keys(self,t,keys):
         m=self.meta[t];pk=m["pk"]
         if not keys:return []
-        out=[]
-        for part in chunks(sorted(set(keys)),75//len(pk)):
-            cond=" OR ".join("("+" AND ".join(ident(k)+"=?" for k in pk)+")" for _ in part)
-            if len(pk)==1:cond=ident(pk[0])+" IN ("+",".join("?" for _ in part)+")"
-            out+=self.merged(t," WHERE "+cond,[x for k in part for x in k])
-        return out
+        keys=set(keys)
+        new=self.fetch_keys(self.delta,t,keys)
+        if not m["base"]:return new
+        remaining=keys-{self.key(t,r) for r in new}
+        if t not in APPEND:
+            dead=[]
+            for part in chunks(sorted(remaining),75//len(pk)):
+                cond=" OR ".join("("+" AND ".join(ident(k)+"=?" for k in pk)+")" for _ in part)
+                if len(pk)==1:cond=ident(pk[0])+" IN ("+",".join("?" for _ in part)+")"
+                dead+=self.delta.query("SELECT "+",".join(map(ident,pk))+" FROM "+ident(tomb(t))+" WHERE "+cond,[x for k in part for x in k])
+            remaining-={self.key(t,r) for r in dead}
+        return new+self.fetch_keys(self.base,t,remaining)
     def stage(self,tables,rows,*,triggers=False):
         c=sqlite3.connect(":memory:");c.row_factory=sqlite3.Row
         for t in tables:
@@ -156,7 +162,14 @@ class Overlay:
             # the Bir freshness aggregate; those belong to the local SQL.
             before=sql[:match.start()].count("?")
             n=cond.count("?")
-            data={t:self.merged(t," "+cond if cond else "",params[before:before+n],tail)}
+            pk=self.meta[t]["pk"]
+            point=re.match(r"WHERE "+pk[0]+r"\s*=\s*\?",cond,re.I) if len(pk)==1 else None
+            points=re.match(r"WHERE "+pk[0]+r"\s+IN\s*\(([?,\s]+)\)",cond,re.I) if len(pk)==1 else None
+            if point:data={t:self.read_keys(t,[(params[before],)])}
+            elif points:
+                size=points[1].count("?")
+                data={t:self.read_keys(t,[(x,) for x in params[before:before+size] if x is not None])}
+            else:data={t:self.merged(t," "+cond if cond else "",params[before:before+n],tail)}
         with contextlib.closing(self.stage(tables,data)) as c:return [dict(r) for r in c.execute(sql,params)]
     def query(self,sql,params=None):
         for _ in range(3):
@@ -169,7 +182,7 @@ class Overlay:
         insert=re.match(r"INSERT(?: OR (?:IGNORE|REPLACE))? INTO (\w+)\(([^)]+)\)\s*(VALUES\(|SELECT\s+)",sql,re.I)
         if insert:
             t=insert[1];m=self.meta[t];cols=insert[2].split(",")
-            if t in APPEND and (m["seq"] is not None or t!="bir_excluded"):return t,[]
+            if t in APPEND and m["seq"] is not None and m["pk"][0] not in cols:return t,[]
             if len(m["pk"])!=1:raise ValueError("Unsupported composite insert")
             pk=m["pk"][0]
             if pk not in cols and m["seq"] is not None:return t,[]
