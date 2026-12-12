@@ -3,7 +3,7 @@ Input must be a set of *already captured* databases from a coordinated cut.
 The capture fence and Cloudflare import/replay are validated in stage 28/29,
 not here. This code never changes production databases or schedules.
 """
-import argparse, gzip, json, os, re, sqlite3, tempfile
+import gzip, json, os, re, shutil, sqlite3, tempfile
 from pathlib import Path
 from .envelope import seal, recover, sha, canonical
 from .verify import database_fingerprint, restore_sql, projection, original_json
@@ -53,6 +53,24 @@ def validate_database_set(paths,layout):
         applied=bridge.execute("SELECT COUNT(*) FROM proposal_applied_versions").fetchone()[0]
     return reports,{"pending_proposals":pending,"applied_versions":applied}
 def write_set(paths,layout,recipients,destination):
+    # Freeze already captured local files before validating and sealing them.
+    # The coordinated cross-DB cut is a precondition, not implied by copying.
+    with tempfile.TemporaryDirectory(prefix='checkpoint-stage-') as tmp:
+        stable={}
+        for role,source in paths.items():
+            if role not in REQUIRED and not re.fullmatch(r'bir-raw-history-(0[1-9]|10)',role):raise ValueError('Unexpected role')
+            source=Path(source)
+            for suffix in ('-wal','-journal'):
+                side=Path(str(source)+suffix)
+                if side.exists() and side.stat().st_size:raise ValueError('Input contains uncheckpointed journal')
+            target=Path(tmp)/(role+'.sqlite')
+            before=sha(source.read_bytes())
+            shutil.copyfile(source,target)
+            if sha(target.read_bytes())!=before or sha(source.read_bytes())!=before:raise ValueError('Input changed during capture')
+            stable[role]=target
+        return _write_set(stable,layout,recipients,destination)
+
+def _write_set(paths,layout,recipients,destination):
     # All checks before creating any output. No partially published manifest.
     reports,state=validate_database_set(paths,layout)
     dest=Path(destination);dest.mkdir(parents=True,exist_ok=False)
@@ -69,6 +87,18 @@ def write_set(paths,layout,recipients,destination):
     (dest/"manifest.json").write_text(json.dumps(manifest,ensure_ascii=True,indent=2)+"\n")
     return manifest
 def read_set(source,private,destination):
+    dest=Path(destination)
+    if dest.exists():raise FileExistsError('Refuse to replace an existing recovery directory')
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    # Expose no final restore path until all databases and archive references
+    # have passed verification. Temporary partial plaintext is removed on error.
+    with tempfile.TemporaryDirectory(prefix='restore-stage-',dir=dest.parent) as tmp:
+        staged=Path(tmp)/'verified'
+        result=_read_set(source,private,staged)
+        staged.rename(dest)
+        return result
+
+def _read_set(source,private,destination):
     source=Path(source);dest=Path(destination)
     manifest=json.loads((source/"manifest.json").read_text())
     dest.mkdir(parents=True,exist_ok=False)
