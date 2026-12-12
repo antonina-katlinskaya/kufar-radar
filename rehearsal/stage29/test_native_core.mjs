@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
+import {execFileSync} from 'node:child_process';
 import {NativeBudget,nativeBindings} from './native_overlay.mjs';
 import {parent,child,planBridge} from './native_schedule.mjs';
 import {scan as birScan} from '../stage24/bir.mjs';
@@ -126,6 +127,42 @@ try{
  fault=null;
  assert(!physical.ads.prepare('SELECT 1 FROM kufar_ads_live WHERE ad_id=?').get(id));
  assert.equal((await d.prepare('SELECT price_eur FROM kufar_ads_live WHERE ad_id=?').bind(id).first()).price_eur,prior.price_eur);
+ // A current delta row must not trigger a baseline read. Check the same
+ // row via Python writer and then native writer again on the guarded files.
+ const stamp=new Date(clock+1000).toISOString();
+ ({env,budget}=fresh());d=env.ADS_DB;
+ await d.batch([d.prepare('UPDATE kufar_ads_live SET price_eur=?,observed_at=? WHERE ad_id=?').bind(prior.price_eur+10,stamp,id),
+  d.prepare('INSERT INTO kufar_bridge_events(ad_id,observed_at,event_type,field,old_value,new_value,scan_id) VALUES(?,?,?,?,?,?,?)').bind(id,stamp,'field_changed','price_eur',String(prior.price_eur),String(prior.price_eur+10),'mixed-native-one')]);
+ ({env,budget}=fresh());d=env.ADS_DB;
+ assert.equal((await d.prepare('SELECT price_eur FROM kufar_ads_live WHERE ad_id=?').bind(id).first()).price_eur,prior.price_eur+10);
+ assert.equal(budget.calls,1);
+ const firstSeq=physical.ads.prepare("SELECT event_id FROM kufar_bridge_events WHERE scan_id='mixed-native-one'").get().event_id;
+ const py=JSON.parse(execFileSync('python',['-m','rehearsal.stage29.test_mixed_mutation',root,id,String(prior.price_eur+10),String(prior.price_eur+20),stamp],{encoding:'utf8'}));
+ assert(py.ok&&py.owner_released);
+ ({env,budget}=fresh());d=env.ADS_DB;
+ assert.equal((await d.prepare('SELECT price_eur FROM kufar_ads_live WHERE ad_id=?').bind(id).first()).price_eur,prior.price_eur+20);
+ assert.equal(budget.calls,1);
+ const secondSeq=physical.ads.prepare("SELECT event_id FROM kufar_bridge_events WHERE scan_id='mixed-python'").get().event_id;
+ await d.batch([d.prepare('UPDATE kufar_ads_live SET price_eur=?,observed_at=? WHERE ad_id=?').bind(prior.price_eur+30,stamp,id),
+  d.prepare('INSERT INTO kufar_bridge_events(ad_id,observed_at,event_type,field,old_value,new_value,scan_id) VALUES(?,?,?,?,?,?,?)').bind(id,stamp,'field_changed','price_eur',String(prior.price_eur+20),String(prior.price_eur+30),'mixed-native-two')]);
+ const thirdSeq=physical.ads.prepare("SELECT event_id FROM kufar_bridge_events WHERE scan_id='mixed-native-two'").get().event_id;
+ assert.equal(secondSeq,firstSeq+1);assert.equal(thirdSeq,secondSeq+1);
+ const otherId=base.prepare("SELECT ad_id FROM kufar_ads_live WHERE ad_id<>? ORDER BY ad_id LIMIT 1").get(id).ad_id;
+ ({env,budget}=fresh());d=env.ADS_DB;
+ const combined=(await d.prepare('SELECT ad_id,price_eur FROM kufar_ads_live WHERE ad_id IN (?,?,?,?)').bind(id,otherId,id,'stage29-no-row').all()).results;
+ assert.equal(combined.length,2);assert.equal(combined.find(r=>r.ad_id===id).price_eur,prior.price_eur+30);assert(budget.calls<=2);
+ const deletedId=base.prepare("SELECT ad_id FROM kufar_ads_live WHERE ad_id<>? AND ad_id<>? ORDER BY ad_id LIMIT 1").get(id,otherId).ad_id;
+ ({env,budget}=fresh());d=env.ADS_DB;
+ const originalDeleted=await d.prepare('SELECT * FROM kufar_ads_live WHERE ad_id=?').bind(deletedId).first();
+ assert(originalDeleted);
+ await d.prepare('DELETE FROM kufar_ads_live WHERE ad_id=?').bind(deletedId).run();
+ ({env,budget}=fresh());d=env.ADS_DB;
+ assert.equal(await d.prepare('SELECT * FROM kufar_ads_live WHERE ad_id=?').bind(deletedId).first(),null);assert.equal(budget.calls,1);
+ const cols=meta.kufar_ads_live.cols;
+ await d.prepare('INSERT INTO kufar_ads_live('+cols.join(',')+') VALUES('+cols.map(()=>'?').join(',')+')').bind(...cols.map(k=>originalDeleted[k])).run();
+ assert.deepEqual(await d.prepare('SELECT * FROM kufar_ads_live WHERE ad_id=?').bind(deletedId).first(),originalDeleted);
+ assert.equal(base.prepare('SELECT price_eur FROM kufar_ads_live WHERE ad_id=?').get(id).price_eur,prior.price_eur);
+ console.log('STAGE29_NATIVE_POINT_MIXED '+JSON.stringify({delta_only_calls:1,tombstone_only_calls:1,mixed_key_calls_max:2,three_consecutive_events:true,native_python_native:true,original_fx_guard_preserved:true,baseline_unchanged:true,production_writes:0}));
  // The actual source code with native physical bindings and per-child budget.
  ({env,budget}=fresh());
  const bir=await birScan(env);assert(bir.ok&&bir.parsed===1049&&bir.details===24&&bir.detailErrors===0);
@@ -186,6 +223,15 @@ try{
  // The service transport is simulated locally; no public endpoint/dispatch.
  const cfg=JSON.parse(readFileSync(join(root,'config.json')));
  const workerEnv={BASELINE:bb,BIR_DELTA:bindings.bir,ADS_DELTA:bindings.ads,BRIDGE_DELTA:bindings.bridge,SHARED_DELTA:bindings.shared,STAGE29_NATIVE_ENABLED:'1',NATIVE_INTERNAL_TOKEN:'fixture-internal',BIR_SCAN_TOKEN:'fixture-bir',BRIDGE_SCAN_TOKEN:'fixture-bridge'};
+ // Reject native admission if the physical original guard was removed.
+ const guard=physical.ads.prepare("SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND tbl_name='kufar_ads_live' LIMIT 1").get();
+ assert(guard);physical.ads.exec('DROP TRIGGER "'+guard.name.replaceAll('"','""')+'"');
+ const guardedParent=parent('bridge',cfg,meta);
+ workerEnv.NATIVE_CHILD={fetch:()=>{throw Error('Missing guard must block before child');}};
+ try{
+  const blocked=await guardedParent.fetch(new Request('https://fixture.invalid/scan',{method:'POST',headers:{authorization:'Bearer fixture-bridge'}}),workerEnv);
+  assert.equal(blocked.status,503);assert.match((await blocked.json()).error,/native SQL guards/);
+ }finally{physical.ads.exec(guard.sql);}
  const workerChild=child(cfg,meta);let invoked=0,maxChild=0;
  workerEnv.NATIVE_CHILD={fetch:async req=>{
   invoked++;const v=await workerChild.fetch(req,workerEnv),copy=v.clone();
