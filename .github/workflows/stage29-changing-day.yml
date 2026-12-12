@@ -1,0 +1,45 @@
+name: Stage 29 changing-feed peak day
+on:
+  push:
+    branches: [rehearsal/stage29-readiness]
+    paths: ['.github/workflows/stage29-changing-day.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  daily:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Syntax check changing workload
+        run: node --check rehearsal/stage29/test_changing_day.mjs
+      - name: Fetch exact snapshots
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p "${RUNNER_TEMP}/stage29-changing"
+          gh release download bir-history-2026-12 -R "$GITHUB_REPOSITORY" -p 'bir-20261211T145439Z-48807499998-ea2b2d1123ecaac9.enc' -D "${RUNNER_TEMP}/stage29-changing"
+          gh release download bir-history-2026-12 -R "$GITHUB_REPOSITORY" -p 'bir-20261212T010808Z-48910740964-490a003cc9112ec8.enc' -D "${RUNNER_TEMP}/stage29-changing"
+      - name: Restore locally
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: python -m rehearsal.stage28.restore_pair "${RUNNER_TEMP}/stage29-changing" "${RUNNER_TEMP}/stage29-changing"
+      - name: Prepare disposable sealed baseline and four deltas
+        run: python -m rehearsal.stage29.runtime_fixture prepare "${RUNNER_TEMP}/stage29-changing/runtime" "${RUNNER_TEMP}/stage29-changing/a.sqlite" "${RUNNER_TEMP}/stage29-changing/b.sqlite"
+      - name: Replay 96 slots with changed ads against original and native collectors
+        run: node rehearsal/stage29/test_changing_day.mjs "${RUNNER_TEMP}/stage29-changing/runtime" "${RUNNER_TEMP}/stage29-changing/b.sqlite"
+      - name: Clear temporary restored files
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/stage29-changing"
+
