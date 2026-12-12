@@ -57,3 +57,5 @@ jobs:
 # Repeat native replay including batched twenty-job proposal drain.
 
 # Repeat native integration with actual parent and child scheduler.
+
+# Repeat with exact scheduled-slot assertion.
