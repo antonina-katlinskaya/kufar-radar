@@ -19,6 +19,11 @@ def export_sql(account,token):
     db=D1Rest(account,token,e["id"],readonly=True,expected_name=e["name"],allowed_ids={e["id"]})
     if db.query("SELECT name FROM sqlite_schema WHERE name='stage29_baseline_seal'"):
         raise RuntimeError("Pre-cut backup requires unsealed baseline")
+    return export_pinned_baseline(account,token)
+
+def export_pinned_baseline(account,token):
+    """Transport only; callers must enforce the appropriate sealed/unsealed gate."""
+    e=BINDINGS["baseline"]
     url="https://api.cloudflare.com/client/v4/accounts/"+account+"/d1/database/"+e["id"]+"/export"
     body={"output_format":"polling","dump_options":{"compatibility":"sqlite3_cli_only"}}
     start=datetime.now(timezone.utc).isoformat()

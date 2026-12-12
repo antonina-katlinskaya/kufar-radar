@@ -40,6 +40,8 @@ jobs:
         run: python -m rehearsal.stage29.runtime_fixture prepare "${RUNNER_TEMP}/stage29-checkpoint/runtime" "${RUNNER_TEMP}/stage29-checkpoint/a.sqlite" "${RUNNER_TEMP}/stage29-checkpoint/b.sqlite"
       - name: Verify two independent sparse checkpoints and archive recovery
         run: python -m rehearsal.stage29.test_sparse_checkpoint "${RUNNER_TEMP}/stage29-checkpoint/runtime" "${RUNNER_TEMP}/stage29-checkpoint/archive" "${RUNNER_TEMP}/stage29-checkpoint/b.sqlite"
+      - name: Verify final closed-cut anchor before activation
+        run: python -m rehearsal.stage29.test_final_anchor "${RUNNER_TEMP}/stage29-checkpoint/b.sqlite" "${RUNNER_TEMP}/stage29-checkpoint/archive"
       - name: Clear temporary restored files
         if: always()
         run: rm -rf "${RUNNER_TEMP}/stage29-checkpoint"
