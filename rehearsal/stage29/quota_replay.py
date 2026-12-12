@@ -87,12 +87,26 @@ def main():
                     part=ids[i:i+75];old.query("SELECT ad_id,profile_id,price_eur,price_byn,area,rooms,floor,address,title,present,raw_json FROM kufar_ads_live WHERE ad_id IN ("+",".join("?" for _ in part)+")",part)
                 return rows
             def sparse():
-                d=dbs["ads"];rows=d.query(query,[pid]);ids=[r["ad_id"] for r in rows]
+                d=dbs["ads"];d.reset_read_cache();rows=d.query(query,[pid]);ids=[r["ad_id"] for r in rows]
                 for i in range(0,len(ids),75):
                     part=ids[i:i+75];d.query("SELECT ad_id,profile_id,price_eur,price_byn,area,rooms,floor,address,title,present,raw_json FROM kufar_ads_live WHERE ad_id IN ("+",".join("?" for _ in part)+")",part)
                 return rows
             x,oldm=measure(legacy,[old]);y,newm=measure(sparse,meters)
             assert equivalent(x,y)
+            # Verify reverse order too: actual collector checks feed keys first.
+            d=dbs["ads"]
+            def reverse_order():
+                d.reset_read_cache()
+                ids=[r["ad_id"] for r in x]
+                for i in range(0,len(ids),75):
+                    part=ids[i:i+75]
+                    sql="SELECT ad_id,profile_id,price_eur,price_byn,area,rooms,floor,address,title,present,raw_json FROM kufar_ads_live WHERE ad_id IN ("+",".join("?" for _ in part)+")"
+                    assert equivalent(old.query(sql,part),d.query(sql,part))
+                return d.query(query,[pid])
+            z,reverse=measure(reverse_order,meters)
+            assert equivalent(x,z)
+            # Budget the more expensive of the two cold-cache orders.
+            if reverse["read_proxy"]>newm["read_proxy"]:newm=reverse
             profile_counts["profile_ticks"]+=frequency;profile_counts["current_ads"]+=len(x)
             for k,v in oldm.items():legacy_total[k]+=v*frequency
             for k,v in newm.items():overlay_total[k]+=v*frequency
@@ -102,7 +116,7 @@ def main():
             x=old.query("SELECT * FROM bir_objects");old.query("SELECT id FROM bir_excluded")
             old.query("SELECT checked_at FROM bir_scans WHERE status='ok' ORDER BY checked_at DESC LIMIT 1");return x
         def bir_new():
-            d=dbs["bir"];x=d.query("SELECT * FROM bir_objects");d.query("SELECT id FROM bir_excluded")
+            d=dbs["bir"];d.reset_read_cache();x=d.query("SELECT * FROM bir_objects");d.query("SELECT id FROM bir_excluded")
             d.query("SELECT checked_at FROM bir_scans WHERE status='ok' ORDER BY checked_at DESC LIMIT 1");return x
         x,oldm=measure(bir_old,[old]);y,newm=measure(bir_new,meters);assert equivalent(x,y)
         bir={"objects":len(x),"ticks":96,"legacy":{k:v*96 for k,v in oldm.items()},"overlay":{k:v*96 for k,v in newm.items()}}
@@ -119,6 +133,7 @@ def main():
         candidates=0
         for i in range(96):
             start=day+timedelta(minutes=15*i);end=start+timedelta(minutes=15)
+            for d in dbs.values():d.reset_read_cache()
             for m in meters+[ref]:m.end=end.isoformat()
             x=read_changed_matches(Reference(),Reference(),Reference(),start.isoformat(),end.isoformat())
             y=read_changed_matches(dbs["ads"],dbs["bir"],dbs["bridge"],start.isoformat(),end.isoformat())
@@ -140,12 +155,22 @@ def main():
             n=b.execute("SELECT COUNT(*) FROM (SELECT ad_id,scan_id FROM kufar_bridge_events WHERE observed_at>=? AND observed_at<? GROUP BY ad_id,scan_id)",p).fetchone()[0]
             m=b.execute("SELECT COUNT(*) FROM bir_events WHERE observed_at>=? AND observed_at<?",p).fetchone()[0]
             z=b.execute("SELECT COUNT(*) FROM kufar_import_scans WHERE observed_at>=? AND observed_at<?",p).fetchone()[0]
-            counts.append({"date":s.date().isoformat(),"ad_groups":n,"bir_events":m,"scan_logs":z});peak=max(peak,n+m+z)
+            proposals=b.execute("""SELECT COUNT(*) FROM (SELECT ad_id,scan_id FROM kufar_bridge_events
+                WHERE observed_at>=? AND observed_at<? AND
+                (event_type IN ('appeared','returned') OR
+                (event_type='field_changed' AND field IN ('area','rooms','floor','address','category')))
+                GROUP BY ad_id,scan_id)""",p).fetchone()[0]
+            counts.append({"date":s.date().isoformat(),"ad_groups":n,"bir_events":m,"scan_logs":z,"proposal_jobs":proposals});peak=max(peak,n+m+z)
         # Count a deliberately pessimistic 8 additional writes per changed
         # group (revision, queue, version, possible tombstone/index overhead),
         # plus two per nightly object. It is not a billed guarantee.
-        extra_w=8*peak+2*1049
-        result={"profile":profile,"bir":bir,"alerts":alert,"daily_historical_changes":counts,"read_overhead_proxy":extra,"write_overhead_scenario":extra_w,
+        prior_write_stress=8*peak+2*1049
+        # A separate, more granular scenario; not a measured reduction.
+        # Queue overhead applies to matching-relevant jobs, not every event.
+        # Allow 8 per proposal, 2 per ad/event group, 3 per scan, and the full
+        # old nightly allowance until its batch savings are measured.
+        extra_w=max(8*x["proposal_jobs"]+2*x["ad_groups"]+2*x["bir_events"]+3*x["scan_logs"] for x in counts)+2*1049
+        result={"profile":profile,"bir":bir,"alerts":alert,"daily_historical_changes":counts,"read_overhead_proxy":extra,"write_overhead_scenario":extra_w,"prior_conservative_write_stress":prior_write_stress,"write_model_changed":True,
                 "account_baseline_reads":baseline_r,"account_baseline_writes":baseline_w,"projected_reads":baseline_r+extra,"projected_writes":baseline_w+extra_w,
                 "daily_limit_read":5000000,"daily_limit_write":100000,"headroom_reserve_read":500000,"headroom_reserve_write":10000,
                 "historical_peak_reads":max(x[1] for x in historical["daily"]),
