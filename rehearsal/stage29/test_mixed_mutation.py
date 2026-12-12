@@ -1,10 +1,10 @@
 """Mixed native/Python writer verification on disposable fixture only."""
 import json,os,sys,contextlib
 from pathlib import Path
-from rehearsal.stage28.overlay_runtime import LocalDB,ROLES
-from rehearsal.stage28.cutover_rehearsal import dbopen
-from rehearsal.stage29.runtime_entry import Runtime,new_run_id
 def main():
+    from rehearsal.stage28.overlay_runtime import LocalDB,ROLES
+    from rehearsal.stage28.cutover_rehearsal import dbopen
+    from rehearsal.stage29.runtime_entry import Runtime,new_run_id
     if os.getenv("CF_ACCOUNT_ID") or os.getenv("CF_D1_API_TOKEN"):raise RuntimeError("No external access")
     root,aid,old,new,stamp=sys.argv[1:6];root=Path(root)
     cfg=json.loads((root/"config.json").read_text())
