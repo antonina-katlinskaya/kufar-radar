@@ -1,0 +1,65 @@
+name: Stage 29 collector dispatch candidate
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        type: choice
+        options: [bir, bridge]
+        required: true
+      scheduled_at:
+        type: string
+        required: false
+      source:
+        type: choice
+        options: [cloudflare-cron, authenticated-http]
+        required: true
+permissions:
+  contents: read
+jobs:
+  collect:
+    if: github.ref == 'refs/heads/main' && vars.STAGE29_RUNTIME_ENABLED == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Validate explicit runtime and dispatch inputs
+        env:
+          RUNTIME_CONFIG: ${{ vars.STAGE29_RUNTIME_CONFIG }}
+          KIND: ${{ inputs.kind }}
+          SLOT: ${{ inputs.scheduled_at }}
+          SOURCE: ${{ inputs.source }}
+        run: |
+          set -eu
+          umask 077
+          python - <<'PY'
+          import json,os
+          from pathlib import Path
+          from rehearsal.stage29.runtime_entry import validate_config
+          from rehearsal.stage29.tick_ledger import validate_slot
+          cfg=validate_config(json.loads(os.environ["RUNTIME_CONFIG"]))
+          kind=os.environ["KIND"];slot=os.environ["SLOT"];source=os.environ["SOURCE"]
+          if kind not in ("bir","bridge") or (source=="cloudflare-cron")!=bool(slot):raise SystemExit("Invalid dispatch")
+          if slot:validate_slot(kind,slot)
+          Path(os.environ["RUNNER_TEMP"],"stage29-runtime.json").write_text(json.dumps(cfg))
+          PY
+      - name: Run admitted collector
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          STAGE29_RUNTIME_CONFIG: ${{ runner.temp }}/stage29-runtime.json
+          STAGE29_SCHEDULED_SLOT: ${{ inputs.scheduled_at }}
+          KIND: ${{ inputs.kind }}
+          BIR_SKIP_IF_FRESH_MINUTES: '10'
+        run: node rehearsal/stage29/collector_entry.mjs "$KIND"
+      - name: Remove local config
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/stage29-runtime.json"
