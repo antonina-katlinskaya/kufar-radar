@@ -46,3 +46,5 @@ jobs:
 # Isolated native D1 adapter replay; no live writes.
 
 # Retry after batching independent market discoveries.
+
+# Confirm capture revision also covers control-only scheduled jobs.
