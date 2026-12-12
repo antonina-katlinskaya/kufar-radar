@@ -65,6 +65,8 @@ class Runtime:
             self.dbs[role]=Overlay(self.base,d,meta,role)
             self.dbs[role].rev()
         self.gate=RemoteGate(clients["shared"])
+        scope=clients["shared"].query("SELECT sql FROM sqlite_schema WHERE name='cutover_single_scope'")
+        if len(scope)!=1 or "cutover scope already active" not in scope[0]["sql"]:raise RuntimeError("Scoped admission guard missing")
         self.owner=None
     def acquire(self,run_id):
         if self.owner is not None:raise RuntimeError("Already admitted")
@@ -76,6 +78,7 @@ class Runtime:
         if self.owner is None:raise RuntimeError("Runtime not admitted")
         if any(getattr(c,"uncertain_write",False) for c in self.clients.values()):raise RuntimeError("Uncertain write acknowledgement; owner retained for reconciliation")
         self.gate.leave(self.owner,"overlay",self.cfg["epoch"])
+        if any(x["run_id"]==self.owner for x in self.gate.state()[1]):raise RuntimeError("Gate release not confirmed")
         self.owner=None
     def role(self,role):
         if self.owner is None:raise RuntimeError("Runtime not admitted")
@@ -90,5 +93,12 @@ def remote_runtime(path):
     allowed={v["id"] for v in cfg["bindings"].values()}
     clients={r:D1Rest(account,token,v["id"],readonly=r=="baseline",expected_name=v["name"],allowed_ids=allowed) for r,v in cfg["bindings"].items()}
     return Runtime(cfg,clients)
+SCOPED_GATE_DDL="""CREATE TRIGGER cutover_single_scope BEFORE INSERT ON cutover_owners
+WHEN instr(NEW.run_id,':')=0 OR EXISTS(
+ SELECT 1 FROM cutover_owners
+ WHERE substr(run_id,1,instr(run_id,':')-1)=substr(NEW.run_id,1,instr(NEW.run_id,':')-1))
+BEGIN SELECT RAISE(ABORT,'cutover scope already active'); END"""
 def new_run_id(kind):
-    return kind+"-"+os.getenv("GITHUB_RUN_ID","manual")+"-"+str(uuid.uuid4())
+    if kind not in ("bir","nightly","bridge","radar","alerts","export","checkpoint","analytics"):raise ValueError("Unknown runtime scope")
+    scope="bir" if kind=="nightly" else kind
+    return scope+":"+os.getenv("GITHUB_RUN_ID","manual")+":"+str(uuid.uuid4())
