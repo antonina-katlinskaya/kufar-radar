@@ -26,10 +26,15 @@ def install(db,tables):
     if len(stmts)>100:raise RuntimeError("Guard DDL exceeds atomic batch bound")
     db.batch(stmts)
     verify(db,tables)
-def verify(db,tables):
+def verify(db,tables,schema=None):
     tables=set(tables)
-    if user_tables(db)!=tables|{SEAL}:raise RuntimeError("Baseline schema changed")
-    rows=db.query("SELECT name,tbl_name,sql FROM sqlite_schema WHERE type='trigger' AND name LIKE 'stage29_%'")
+    if schema is None:
+        actual=user_tables(db)
+        rows=db.query("SELECT name,tbl_name,sql FROM sqlite_schema WHERE type='trigger' AND name LIKE 'stage29_%'")
+    else:
+        actual={r["name"] for r in schema if r["type"]=="table" and not r["name"].startswith("sqlite_") and r["name"]!="_cf_KV"}
+        rows=[r for r in schema if r["type"]=="trigger" and r["name"].startswith("stage29_")]
+    if actual!=tables|{SEAL}:raise RuntimeError("Baseline schema changed")
     expected=names(tables)
     if {r["name"] for r in rows}!=expected:raise RuntimeError("Incomplete freeze guards")
     for r in rows:
