@@ -123,7 +123,13 @@ async function ensureSchema(db) {
 function event(db,id,now,scanId,type,field=null,oldValue=null,newValue=null) {return db.prepare('INSERT INTO kufar_bridge_events(ad_id,observed_at,event_type,field,old_value,new_value,scan_id) VALUES(?,?,?,?,?,?,?)').bind(id,now,type,field,oldValue,newValue,scanId);}
 const addressTokens=s=>String(s||'').toLowerCase().replaceAll('ё','е').match(/[а-яa-z0-9]+/g)?.filter(x=>!['минск','ул','улица','дом','д','площадь','пл','проспект','пр'].includes(x))||[];
 function addressMatch(a,b) {const aa=addressTokens(a),bb=addressTokens(b),nums=new Set(aa.filter(x=>/\d/.test(x)));return !!(nums.size && bb.some(x=>nums.has(x)) && aa.some(x=>bb.includes(x)&&!/\d/.test(x)));}
-async function propose(bir,db,r,now) {
+const MATCH_SQL="SELECT id,house,CAST(json_extract(detail_json,'$.obschPloschad') AS REAL) AS area FROM bir_objects WHERE present=1 AND json_extract(detail_json,'$.comnat')=? AND json_extract(detail_json,'$.etaj')=? AND CAST(json_extract(detail_json,'$.obschPloschad') AS REAL) BETWEEN ? AND ?";
+function matchingParams(r){
+ const raw=JSON.parse(r.raw_json);
+ if(r.area==null||r.rooms==null||r.floor==null||String(raw.category)==='1050'||String(param(raw.ad_parameters,'category'))==='1050')return null;
+ return [r.rooms,r.floor,r.area-0.11,r.area+0.11];
+}
+async function proposalGroup(bir,db,r,now,preloaded) {
  // Keep the high-water mark independent of computed_at: the existing D1
  // trigger deliberately ignores updates with identical matching fields.
  const mark=db.prepare('INSERT INTO proposal_applied_versions(ad_id,version) VALUES(?,?) ON CONFLICT(ad_id) DO UPDATE SET version=excluded.version WHERE excluded.version>proposal_applied_versions.version').bind(r.id,now);
@@ -132,10 +138,10 @@ async function propose(bir,db,r,now) {
   // A formerly eligible ad can become commercial or lose an identity field.
   // Remove only its stale current projection, never history, and reject old replay.
   const remove=db.prepare('DELETE FROM kufar_match_proposals WHERE ad_id=? AND computed_at<=? AND NOT EXISTS (SELECT 1 FROM proposal_applied_versions WHERE ad_id=? AND version>=?)').bind(r.id,now,r.id,now);
-  await db.batch([remove,mark]);return;
+  return [remove,mark];
  }
- const query=await bir.prepare("SELECT id,house,CAST(json_extract(detail_json,'$.obschPloschad') AS REAL) AS area FROM bir_objects WHERE present=1 AND json_extract(detail_json,'$.comnat')=? AND json_extract(detail_json,'$.etaj')=? AND CAST(json_extract(detail_json,'$.obschPloschad') AS REAL) BETWEEN ? AND ?").bind(r.rooms,r.floor,r.area-0.11,r.area+0.11).all();
- const candidates=query.results.filter(x=>Number(x.area)===r.area || Math.round((Number(x.area)+1e-9)*10)/10===r.area);
+ const rows=preloaded===undefined?(await bir.prepare(MATCH_SQL).bind(...matchingParams(r)).all()).results:preloaded;
+ const candidates=rows.filter(x=>Number(x.area)===r.area || Math.round((Number(x.area)+1e-9)*10)/10===r.area);
  const addressed=candidates.filter(x=>addressMatch(r.address,HOUSE_ADDRESS[x.house]));
  let level='NO_MATCH',selected=null;
  if(addressed.length===1){level='ADDRESS_UNIQUE';selected=addressed[0];}
@@ -144,7 +150,26 @@ async function propose(bir,db,r,now) {
  else if(candidates.length>1)level='AMBIGUOUS';
  const write=db.prepare('INSERT INTO kufar_match_proposals(ad_id,proposed_bir_id,level,candidate_count,address_count,area,rooms,floor,address,computed_at) SELECT ?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM proposal_applied_versions WHERE ad_id=? AND version>=?) ON CONFLICT(ad_id) DO UPDATE SET proposed_bir_id=excluded.proposed_bir_id,level=excluded.level,candidate_count=excluded.candidate_count,address_count=excluded.address_count,area=excluded.area,rooms=excluded.rooms,floor=excluded.floor,address=excluded.address,computed_at=excluded.computed_at WHERE excluded.computed_at>kufar_match_proposals.computed_at')
  .bind(r.id,selected?.id||null,level,candidates.length,addressed.length,r.area,r.rooms,r.floor,r.address||null,now,r.id,now);
- await db.batch([write,mark]);
+ return [write,mark];
+}
+
+async function propose(bir,db,r,now){await db.batch(await proposalGroup(bir,db,r,now));}
+// Same version-conditional target and acknowledgement semantics as drain.
+// Native-only optimization: one consistent Bir read batch, one atomic
+// target batch, then conditional acknowledgement of those exact versions.
+async function drainNative(env,limit=20){
+ if(!Number.isInteger(limit)||limit<1||limit>20||typeof env.BIR_DB.matchMany!=='function')throw Error('Invalid native drain');
+ const ads=env.ADS_DB,bridge=env.BRIDGE_DB;
+ const pending=(await ads.prepare("SELECT ad_id,version,payload FROM pending_proposals ORDER BY version,ad_id LIMIT "+limit).all()).results;
+ if(!pending.length)return {processed:0,limitReached:false};
+ const payloads=pending.map(p=>JSON.parse(p.payload)),params=[],indices=[];
+ for(const raw of payloads){const p=matchingParams(raw);indices.push(p?params.length:-1);if(p)params.push(p);}
+ const matches=await env.BIR_DB.matchMany(MATCH_SQL,params);
+ const writes=[];
+ for(let i=0;i<pending.length;i++)writes.push(...await proposalGroup(env.BIR_DB,bridge,payloads[i],pending[i].version,indices[i]<0?[]:matches[indices[i]]));
+ await bridge.batch(writes);
+ await ads.batch(pending.map(p=>ads.prepare("DELETE FROM pending_proposals WHERE ad_id=? AND version=?").bind(p.ad_id,p.version)));
+ return {processed:pending.length,limitReached:pending.length===limit};
 }
 async function scanProfile(env,profile) {
  const db=env.BRIDGE_DB,adsDb=env.ADS_DB,now=new Date().toISOString(),scanId=crypto.randomUUID();
@@ -256,4 +281,4 @@ export async function scan(env,group=null,priorityProfiles=[]) {
 export default {async fetch(request,env){const u=new URL(request.url),path=u.pathname;if(path==='/health')return Response.json({ok:true,service:'kufar-bir-bridge',profileCoverage:'v7-census-plus-market'});if(path!=='/scan'||request.method!=='POST')return new Response('Not found',{status:404});if(!env.BRIDGE_SCAN_TOKEN||request.headers.get('authorization')!==`Bearer ${env.BRIDGE_SCAN_TOKEN}`)return new Response('Unauthorized',{status:401});try{const g=u.searchParams.get('group');return Response.json(await scan(env,g==='0'||g==='1'?Number(g):null));}catch(e){return Response.json({ok:false,error:String(e)},{status:503});}},async scheduled(_event,env,ctx){ctx.waitUntil(scan(env));}};
 
 
-export {scanProfile,scanMarket,drain,batches,tryDrain,propose};
+export {scanProfile,scanMarket,drain,drainNative,batches,tryDrain,propose};
