@@ -49,7 +49,7 @@ def main():
         assert reconcile(clients,cfg,meta,planned)["mutations"]==0
         assert unseal_local(clients,cfg,meta,planned)["source_unsealed"]
         assert base.query("SELECT price_eur FROM kufar_ads_live WHERE ad_id=?",[ad["ad_id"]])==[{"price_eur":price}]
-        assert len(base.query("SELECT id FROM kufar_bridge_events WHERE scan_id='trial-fixture'"))==1
+        assert len(base.query("SELECT scan_id FROM kufar_bridge_events WHERE scan_id='trial-fixture'"))==1
         assert base.c.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
         assert rt.gate.state()==({"mode":"overlay","epoch":1,"closed":1},[])
         print("STAGE29_TRIAL_ROLLBACK "+json.dumps({**report,"interruption_recovered":True,"repeat_mutations":0,"new_history_preserved":True,"original_tables":17,"gate_still_closed":True,"production_writes":0,"remote_rollback_verified":False}),flush=True)
