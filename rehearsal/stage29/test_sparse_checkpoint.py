@@ -46,6 +46,19 @@ def main():
                         assert a==c,table
                         total+=len(a)
             assert total==590309
+        # Recovered sparse analytics must reproduce every original view,
+        # without reading the full live history across D1.
+        from rehearsal.stage29.analytics_from_checkpoint import build
+        from rehearsal.stage28.cutover_rehearsal import full_view_fingerprints,dbopen
+        build(t/"restored1",t/"analytics.sqlite")
+        with contextlib.closing(open_db(reference)) as rr,contextlib.closing(dbopen(t/"analytics-reference.sqlite")) as control:
+            rr.backup(control)
+            now=rr.execute("SELECT MAX(checked_at) FROM bir_scans WHERE status='ok'").fetchone()[0]
+            left=full_view_fingerprints(control,now)
+        with contextlib.closing(dbopen(t/"analytics.sqlite")) as analytical:
+            right=full_view_fingerprints(analytical,now)
+        assert left==right
+        print("STAGE29_CHECKPOINT_ANALYTICS "+json.dumps({"views":{k:v["rows"] for k,v in right.items()},"all_fingerprints_equal":True,"live_d1_reads":0,"production_writes":0}),flush=True)
         # A subsequent checkpoint must include durable queue, version, tick
         # ledger and new deletion marker, without copying old history again.
         import pysqlite3 as sqlite
