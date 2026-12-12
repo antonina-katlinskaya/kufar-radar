@@ -158,6 +158,30 @@ export class NativeOverlay{
   }
   throw Error('Unsupported native mutation');
  }
+ // Preserve each logical ad/event bundle. Native D1 can accept larger
+ // physical batches than the REST adapter: each batch counts as one call.
+ // Reserve up to three copy-on-write statements per keyed baseline row.
+ async batchGroups(groups){
+  if(groups.some(g=>g.length>35))throw Error('Oversize atomic ad bundle');
+  const prepared=groups.map(g=>{
+   const keys=new Set();
+   let bytes=0;
+   for(const item of g){
+    const c=this.mutation(item.stmt);
+    if(c&&c.key!==null&&this.meta[c.t].base&&!APPEND.has(c.t))keys.add(JSON.stringify([c.t,c.key]));
+    bytes+=JSON.stringify(item.stmt.params).length;
+   }
+   return {g,weight:g.length+3*keys.size,bytes};
+  });
+  let items=[],weight=0,bytes=0;
+  async function flush(self){if(items.length){await self.batch(items);items=[];weight=0;bytes=0;}}
+  for(const x of prepared){
+   if(x.weight>150||x.bytes>2_000_000)throw Error('Oversize native ad bundle');
+   if(weight+x.weight>150||items.length+x.g.length>100||bytes+x.bytes>2_000_000)await flush(this);
+   items.push(...x.g);weight+=x.weight;bytes+=x.bytes;
+  }
+  await flush(this);
+ }
  async batch(items){
   const changes=items.map(x=>{if(x.stmt.owner!==this)throw Error('Cross-role batch');return this.mutation(x.stmt);}).filter(Boolean);
   if(!changes.length)return [];
