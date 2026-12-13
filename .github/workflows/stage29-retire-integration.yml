@@ -44,10 +44,17 @@ jobs:
           dbs={k:LocalDB(sqlite3.connect(root/(k+".sqlite"))) for k in ("ads","shared","bir","bridge")}
           plans=for_cut(meta,cfg)
           validate_trial(dbs,cfg,meta,plans)
-          wrong=dict(cfg,cut_id="trial-50000-wrong")
+          wrong=dict(cfg,cut_id="trial-1500000-wrong")
           try:validate_trial(dbs,cfg,meta,for_cut(meta,wrong))
           except RuntimeError:pass
           else:raise AssertionError("Unpinned trial accepted")
+          pending=dbs['ads']
+          pending.batch([("INSERT INTO pending_proposals(ad_id,version,payload) VALUES(?,?,?)",[str(i),"v","{}"]) for i in range(85)])
+          pending.execute("DELETE FROM pending_proposals")
+          try:pending.execute("INSERT INTO pending_proposals(ad_id,version,payload) VALUES('extra','v','{}')")
+          except sqlite3.IntegrityError:pass
+          else:raise AssertionError("Proposal reserve was spent twice")
+          assert pending.query("SELECT n FROM stage29_window WHERE id=2")==[{"n":85}]
           print('PINNED_BUDGET_OK')
           PY
           cp "$RUNNER_TEMP/meter-preview/entry.mjs" rehearsal/stage29/preview_entry.mjs
