@@ -124,3 +124,23 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
     rows, nbytes = 0, 0
     guard()
     return dict(result, applied=True, **{k: summary[k] for k in ("batches", "mutations")})
+
+def recover_from_anchor(account, token, analytics_token, anchor, digest, check_lease,
+                        *, expected_plan=None):
+    """Require an independently pinned digest and actual external writer exclusion."""
+    from .sparse_checkpoint import load_anchor_manifest
+    from .writer_control import parked
+    manifest, _ = load_anchor_manifest(anchor, digest)
+    cfg = manifest["config"]
+    initial = manifest["initial_sequences"]
+    if not initial or not parked():
+        raise RuntimeError("Anchor counters missing or external writers active")
+
+    def excluded(active):
+        return active == cfg and check_lease(cfg, digest) is True
+
+    result = recover(account, token, analytics_token, cfg, initial, excluded,
+                     expected_plan=expected_plan)
+    if not excluded(cfg) or not parked():
+        raise RuntimeError("Lost exclusion after sealed replay")
+    return result
