@@ -134,6 +134,35 @@ class Session:
         r=self.read()
         return bool(anchor and cfg["cut_id"]==self.cut and r["phase"]==phase and r["anchor"]==anchor)
 
+    def _settle_remote(self,cfg,anchor,active):
+        import os, subprocess, tempfile
+        from pathlib import Path
+        from .prepare_inactive_roles import BINDINGS
+        from .runtime_entry import remote_runtime
+        require(cfg["bindings"]==BINDINGS and self.db.url.endswith("/database/"+BINDINGS["shared"]["id"])
+                and not self.db.uncertain_write,"Unverified shared client")
+        lease=lambda:self.verify(cfg,anchor,"closing")
+        if not writers.park(active,lease):return False
+        state,owners=self.gate.state()
+        if owners:return False
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"config.json"
+            path.write_text(json.dumps(cfg))
+            rt=remote_runtime(path)
+            require(rt.clients["shared"].url==self.db.url,"Recovery account mismatch")
+            def pending():
+                return rt.clients["ads"].query("SELECT ad_id FROM pending_proposals LIMIT 1")
+            if pending():
+                require(state==dict(mode="overlay",epoch=cfg["epoch"],closed=0)
+                        and lease() and writers.parked(),"Cannot safely settle queue")
+                env=os.environ.copy()
+                env.pop("STAGE29_SCHEDULED_SLOT",None)
+                subprocess.run(["node",str(Path(__file__).with_name("settle_trial.mjs")),str(path)],
+                               env=env,check=True,timeout=180)
+            require(lease() and writers.parked() and self.gate.state()==(state,[]) and not pending(),
+                    "Settlement incomplete")
+        return True
+
     def close_trial(self,cfg,anchor,active):
         require(cfg["cut_id"]==self.cut,"Wrong trial")
         phase=self.read()["phase"]
@@ -141,9 +170,13 @@ class Session:
         if phase!="closing":self.move(phase,"closing")
         state,_=self.gate.state()
         require(state["epoch"]==cfg["epoch"] and state["mode"]=="overlay","Wrong active epoch")
+        from rehearsal.stage28.d1_overlay_transport import D1Rest
+        remote=isinstance(self.db,D1Rest)
+        if remote and not self._settle_remote(cfg,anchor,active):return False
         if not state["closed"]:self.gate.close(cfg["epoch"])
         require(self.gate.state()[0]==dict(epoch=cfg["epoch"],mode="overlay",closed=1),"Gate remains open")
-        if not writers.park(active,lambda:self.verify(cfg,anchor,"closing")):return False
+        if self.gate.state()[1]:return False
+        if not remote and not writers.park(active,lambda:self.verify(cfg,anchor,"closing")):return False
         self.move("closing","closed")
         return True
 
