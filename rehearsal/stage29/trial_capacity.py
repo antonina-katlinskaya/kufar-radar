@@ -29,6 +29,15 @@ def check(size,usage,rows=MAX_TRIAL_ROWS,nbytes=MAX_TRIAL_BYTES,*,day=None):
             "estimated_rollback_growth_bytes":estimated,"estimated_remaining_bytes":LIMIT-size-estimated,
             "read_allowance":ROLLBACK_READ_ALLOWANCE,"write_allowance":ROLLBACK_WRITE_ALLOWANCE,
             "physical_growth_guaranteed":False,"quota_reserved":False,"authorization_to_activate":False}
+def trial_window(size,usage,*,day=None):
+    # Preserve the row ceiling for broad profile changes. Round down in
+    # 50 kB increments so that small file growth does not consume the floor.
+    check(size,usage,0,0,day=day)
+    available=LIMIT-size-MIN_REMAINING-1_000_000-8192*MAX_TRIAL_ROWS
+    nbytes=min(MAX_TRIAL_BYTES,(available//150_000)*50_000)
+    if nbytes<50_000:raise RuntimeError("No full-row trial window")
+    return check(size,usage,MAX_TRIAL_ROWS,nbytes,day=day)
+
 def main():
     import json,os
     from rehearsal.stage29.daily_checkpoint import account_usage
@@ -40,7 +49,7 @@ def main():
     db=D1Rest(account,token,b["id"],readonly=True,expected_name=b["name"],allowed_ids={b["id"]})
     size=db._req("",None)["file_size"]
     usage=account_usage(account,os.environ["CF_D1_ANALYTICS_TOKEN"])
-    result=check(size,usage)
+    result=trial_window(size,usage)
     result.update(usage=usage,production_writes=0)
     print("STAGE29_TRIAL_CAPACITY "+json.dumps(result,sort_keys=True),flush=True)
 if __name__=="__main__":main()
