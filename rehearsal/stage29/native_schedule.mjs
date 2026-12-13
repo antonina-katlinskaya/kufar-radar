@@ -20,16 +20,20 @@ function physical(env){
  if(!env.BASELINE||ROLES.some(r=>!roles[r]))throw Error('Missing native physical role');
  return roles;
 }
-async function verify(cfg,env,budget,meta,required=ROLES){
+export async function verify(cfg,env,budget,meta,required=ROLES){
  const roles=physical(env);
  const [base]=await budget.batch(env.BASELINE,[S('SELECT cut_id FROM stage29_baseline_seal WHERE id=1')]);
  if(base.length!==1||base[0].cut_id!==cfg.cut_id)throw Error('Wrong native baseline cut');
  for(const role of required){
   const tables=Object.entries(meta).filter(([,m])=>m.role===role).map(([name])=>name);
   if(tables.some(t=>!Array.isArray(meta[t].triggers)))throw Error('Missing native guard manifest');
-  const expected=tables.flatMap(t=>meta[t].triggers).sort();
+  const trial=cfg.cut_id.startsWith('trial-');
+  const meter=trial?cfg.trialSchema?.[role]:[];
+  if(!Array.isArray(meter)||(trial&&!meter.length))throw Error('Missing trial limits');
+  const expected=[...tables.flatMap(t=>meta[t].triggers),...meter].sort();
   const items=[S('SELECT role,cut_id,schema_digest FROM overlay_identity WHERE id=1')];
-  if(tables.length)items.push(S("SELECT sql FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ("+tables.map(()=>'?').join(',')+")",tables));
+  const extra=trial?" OR name GLOB 'stage29_bound_*' OR name='stage29_window'":"";
+  if(tables.length)items.push(S("SELECT sql FROM sqlite_schema WHERE (type='trigger' AND tbl_name IN ("+tables.map(()=>'?').join(',')+"))"+extra,tables));
   const [rows,guards=[]]=await budget.batch(roles[role],items);
   const v=rows[0];if(rows.length!==1||v.role!==role||v.cut_id!==cfg.cut_id||v.schema_digest!==cfg.schema_digest)throw Error('Wrong native role identity');
   if(JSON.stringify(guards.map(r=>r.sql).sort())!==JSON.stringify(expected))throw Error('Missing or changed native SQL guards: '+role);
