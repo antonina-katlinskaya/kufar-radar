@@ -3,7 +3,9 @@ import re
 from .trial_capacity import trial_window
 
 # Separate D1 transactions cannot spend another role's reserve.
-SHARES = {"ads": (290,80), "bridge": (155,11), "bir": (40,8), "shared": (15,1)}
+SHARES = {"ads": (272,80), "bridge": (190,11), "bir": (30,8), "shared": (8,1)}
+MATCH_ROWS = 85
+MATCH_BYTES = 51000
 PREFIX = "stage29_bound_"
 METER = "stage29_window"
 
@@ -26,7 +28,7 @@ def charge(cols,alias):
     return "(length(CAST(json_object("+",".join(fields)+") AS BLOB))+"+str(len(cols)*2+4)+"+"+"+".join(floats)+")"
 
 
-def definitions(tables):
+def definitions(tables,role=None):
     result = {}
     for table,cols in sorted(tables.items()):
         if not cols or len(cols)>48: raise ValueError("Unexpected trial schema")
@@ -35,10 +37,19 @@ def definitions(tables):
             plus = "0" if op=="DELETE" else charge(cols,"NEW")
             minus = "0" if op=="INSERT" else charge(cols,"OLD")
             name = PREFIX+op.lower()+"_"+table
+            slot = 2 if role=="bridge" and table in ("kufar_match_proposals","overlay_deleted_kufar_match_proposals") else 1
             sql = (f"CREATE TRIGGER {ident(name)} AFTER {op} ON {ident(table)} BEGIN "
-                   f"UPDATE {METER} SET n=n+({delta}),b=b+{plus}-{minus} WHERE id=1; "
+                   f"UPDATE {METER} SET n=n+({delta}),b=b+{plus}-{minus} WHERE id={slot}; "
                    "SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Missing trial meter') END; END")
             result[name]=sql
+    if role=="ads":
+        # One reservation for each admitted job, including updates. Never
+        # refund on ack: the bridge still holds the materialized projection.
+        for op in ("INSERT","UPDATE"):
+            name=PREFIX+op.lower()+"_pending_proposals"
+            result[name]=(f"CREATE TRIGGER {ident(name)} AFTER {op} ON pending_proposals BEGIN "
+                          f"UPDATE {METER} SET n=n+1,b=b+length(CAST(NEW.payload AS BLOB))+400 WHERE id=2; "
+                          "SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Missing proposal reserve') END; END")
     if not 0<len(result)<=96:raise ValueError("Invalid trigger count")
     return result
 
@@ -52,13 +63,19 @@ def inventory(meta,role,append):
     return tables
 
 
-def statements(tables,rows,nbytes):
+def statements(tables,rows,nbytes,role=None):
     if type(rows)!=int or type(nbytes)!=int or min(rows,nbytes)<1:raise ValueError("Invalid cap")
     # Bound the counter even if a caller omits the application-level check.
-    ddl=(f"CREATE TABLE {METER}(id INTEGER PRIMARY KEY CHECK(id=1),"
-         f"n INTEGER NOT NULL CHECK(n BETWEEN 0 AND {rows}),"
-         f"b INTEGER NOT NULL CHECK(b BETWEEN 0 AND {nbytes}))")
-    return [(ddl,[]),(f"INSERT INTO {METER} VALUES(1,0,0)",[])]+[(sql,[]) for sql in definitions(tables).values()]
+    if role=="bridge":
+        rows-=MATCH_ROWS
+        nbytes-=MATCH_BYTES
+        if min(rows,nbytes)<=0:raise ValueError("No room for proposal drain")
+    split=role in ("ads","bridge")
+    reserve=f" OR (id=2 AND n BETWEEN 0 AND {MATCH_ROWS} AND b BETWEEN 0 AND {MATCH_BYTES})" if split else ""
+    ddl=(f"CREATE TABLE {METER}(id INTEGER PRIMARY KEY,n INTEGER NOT NULL,b INTEGER NOT NULL,"
+         f"CHECK((id=1 AND n BETWEEN 0 AND {rows} AND b BETWEEN 0 AND {nbytes}){reserve}))")
+    seed="(1,0,0),(2,0,0)" if split else "(1,0,0)"
+    return [(ddl,[]),(f"INSERT INTO {METER} VALUES"+seed,[])]+[(sql,[]) for sql in definitions(tables,role).values()]
 
 
 def plan(meta,size,usage):
@@ -76,14 +93,17 @@ def pinned_plan(meta,limit):
     available=limit-256*sum(m["base"] for m in meta.values())
     if sum(x[0] for x in SHARES.values())!=MAX_TRIAL_ROWS or sum(x[1] for x in SHARES.values())!=100:
         raise RuntimeError("Trial allocation mismatch")
-    return {r:statements(inventory(meta,r,APPEND),n,available*p//100) for r,(n,p) in SHARES.items()}
+    return {r:statements(inventory(meta,r,APPEND),n,available*p//100,r) for r,(n,p) in SHARES.items()}
 
 
 def readback(db,stmts):
     actual=db.query("SELECT name,sql FROM sqlite_schema WHERE name=? OR name GLOB ? ORDER BY name",[METER,PREFIX+"*"])
     if sorted(x["sql"] for x in actual)!=sorted(s for s,_ in stmts if s.startswith("CREATE ")):
         raise RuntimeError("Trial meter schema differs")
-    return db.query(f"SELECT n,b FROM {METER} WHERE id=1")
+    result=db.query(f"SELECT count(*) AS slots,sum(n) AS n,sum(b) AS b FROM {METER}")
+    if result[0]["slots"]!=(2 if "(2,0,0)" in stmts[1][0] else 1):
+        raise RuntimeError("Missing trial meter slot")
+    return [{"n":result[0]["n"],"b":result[0]["b"]}]
 
 
 def install(clients,cfg,meta,size,usage,check_exclusive):
