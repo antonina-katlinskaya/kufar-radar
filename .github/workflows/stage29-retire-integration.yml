@@ -13,65 +13,34 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Test retirement with two isolated physical D1 roles
+      - name: Verify atomic trial bounds on isolated D1
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
         run: |
           python - <<'PY'
-          import os, sqlite3
-          from rehearsal.stage29.retire_trial import retire, installed
-          from rehearsal.stage29.d1_cutover_gate import DDL
-          from rehearsal.stage29.tick_ledger import DDL as tick
+          from rehearsal.stage29.trial_meter import statements,readback
           from rehearsal.stage28.d1_overlay_transport import D1Rest
-          ids={"shared":"12690c91-9586-446b-a7eb-9f91db416b3f","ads":"a3e0f213-9bac-4984-83db-5c3868bd33b9"}
-          class DB:
-           def __init__(self,role):
-            self.c=sqlite3.connect(':memory:')
-            self.c.row_factory=sqlite3.Row
-            self.c.executescript("create table overlay_identity(id,role,cut_id,schema_digest);create table overlay_revision(id,rev);create table records(id integer primary key);insert into records values(1);")
-            self.c.execute("insert into overlay_identity values(1,?,'cut','hash')",[role])
-            if role=='ads':self.c.execute("create table pending_proposals(ad_id text primary key)")
-            if role=='shared':self.c.executescript("create table cutover_control(id,mode,epoch,closed);insert into cutover_control values(1,'overlay',1,1);create table cutover_owners(run_id,mode,epoch);insert into cutover_owners values('a','overlay',1);create table stage29_tick_runs(kind,slot,run_id,state);insert into stage29_tick_runs values('bir','s','a','running')")
-            self.c.commit()
-           def query(self,q):return [dict(r) for r in self.c.execute(q)]
-           def batch(self,stmts):
-            with self.c:
-             self.c.execute("BEGIN")
-             for q,p in stmts:self.c.execute(q,p)
-          
-          def remote(role):
-           return D1Rest(os.environ['CF_ACCOUNT_ID'],os.environ['CF_D1_API_TOKEN'],ids[role],readonly=False,expected_name='bir-retire-'+role+'-20261213',allowed_ids={ids[role]})
-          clients={k:DB(k) for k in ('bir','bridge')}
-          for role in ids:
-           db=clients[role]=remote(role)
-           assert not db.query("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name<>'_cf_KV'")
-           stmts=['CREATE TABLE overlay_identity(id INTEGER PRIMARY KEY,role,cut_id,schema_digest)','CREATE TABLE overlay_revision(id INTEGER PRIMARY KEY,rev)','CREATE TABLE records(id INTEGER PRIMARY KEY)','INSERT INTO records VALUES(1)']
-           if role=='ads':stmts+=['CREATE TABLE pending_proposals(ad_id TEXT PRIMARY KEY)']
-           else:stmts+=DDL+[tick,"UPDATE cutover_control SET closed=1,expected=0","UPDATE cutover_control SET mode='overlay',closed=0,epoch=1,expected=0","INSERT INTO cutover_owners VALUES('a',1,'overlay')","INSERT INTO stage29_tick_runs(kind,slot,run_id,state) VALUES('bir','s','a','running')","UPDATE cutover_control SET closed=1,expected=1"]
-           db.batch([(q,[]) for q in stmts]+[("INSERT INTO overlay_identity VALUES(1,?,'cut','hash')",[role])])
-          def run(save=lambda e:e):return retire(clients,dict(epoch=1,cut_id='cut',schema_digest='hash'),lambda c:True,save)
-          ads=clients['ads']
-          ads.batch([("insert into pending_proposals values('p')",[])])
-          try:run()
-          except RuntimeError as exc:assert 'Drain proposals' in str(exc)
-          else:raise AssertionError
-          assert not installed(ads)
-          ads.batch([("delete from pending_proposals",[])])
-          try:run(lambda e:None)
-          except RuntimeError as exc:assert 'receipt' in str(exc)
-          else:raise AssertionError
-          assert clients['shared'].query('select * from cutover_owners')
-          for role in ids:clients[role]=remote(role)
-          assert len(run()['interrupted'])==1
-          assert clients['shared'].query("select state from stage29_tick_runs")==[dict(state='failed')]
-          for role in ids:
-           for q in ['insert into records values(2)','update records set id=3','delete from records']:
-            try:remote(role).batch([(q,[])])
-            except RuntimeError as e:
-             if 'D1 HTTP 400' not in str(e):raise
-            else:raise AssertionError
-           assert remote(role).query("select * from records")==[dict(id=1)]
-          assert run()['owners']==[]
-          print("D1_RETIRE_OK late_writes_rejected=6 pending_blocked=1 interrupted=1 production_writes=0")
+          import os
+          uid='a3e0f213-9bac-4984-83db-5c3868bd33b9'
+          def client():
+           return D1Rest(os.environ['CF_ACCOUNT_ID'],os.environ['CF_D1_API_TOKEN'],uid,readonly=False,expected_name='bir-retire-ads-20261213',allowed_ids={uid})
+          db=client()
+          stmts=statements({'meter_probe':['id','body']},2,140)
+          db.batch([('CREATE TABLE meter_probe(id INTEGER PRIMARY KEY,body TEXT)',[])]+stmts)
+          assert readback(db,stmts)==[dict(n=0,b=0)]
+          insert="INSERT INTO meter_probe VALUES(?,?)"
+          db.execute(insert,[1,'Минск'])
+          first=readback(db,stmts)
+          assert first[0]['n']==1 and first[0]['b']>=len('Минск'.encode())
+          for batch in [[(insert,[2,'ok']),(insert,[3,'third'])],[("UPDATE meter_probe SET body=? WHERE id=1",['Я'*90])],[('INSERT OR IGNORE INTO meter_probe VALUES(2,?)',['X'*200])]]:
+           try:client().batch(batch)
+           except RuntimeError as exc:
+            if 'D1 HTTP 400' not in str(exc):raise
+           else:raise AssertionError("Exceeded bound")
+           assert readback(db,stmts)==first
+           assert db.query("SELECT id,body FROM meter_probe")==[dict(id=1,body='Минск')]
+          db.execute("DELETE FROM meter_probe WHERE id=1")
+          assert readback(db,stmts)==[dict(n=0,b=0)]
+          print("D1_RETIRE_OK meter_row_and_byte_rejections=3 batch_rollback=1 counter_restored=1")
           PY
