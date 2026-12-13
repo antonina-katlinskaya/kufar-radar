@@ -9,7 +9,7 @@ DDL=("CREATE TABLE stage29_session(id INTEGER PRIMARY KEY CHECK(id=1),"
      "cut_id TEXT NOT NULL,owner TEXT NOT NULL,phase TEXT NOT NULL,"
      "snapshot TEXT NOT NULL,anchor TEXT NOT NULL,plan TEXT NOT NULL)")
 TRANSITIONS={
-    "parking":{"parked","aborting"}, "aborting":{"restored"},
+    "unsealing":{"aborting"}, "parking":{"parked","aborting"}, "aborting":{"restored"},
     "parked":{"sealing","aborting"}, "sealing":{"sealed"},
     "sealed":{"backed_up"}, "backed_up":{"opening","closing"},
     "opening":{"trial","closing"}, "trial":{"closing","confirmed"},
@@ -87,6 +87,49 @@ class Session:
         writers.resume(self.snapshot(),"legacy",safe)
         self.move("aborting","restored")
 
+    def admit_once(self,epoch):
+        # Cancellation and opening serialize in the same shared D1 database.
+        self.db.execute("UPDATE cutover_control SET mode='overlay',epoch=?,closed=0,expected=? "
+                        "WHERE id=1 AND closed=1 AND mode='legacy' AND epoch=? AND EXISTS "
+                        "(SELECT 1 FROM stage29_session WHERE id=1 AND owner=? AND cut_id=? AND phase='opening')",
+                        [epoch,epoch-1,epoch-1,self.owner,self.cut])
+        require(self.holds("opening") and self.gate.state()[0]==dict(mode="overlay",epoch=epoch,closed=0),
+                "Admission superseded or rejected")
+
+    def abort_before_admission(self,base,legacy_ready):
+        from .baseline_freeze import verify,guard_definitions,qi,SEAL
+        from .runtime_entry import ORIGINAL
+        phase=self.read()["phase"]
+        require(phase in ("sealing","sealed","backed_up","opening","unsealing","aborting"),
+                "Use reconciliation for a live or previously admitted trial")
+        expected=({"mode":"legacy","epoch":0,"closed":1},[])
+        require(self.gate.state()==expected and not getattr(base,"uncertain_write",False)
+                and not getattr(self.db,"uncertain_write",False),"Reconcile uncertain D1 responses first")
+        require(legacy_ready(self.snapshot()) is True,"Original route not verified")
+        if phase=="aborting":
+            return self.abort_unsealed(base)
+        require(writers.parked(),"Writers no longer parked")
+        if phase!="unsealing":
+            rows=verify(base,ORIGINAL)
+            require(len(rows)==1 and rows[0]["cut_id"]==self.cut,"Not this session's sealed baseline")
+            self.db.execute("UPDATE stage29_session SET phase='unsealing' WHERE id=1 AND cut_id=? AND owner=? "
+                            "AND phase=? AND EXISTS (SELECT 1 FROM cutover_control WHERE id=1 "
+                            "AND mode='legacy' AND epoch=0 AND closed=1) AND NOT EXISTS (SELECT 1 FROM cutover_owners)",
+                            [self.cut,self.owner,phase])
+        require(self.holds("unsealing") and self.gate.state()==expected,"Admission already occurred")
+        remaining=base.query("SELECT name FROM sqlite_schema WHERE name GLOB 'stage29_*'")
+        if remaining:
+            rows=verify(base,ORIGINAL)
+            defs=guard_definitions(ORIGINAL)
+            require(len(rows)==1 and rows[0]["cut_id"]==self.cut and
+                    {r["name"] for r in remaining}==set(defs)|{SEAL},"Unexpected seal inventory")
+            require(self.holds("unsealing") and writers.parked() and legacy_ready(self.snapshot()) is True,
+                    "Lost exclusion before release")
+            base.batch([("DROP TRIGGER "+qi(n),[]) for n in sorted(defs)]+[("DROP TABLE "+SEAL,[])])
+        require(not base.query("SELECT name FROM sqlite_schema WHERE name GLOB 'stage29_*'"),"Seal remains")
+        self.move("unsealing","aborting")
+        self.abort_unsealed(base)
+
     def verify(self,cfg,anchor,phase):
         r=self.read()
         return bool(anchor and cfg["cut_id"]==self.cut and r["phase"]==phase and r["anchor"]==anchor)
@@ -124,8 +167,7 @@ class Session:
         if not overlay_states or set(overlay_states)!=set(writers.JOBS):
             raise RuntimeError("Missing explicit target state")
         self.move("backed_up","opening")
-        self.gate.switch(cfg["epoch"]-1,"overlay",roles_verified=True,backup_verified=True,
-                         quota_verified=True,all_writers_routed=True)
+        self.admit_once(cfg["epoch"])
         def ready(mode):
             return (mode=="overlay" and self.verify(cfg,digest,"opening") and
                     self.gate.state()[0]==dict(mode=mode,epoch=cfg["epoch"],closed=0) and
