@@ -63,7 +63,10 @@ def set_route(session,cfg,anchor,enable):
     from .prepare_inactive_roles import BINDINGS
     if type(enable)!=bool or validate_config(cfg)["bindings"]!=BINDINGS:
         raise RuntimeError("Unexpected route")
-    phase="backed_up" if enable else "verified"
+    phase="backed_up" if enable else session.read()["phase"]
+    if not enable and phase!="verified":
+        if phase not in ("backed_up","opening") or session.gate.state()!=({"mode":"legacy","epoch":0,"closed":1},[]):
+            raise RuntimeError("Cannot cancel an admitted route")
     if not session.verify(cfg,anchor,phase) or not wc.parked():
         raise RuntimeError("Missing exclusive deployment window")
     config="STAGE29_RUNTIME_CONFIG"
