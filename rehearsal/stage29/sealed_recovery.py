@@ -23,6 +23,21 @@ def budget(size, usage, reads, writes, rows, nbytes):
     return cap.check(size, usage, rows, nbytes)
 
 
+def remaining(rb, base, meta, data):
+    """Reserve growth only for records not already verified on the sealed source."""
+    import json
+    count = size = 0
+    for table, part in data.items():
+        m = meta[table]
+        keys = [rb.key(m, row) for row in part["rows"] + part["deleted"]]
+        current = rb.get_many(base, table, m, keys)
+        rows = [row for row in part["rows"] if current.get(tuple(rb.key(m,row))) != row]
+        deleted = [row for row in part["deleted"] if tuple(rb.key(m,row)) in current]
+        count += len(rows) + len(deleted)
+        size += len(json.dumps(dict(rows=rows, deleted=deleted, seq=part["seq"]), ensure_ascii=False).encode())
+    return count, size
+
+
 def recover(account, token, analytics_token, cfg, initial_sequences, verify_exclusion,
             *, expected_plan=None):
     """Caller holds durable exclusive coordinator lease and independent backup.
@@ -44,7 +59,9 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
                                expected_name=b["name"], allowed_ids={b["id"]})
     base = clients["baseline"]
     usage = account_usage(account, analytics_token)
-    rows, nbytes = cap.MAX_TRIAL_ROWS, cap.MAX_TRIAL_BYTES
+    # Read-only discovery must not demand space for a hypothetical maximum.
+    # Check actual rows and bytes before creating any writable connection.
+    rows, nbytes = 0, 0
 
     def guard():
         rb.require(verify_exclusion(cfg) is True, "Missing exclusive fence or checkpoint")
@@ -79,6 +96,7 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
     nbytes = sum(len(json.dumps(v, ensure_ascii=False).encode()) for v in data.values())
     result = dict(plan_digest=fingerprint, rows=rows, serialized_bytes=nbytes,
                   source_still_sealed=True, gate_opened=False)
+    rows, nbytes = remaining(rb, base, meta, data)
     guard()
     if expected_plan is None:
         return dict(result, applied=False)
@@ -91,8 +109,11 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
     clients["baseline"] = base = writer
 
     def before_batch(statements):
-        nonlocal usage
+        nonlocal usage, rows, nbytes
         usage = account_usage(account, analytics_token)
+        current_size = base._req("", None)["file_size"]
+        if current_size + 3*nbytes + 8192*rows + 1_000_000 > cap.LIMIT-cap.MIN_REMAINING:
+            rows, nbytes = remaining(rb, base, meta, data)
         guard()
         rb.closed(clients, cfg)
         rb.require(rb.verify(base, ORIGINAL)[0]["cut_id"] == cfg["cut_id"], "Seal changed")
@@ -100,5 +121,6 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
     summary = rb.reconcile(clients, cfg, meta, data, access=access, before_batch=before_batch)
     rb.require(snapshot()[2] == fingerprint, "Delta changed during recovery")
     rb.verify_reconciled(clients, cfg, meta, data)
+    rows, nbytes = 0, 0
     guard()
     return dict(result, applied=True, **{k: summary[k] for k in ("batches", "mutations")})
