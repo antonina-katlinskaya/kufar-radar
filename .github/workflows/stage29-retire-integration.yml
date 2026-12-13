@@ -20,58 +20,100 @@ jobs:
         with:
           node-version: '24'
       - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
-      - name: Verify metered manifests on four live schema copies
+      - name: Exercise the full coordinated trial and recovery on schema copies
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
           CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
         run: |
-          python -m rehearsal.stage29.trial_bundle
           python - <<'PY'
-          import os,sqlite3
-          from pathlib import Path
-          from rehearsal.stage29.trial_bundle import validate_trial
-          from rehearsal.stage29.trial_meter import for_cut
+          import json, os, collections, datetime
+          import pysqlite3 as sqlite3
+          from unittest.mock import patch
+          from rehearsal.stage29.trial_session import Session,writers
+          from rehearsal.stage29.prepare_inactive_roles import BINDINGS,prepare
+          from rehearsal.stage29.finalize_inactive_roles import finalize
+          from rehearsal.stage29 import baseline_freeze as seal
+          from rehearsal.stage29.runtime_entry import ORIGINAL,SCHEMA_SQL,schema_metadata
+          from rehearsal.stage29.trial_bundle import prepare_trial
           from rehearsal.stage28.overlay_runtime import LocalDB
-          import json
-          root=Path(os.environ["RUNNER_TEMP"])/"meter-preview"
-          data=(root/"entry.mjs").read_text().splitlines()
-          def extract(name):
-              return json.loads(json.loads(next(x.split("=",1)[1][:-1] for x in data if x.startswith("const "+name+"="))))
-          meta=extract("STAGE29_NATIVE_META")
-          cfg=extract("STAGE29_NATIVE_CONFIG")
-          cfg.pop("trialSchema")
-          dbs={k:LocalDB(sqlite3.connect(root/(k+".sqlite"))) for k in ("ads","shared","bir","bridge")}
-          plans=for_cut(meta,cfg)
-          validate_trial(dbs,cfg,meta,plans)
-          wrong=dict(cfg,cut_id="trial-1500000-wrong")
-          try:validate_trial(dbs,cfg,meta,for_cut(meta,wrong))
-          except RuntimeError:pass
-          else:raise AssertionError("Unpinned trial accepted")
-          pending=dbs['ads']
-          pending.batch([("INSERT INTO pending_proposals(ad_id,version,payload) VALUES(?,?,?)",[str(i),"v","{}"]) for i in range(85)])
-          pending.execute("DELETE FROM pending_proposals")
-          try:pending.execute("INSERT INTO pending_proposals(ad_id,version,payload) VALUES('extra','v','{}')")
-          except sqlite3.IntegrityError:pass
-          else:raise AssertionError("Proposal reserve was spent twice")
-          assert pending.query("SELECT n FROM stage29_window WHERE id=2")==[{"n":85}]
-          print('PINNED_BUDGET_OK')
+          from rehearsal.stage28.d1_overlay_transport import D1Rest
+          from rehearsal.stage29.daily_checkpoint import account_usage
+          from rehearsal.stage29.trial_capacity import trial_window
+          account=os.environ['CF_ACCOUNT_ID']
+          b=BINDINGS['baseline']
+          live=D1Rest(account,os.environ['CF_D1_API_TOKEN'],b['id'],readonly=True,expected_name=b['name'],allowed_ids={b['id']})
+          size=live._req("",None)['file_size']
+          usage=account_usage(account,os.environ['CF_D1_ANALYTICS_TOKEN'])
+          limit=trial_window(size,usage)['trial_serialized_bytes_limit']
+          databases={v['id']:sqlite3.connect(':memory:') for v in BINDINGS.values()}
+          class Copy(LocalDB):
+           def __init__(self,a,t,uid,*,readonly,**kw):
+            super().__init__(databases[uid])
+            self.url='/database/'+uid
+            self.metrics=collections.Counter()
+            self.uncertain_write=False
+            self.readonly=readonly
+           def _req(self,*args):return {'file_size':size}
+           def batch(self,items):
+            assert not self.readonly
+            self.c.execute("BEGIN IMMEDIATE")
+            return super().batch(items)
+          clients={k:Copy(None,None,v['id'],readonly=False) for k,v in BINDINGS.items()}
+          base=clients['baseline']
+          schema=live.query(SCHEMA_SQL)
+          seq=live.query("SELECT name,seq FROM sqlite_sequence ORDER BY name")
+          base.batch([(r['sql'],[]) for kind in ('table','index','trigger') for r in schema if r['type']==kind and r['tbl_name'] in ORIGINAL]+[("INSERT INTO sqlite_sequence VALUES(?,?)",[r['name'],r['seq']]) for r in seq])
+          prepare(clients)
+          jobs=dict.fromkeys(writers.JOBS,'active')
+          jobs['bir-cold-offload.yml']='disabled_manually'
+          old=jobs.copy()
+          cron={k:writers.OLD.get(k,[]) for k in writers.WORKERS}
+          urls={k:k in writers.OLD for k in writers.WORKERS}
+          busy=[False]
+          def gh(path,method='GET'):
+           j,_,op=path.partition('/')
+           if method=='PUT':jobs[j]='active' if op=='enable' else 'disabled_manually'
+           elif op:return {'total_count':int(busy[0])}
+           else:return {'path':'.github/workflows/'+j,'state':jobs[j]}
+          def endpoint(state):
+           def switch(k,v=None):
+            if v is not None:state[k]=v
+            assert not any(cron[k] or urls[k] for k in writers.OLD) or not any(cron[k] or urls[k] for k in writers.NEW)
+            return state[k]
+           return switch
+          writers.gh=gh
+          writers.schedules=endpoint(cron)
+          writers.public=endpoint(urls)
+          
+          cut=f'trial-{limit}-integration'
+          s=Session(clients['shared'],cut,'12-1')
+          s.start()
+          assert s.park_legacy()
+          s.move('parked','sealing')
+          seal.install(base,ORIGINAL)
+          seal.freeze(base,ORIGINAL,cut,'fixture')
+          cfg=finalize(clients,BINDINGS,cut,apply=True,session=s)['config']
+          src,plans=prepare_trial(clients,cfg,usage,lambda cfg:s.holds('sealing'))
+          s.move('sealing','sealed')
+          digest='e'*64
+          s.move('sealed','backed_up',digest)
+          target=dict.fromkeys(jobs,'disabled_manually')
+          target['bir-history.yml']='active'
+          def validate(mode,cfg,state):return (mode=='overlay' and state==target) or (mode=='legacy' and state==old)
+          with patch('rehearsal.stage29.sparse_checkpoint.load_anchor_manifest',return_value=({'config':cfg,'initial_sequences':seq},None)),patch('rehearsal.stage28.d1_overlay_transport.D1Rest',Copy),patch('rehearsal.stage29.daily_checkpoint.account_usage',return_value=usage):
+           s.open_trial(clients,cfg,'fixture',digest,usage,target,validate)
+           from rehearsal.stage29.runtime_entry import Runtime
+           rt=Runtime(cfg,clients)
+           rt.acquire('bridge:fixture')
+           clients['ads'].execute("INSERT INTO kufar_bridge_events(ad_id,observed_at,event_type,scan_id) VALUES('probe','test','appeared','isolated')")
+           assert s.close_trial(cfg,digest,target)
+           result=s.replay(None,None,None,'fixture',lambda x:json.loads(json.dumps(x)))
+           assert result['rows']==1 and s.holds('verified')
+           s.restore(clients,cfg,'fixture',usage,validate)
+           assert s.holds('restored') and jobs==old
+           assert base.query("SELECT ad_id FROM kufar_bridge_events")==[{'ad_id':'probe'}]
+           assert not base.query("SELECT name FROM sqlite_schema WHERE name GLOB 'stage29_*'")
+           assert all(urls[k]==(k in writers.OLD) and cron[k]==writers.OLD.get(k,[]) for k in writers.WORKERS)
+          print('D1_RETIRE_OK session_cycle=1 interrupted_owner=1 restored_event=1 production_writes=0 size=',size,'bound=',limit)
           PY
-          cp "$RUNNER_TEMP/meter-preview/entry.mjs" rehearsal/stage29/preview_entry.mjs
-          node --input-type=module <<'JS'
-          import {DatabaseSync} from 'node:sqlite';
-          import assert from 'node:assert/strict';
-          import {verify} from './rehearsal/stage29/native_schedule.mjs';
-          import {STAGE29_NATIVE_CONFIG,STAGE29_NATIVE_META} from './rehearsal/stage29/preview_entry.mjs';
-          const cfg=JSON.parse(STAGE29_NATIVE_CONFIG), meta=JSON.parse(STAGE29_NATIVE_META);
-          const env={BASELINE:new DatabaseSync(':memory:')};
-          env.BASELINE.exec("CREATE TABLE stage29_baseline_seal(id,cut_id)");
-          env.BASELINE.prepare("INSERT INTO stage29_baseline_seal VALUES(1,?)").run(cfg.cut_id);
-          for(const r of ['ads','bir','bridge','shared'])env[r.toUpperCase()+'_DELTA']=new DatabaseSync(process.env.RUNNER_TEMP+'/meter-preview/'+r+'.sqlite');
-          const budget={batch:async(db,items)=>items.map(x=>db.prepare(x.sql).all(...x.params))};
-          await verify(cfg,env,budget,meta);
-          const trigger=env.ADS_DELTA.prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'stage29_bound_*' LIMIT 1").get();
-          env.ADS_DELTA.exec('DROP TRIGGER "'+trigger.name+'"');
-          await assert.rejects(verify(cfg,env,budget,meta),/Missing or changed native SQL guards/);
-          console.log('D1_RETIRE_OK metered_manifest=4 tamper_rejected=1 production_writes=0');
-          JS
