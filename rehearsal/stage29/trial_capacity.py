@@ -6,7 +6,7 @@ with a separate verified rollback coordinator, independent backup and fence.
 """
 from datetime import datetime,timezone
 LIMIT=500_000_000
-MIN_REMAINING=8_000_000
+MIN_REMAINING=7_000_000
 MAX_TRIAL_ROWS=500
 MAX_TRIAL_BYTES=1_500_000
 READ_RESERVE=500_000
