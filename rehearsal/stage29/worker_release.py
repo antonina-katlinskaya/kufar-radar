@@ -57,6 +57,64 @@ def settings(client,kind,enabled):
     return name,items
 
 
+def stage_trial(session,clients,cfg,anchor,digest,enable):
+    """Change native code only while both schedules and endpoints are parked."""
+    from . import writer_control as writers, trial_meter
+    from .runtime_entry import Runtime,schema_metadata
+    from .sparse_checkpoint import load_anchor_manifest
+    from .trial_bundle import native_entry,validate_trial
+    check(type(enable) is bool and cfg["bindings"]==BINDINGS and clients["shared"] is session.db,
+          "Unexpected native target")
+    manifest,_=load_anchor_manifest(anchor,digest)
+    check(manifest["config"]==cfg and manifest["initial_sequences"],"Wrong native anchor")
+    phase=session.read()["phase"]
+    check(phase in (("backed_up",) if enable else ("backed_up","opening","retired")),"Wrong phase")
+    gate=dict(mode="overlay",epoch=cfg["epoch"],closed=1) if phase=="retired" else dict(
+        mode="legacy",epoch=cfg["epoch"]-1,closed=1)
+    account=os.environ["CF_ACCOUNT_ID"]
+    check(re.fullmatch("[a-f0-9]{32}",account) and
+          all(c.url.endswith("/accounts/"+account+"/d1/database/"+BINDINGS[r]["id"])
+              and not c.uncertain_write for r,c in clients.items()),"Wrong account or unresolved D1 write")
+    def exclusive():
+        check(session.verify(cfg,digest,phase) and session.gate.state()==(gate,[]) and writers.parked(),
+              "Lost deployment exclusion")
+    exclusive()
+    rt=Runtime(cfg,clients)
+    meta,_=schema_metadata(rt.base)
+    plans=trial_meter.for_cut(meta,cfg)
+    if enable:validate_trial(clients,cfg,meta,plans)
+    off={n:(ROOT/n).read_bytes() for n in FILES}
+    on={**off,ENTRY:native_entry(cfg,meta,plans).encode()}
+    variants={False:off,True:on}
+    with httpx.Client(base_url=f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/",
+                      headers={"Authorization":"Bearer "+os.environ["CF_WORKERS_API_TOKEN"]},timeout=45) as c:
+        def inspect(kind):
+            name="bir-overlay-native-"+kind
+            modules=module_map(c.get(name))
+            check(modules==off or modules==on,"Unrecognized native version")
+            active=modules==on
+            return active,settings(c,kind,active)
+        prior={kind:inspect(kind) for kind in KINDS}
+        for kind in (KINDS if enable else reversed(KINDS)):
+            exclusive()
+            active,(name,items)=inspect(kind)
+            check((active,(name,items))==prior[kind],"Concurrent native change")
+            if active==enable:continue
+            bindings=[{k:v for k,v in b.items() if k!="database_id"} for b in items if b["type"]!="secret_text"]
+            for b in bindings:
+                if b["name"]=="STAGE29_NATIVE_ENABLED":b["text"]=str(int(enable))
+            metadata=dict(main_module=ENTRY,compatibility_date="2026-12-01",compatibility_flags=[],
+                          keep_bindings=["secret_text"],bindings=bindings)
+            files={"metadata":(None,json.dumps(metadata),"application/json")}
+            files.update({n:(n,b,"application/javascript+module") for n,b in variants[enable].items()})
+            response=c.put(name,files=files)
+            check(response.is_success and response.json().get("success"),"Native upload unconfirmed")
+            check(inspect(kind)[0]==enable,"Native readback failed")
+        exclusive()
+        check(all(inspect(k)[0]==enable for k in KINDS),"Incomplete native deployment")
+    return True
+
+
 def release_inactive():
     account=os.environ["CF_ACCOUNT_ID"]
     check(re.fullmatch("[a-f0-9]{32}",account),"Wrong account")
