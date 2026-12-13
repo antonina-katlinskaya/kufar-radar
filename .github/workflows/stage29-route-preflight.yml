@@ -1,0 +1,22 @@
+name: Stage 29 route admission
+on:
+  push:
+    branches: [rehearsal/stage29-readiness]
+    paths: ['.github/workflows/stage29-route-preflight.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  routes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check existing production route prerequisites
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGE29_RUNTIME_ENABLED: ${{ vars.STAGE29_RUNTIME_ENABLED }}
+          STAGE29_CONFIG_JSON: ${{ vars.STAGE29_RUNTIME_CONFIG }}
+        run: python -m rehearsal.stage29.anchor_control inspect
