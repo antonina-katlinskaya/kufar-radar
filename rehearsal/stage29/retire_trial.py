@@ -19,7 +19,7 @@ def guards(db, role):
     require({"overlay_identity","overlay_revision"} <= tables, "Missing control schema")
     if role == "shared":
         require(CONTROL <= tables, "Incomplete shared gate")
-        tables -= CONTROL
+        tables -= CONTROL | {'stage29_session'}
     result = {}
     for table in sorted(tables):
         require(re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]*",table), "Unexpected table name")
