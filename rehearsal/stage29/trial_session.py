@@ -46,6 +46,10 @@ class Session:
     def start(self):
         require(self.gate.state()==({"mode":"legacy","epoch":0,"closed":1},[]),"Unprepared shared gate")
         require(not schema(self.db),"Another trial session exists")
+        from rehearsal.stage28.d1_overlay_transport import D1Rest
+        if isinstance(self.db,D1Rest):
+            from .trial_capacity import before_parking
+            before_parking(self.cut)
         snapshot=writers.states()
         for name in writers.WORKERS:
             require(writers.schedules(name)==writers.OLD.get(name,[]) and
