@@ -44,19 +44,56 @@ def anchor_failed(cfg):
     print("PRE_ADMISSION_RESTORE_CONFIRMED")
 
 
+def variables_token():
+    token=os.getenv("STAGE29_VARIABLES_TOKEN")
+    if not token:raise RuntimeError("No repository Variables credential")
+    return token
+
+
+def route_values():
+    url=github()+"/actions/variables?per_page=100"
+    result=wc.request(url,variables_token())
+    if result["total_count"]!=len(result["variables"]):raise RuntimeError("Incomplete variable inventory")
+    return {x["name"]:x["value"] for x in result["variables"]
+            if x["name"] in ("STAGE29_RUNTIME_CONFIG","STAGE29_RUNTIME_ENABLED")}
+
+
+def set_route(session,cfg,anchor,enable):
+    from .runtime_entry import validate_config
+    from .prepare_inactive_roles import BINDINGS
+    if type(enable)!=bool or validate_config(cfg)["bindings"]!=BINDINGS:
+        raise RuntimeError("Unexpected route")
+    phase="backed_up" if enable else "verified"
+    if not session.verify(cfg,anchor,phase) or not wc.parked():
+        raise RuntimeError("Missing exclusive deployment window")
+    config="STAGE29_RUNTIME_CONFIG"
+    flag="STAGE29_RUNTIME_ENABLED"
+    value=json.dumps(cfg,sort_keys=True,separators=(",",":"))
+    original=route_values()
+    if original.get(config,value)!=value or original.get(flag,"0") not in ("0","1"):
+        raise RuntimeError("Refuse to replace unrelated route settings")
+    if original.get(flag)=="1" and original.get(config)!=value:
+        raise RuntimeError("Unknown active route")
+    def put(key,val):
+        if not session.verify(cfg,anchor,phase) or route_values()!=original:
+            raise RuntimeError("Route ownership changed")
+        if original.get(key)==val:return
+        url=github()+"/actions/variables"
+        exists=key in original
+        wc.request(url+"/"+key if exists else url,variables_token(),
+                   "PATCH" if exists else "POST",dict(name=key,value=val))
+        original[key]=val
+        if route_values()!=original:raise RuntimeError("Variable readback mismatch")
+    if enable:put(config,value)
+    put(flag,"1" if enable else "0")
+
+
 def inspect():
     print("LEGACY_HEAD",legacy_inventory(),flush=True)
-    ready=os.getenv("STAGE29_RUNTIME_ENABLED")=="1"
-    configured=bool(os.getenv("STAGE29_CONFIG_JSON"))
-    print("GITHUB_ROUTE",ready,configured,flush=True)
-    # Only confirm availability; never fetch or display any secret values.
-    for route in ("variables/STAGE29_RUNTIME_CONFIG","variables/STAGE29_RUNTIME_ENABLED"):
-        try:
-            wc.request(github()+"/actions/"+route,os.environ["GH_TOKEN"])
-            print("VARIABLE_API",route,"readable")
-        except RuntimeError as error:
-            print("VARIABLE_API",route,str(error).split()[-1])
-    if not ready or not configured:raise SystemExit("Candidate main workflow jobs would be skipped")
+    current=route_values()
+    if current.get("STAGE29_RUNTIME_ENABLED","0")!="0" or current.get("STAGE29_RUNTIME_CONFIG"):
+        raise RuntimeError("Unexpected pre-existing route")
+    print("VARIABLE_INVENTORY_OK no activation or secret values printed")
 
 
 if __name__=="__main__":
