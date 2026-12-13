@@ -65,8 +65,16 @@ def plan(meta,size,usage):
     from rehearsal.stage28.overlay_runtime import APPEND
     window=trial_window(size,usage)
     # Empty table envelopes, 64-bit sequences and JSON separators.
-    available=window["trial_serialized_bytes_limit"]-256*sum(m["base"] for m in meta.values())
-    if sum(x[0] for x in SHARES.values())!=window["trial_rows_limit"] or sum(x[1] for x in SHARES.values())!=100:
+    return pinned_plan(meta,window["trial_serialized_bytes_limit"])
+
+
+def pinned_plan(meta,limit):
+    from rehearsal.stage28.overlay_runtime import APPEND
+    from .trial_capacity import MAX_TRIAL_BYTES, MAX_TRIAL_ROWS
+    if type(limit)!=int or not 50000<=limit<=MAX_TRIAL_BYTES or limit%50000:
+        raise ValueError("Invalid sealed payload budget")
+    available=limit-256*sum(m["base"] for m in meta.values())
+    if sum(x[0] for x in SHARES.values())!=MAX_TRIAL_ROWS or sum(x[1] for x in SHARES.values())!=100:
         raise RuntimeError("Trial allocation mismatch")
     return {r:statements(inventory(meta,r,APPEND),n,available*p//100) for r,(n,p) in SHARES.items()}
 
@@ -82,6 +90,8 @@ def install(clients,cfg,meta,size,usage,check_exclusive):
     from .d1_cutover_gate import RemoteGate
     from rehearsal.stage28.overlay_runtime import APPEND
     plans=plan(meta,size,usage)
+    if plans!=for_cut(meta,cfg):
+        raise RuntimeError("Recalculate pinned window before installation")
     expected=({"mode":"legacy","epoch":cfg["epoch"]-1,"closed":1},[])
     gate=RemoteGate(clients["shared"])
     for role,stmts in plans.items():
@@ -101,3 +111,9 @@ def install(clients,cfg,meta,size,usage,check_exclusive):
     if gate.state()!=expected or check_exclusive(cfg) is not True:
         raise RuntimeError("Trial installation not confirmed")
     return plans
+
+
+def for_cut(meta,cfg):
+    match=re.fullmatch(r"trial-([1-9][0-9]{4,6})-[A-Za-z0-9._-]+",cfg["cut_id"])
+    if not match:raise ValueError("Missing pinned trial window")
+    return pinned_plan(meta,int(match.group(1)))
