@@ -1,0 +1,240 @@
+"""Single-owner handoff between writer parking, encrypted anchor and recovery."""
+import json,os,time
+from datetime import datetime,timezone
+from . import writer_control as writers,anchor_control as routes,baseline_freeze as seal
+from .trial_session import Session,require
+from .runtime_entry import ORIGINAL,schema_metadata
+from .trial_capacity import before_seal,before_parking
+from .trial_meter import check_bir_batch
+from .prepare_inactive_roles import BINDINGS,plan,verify
+from .finalize_inactive_roles import finalize
+from .trial_bundle import prepare_trial
+from .daily_checkpoint import account_usage
+from .sparse_checkpoint import load_anchor_manifest
+from rehearsal.stage28.d1_overlay_transport import D1Rest
+
+def usage():
+    return account_usage(os.environ["CF_ACCOUNT_ID"],os.environ["CF_D1_ANALYTICS_TOKEN"])
+
+def connections():
+    return {role:D1Rest(os.environ["CF_ACCOUNT_ID"],os.environ["CF_D1_API_TOKEN"],b["id"],
+            readonly=False,expected_name=b["name"],allowed_ids={b["id"]}) for role,b in BINDINGS.items()}
+
+def ready(mode,cfg,states):
+    values=routes.route_values()
+    return (set(states)==set(writers.JOBS) and bool(routes.legacy_inventory()) and
+            (values.get("STAGE29_RUNTIME_ENABLED","0")=="0" if mode=="legacy" else
+             mode=="overlay" and values.get("STAGE29_RUNTIME_ENABLED")=="1" and
+             json.loads(values["STAGE29_RUNTIME_CONFIG"])==cfg))
+
+def preflight(clients,owner):
+    routes.inspect()
+    base=clients["baseline"]
+    limit=before_seal(base._req("",None)["file_size"],usage())["trial_serialized_bytes_limit"]
+    cut=f"trial-{limit}-{owner}"
+    before_parking(cut)
+    meta,_=schema_metadata(base)
+    check_bir_batch(base,meta,limit)
+    require(seal.user_tables(base)==ORIGINAL,"Unexpected source")
+    for role in sorted(set(BINDINGS)-{"baseline"}):
+        _,schema=plan(meta,role)
+        verify(clients[role],schema,role,meta)
+    return Session(clients["shared"],cut,owner)
+
+def prepare(clients,owner):
+    s=preflight(clients,owner)
+    base=clients["baseline"]
+    require(writers.idle(),"Active GitHub writers")
+    target(writers.states())
+    s.start()
+    try:
+        if not s.park_legacy():
+            for _ in range(12):
+                time.sleep(5)
+                if s.park_legacy():break
+            require(s.holds("parked"),"Collectors still active")
+        before_parking(s.cut)
+        require(ready("legacy",None,s.snapshot()) and writers.parked(),"Lost legacy exclusion")
+        s.move("parked","sealing")
+        seal.install(base,ORIGINAL,seal=(s.cut,datetime.now(timezone.utc).isoformat()))
+        cfg=finalize(clients,BINDINGS,s.cut,apply=True,session=s)["config"]
+        prepare_trial(clients,cfg,usage(),lambda c:c==cfg and s.holds("sealing") and writers.parked())
+        s.move("sealing","sealed")
+        return cfg
+    except Exception:
+        if base.uncertain_write or s.db.uncertain_write:raise
+        legacy=lambda snap:ready("legacy",None,snap)
+        require(legacy(s.snapshot()),"Legacy route changed")
+        if s.holds("sealing") and seal.SEAL in seal.user_tables(base):
+            s.abort_before_admission(base,legacy)
+        elif s.read()["phase"] in ("parking","parked","sealing"):
+            s.abort_unsealed(base)
+        raise
+
+def target(snapshot):
+    states=dict(snapshot)
+    for job in ("bir-separate-storage-proof.yml","bir-cold-offload.yml","bir-lossless-migration.yml","optimize-new-d1.yml",
+                "bir-backup.yml","bir-permanent-backup.yml","maintenance-recovery.yml"):
+        states[job]="disabled_manually"
+    for job in ("bir-history.yml","bir-detail-nightly.yml","radar.yml","price-alerts.yml"):
+        require(states[job]=="active","Missing scheduled writer")
+    return states
+
+def admit(s,clients,cfg,anchor,digest):
+    manifest,_=load_anchor_manifest(anchor,digest)
+    require(manifest["config"]==cfg and manifest["initial_sequences"],"Wrong publication")
+    states=target(s.snapshot())
+    s.move("sealed","backed_up",digest)
+    s.open_trial(clients,cfg,anchor,digest,usage(),states,ready)
+
+def recover(s,clients,cfg,anchor,save):
+    phase=s.read()["phase"]
+    if phase=="restored":return
+    legacy=lambda snap:ready("legacy",cfg,snap)
+    if phase in ("sealed","unsealing","aborting"):
+        s.abort_before_admission(clients["baseline"],legacy)
+        return
+    digest=s.read()["anchor"]
+    require(load_anchor_manifest(anchor,digest)[0]["config"]==cfg,"Wrong rollback source")
+    if phase in ("backed_up","opening") and s.gate.state()==(dict(mode="legacy",epoch=0,closed=1),[]):
+        s.cancel_staging(clients,cfg,anchor,digest,legacy)
+        return
+    if phase in ("opening","trial","closing"):
+        for attempt in range(5):
+            if s.close_trial(cfg,digest,target(s.snapshot())):break
+            time.sleep(5)
+        require(s.holds("closed"),"Unresolved writer or proposal")
+    if s.read()["phase"] in ("closed","retiring","retired","replaying"):
+        s.replay(os.environ["CF_ACCOUNT_ID"],os.environ["CF_D1_API_TOKEN"],
+                 os.environ["CF_D1_ANALYTICS_TOKEN"],anchor,save)
+    s.restore(clients,cfg,anchor,usage(),ready)
+    require(s.holds("restored"),"Incomplete legacy restoration")
+
+def observe(s,clients,cfg,since):
+    from .trial_capacity import check
+    end=time.monotonic()+18*60
+    while time.monotonic()<end:
+        require(s.holds("trial"),"Trial ownership changed")
+        check(clients["baseline"]._req("",None)["file_size"],usage(),500,int(s.cut.split("-")[1]))
+        ticks=clients["shared"].query("SELECT kind,state FROM stage29_tick_runs")
+        require(not any(t["state"]=="failed" for t in ticks),"Cloudflare collection failed")
+        passed=set()
+        for job in ("radar.yml","bir-history.yml","price-alerts.yml"):
+            runs=writers.gh(job+"/runs?branch=main&per_page=10")["workflow_runs"]
+            for r in runs:
+                if r["created_at"]<=since or r["status"]!="completed":continue
+                require(r["conclusion"]=="success","GitHub workflow failed")
+                jobs=writers.request(routes.github()+"/actions/runs/"+str(int(r["id"]))+"/jobs",os.environ["GH_TOKEN"])["jobs"]
+                if any(j["name"].endswith("_overlay") and j["conclusion"]=="success" for j in jobs):
+                    passed.add(job)
+        if ({"radar.yml","bir-history.yml","price-alerts.yml"}<=passed and
+            {t["kind"] for t in ticks if t["state"]=="completed"}=={"bir","bridge"} and
+            not s.gate.state()[1] and not clients["ads"].query("SELECT ad_id FROM pending_proposals LIMIT 1") and
+            clients["bir"].query("SELECT 1 FROM bir_scans WHERE status='ok' LIMIT 1") and
+            clients["bridge"].query("SELECT 1 FROM kufar_import_scans WHERE status='ok' LIMIT 1")):
+            return
+        time.sleep(45)
+    raise RuntimeError("Trial expired without complete native and GitHub evidence")
+
+def confirm(s,clients,cfg,anchor,digest):
+    import tempfile
+    from pathlib import Path
+    from .checkpoint_release import run
+    from .trial_capacity import check
+    from .trial_bundle import validate_trial
+    from .trial_meter import for_cut
+    require(s.verify(cfg,digest,"trial"),"Trial no longer active")
+    with tempfile.TemporaryDirectory() as tmp:
+        path=Path(tmp)/"config.json"
+        path.write_text(json.dumps(cfg))
+        os.environ["STAGE29_RUNTIME_CONFIG"]=str(path)
+        run("publish",Path(tmp),trial=True)
+    states=target(s.snapshot())
+    require(writers.states()==states and ready("overlay",cfg,states),"Route drift")
+    require(writers.park(states,lambda:s.verify(cfg,digest,"trial")),"Cannot isolate confirmation")
+    require(s.gate.state()==(dict(mode="overlay",epoch=cfg["epoch"],closed=0),[]),"Active owner")
+    require(not clients["ads"].query("SELECT ad_id FROM pending_proposals LIMIT 1"),"Pending proposals")
+    require(not clients["shared"].query("SELECT kind FROM stage29_tick_runs WHERE state!='completed' LIMIT 1"),"Incomplete collection")
+    meta,_=schema_metadata(clients["baseline"])
+    validate_trial(clients,cfg,meta,for_cut(meta,cfg))
+    check(clients["baseline"]._req("",None)["file_size"],usage(),500,int(s.cut.split("-")[1]))
+    require(writers.parked() and s.verify(cfg,digest,"trial"),"Confirmation lost exclusion")
+    s.move("trial","confirmed")
+    finish(s,clients,cfg,digest)
+
+def finish(s,clients,cfg,digest):
+    from .trial_meter import METER
+    states=target(s.snapshot())
+    for job in ("bir-backup.yml","bir-permanent-backup.yml","maintenance-recovery.yml"):
+        states[job]="active"
+    def valid(mode):
+        return mode=="overlay" and s.verify(cfg,digest,"confirmed") and ready(mode,cfg,states)
+    require(valid("overlay"),"Missing confirmed receipt")
+    for role in ("ads","bridge","bir","shared"):
+        db=clients[role]
+        rows=db.query(f"SELECT confirmed FROM {METER}")
+        require(len(rows)==(2 if role in ("ads","bridge") else 1),"Bad meter")
+        if not all(r["confirmed"]==1 for r in rows):
+            require(writers.parked() and valid("overlay") and not s.gate.state()[1],"Lost isolation")
+            db.execute(f"UPDATE {METER} SET confirmed=1 WHERE confirmed=0")
+            require(db.query(f"SELECT confirmed FROM {METER}")==[{"confirmed":1}]*len(rows),"Unconfirmed role")
+    writers.resume(s.snapshot(),"overlay",valid,overlay_states=states)
+
+def main():
+    import subprocess,sys,tempfile
+    from pathlib import Path
+    mode=sys.argv[1]
+    require(os.environ["GITHUB_REPOSITORY"]==writers.REPO and os.environ["GITHUB_REF"]=="refs/heads/main",
+            "Only installed main workflows can control the route")
+    owner=os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]
+    clients=connections()
+    if mode=="check":
+        print("Read-only checks passed",preflight(clients,owner).cut)
+        return
+    require(os.getenv("STAGE29_OPERATION")=="reversible-trial","Missing trial request")
+    if mode=="prepare":
+        cfg=prepare(clients,owner)
+        with open(os.environ["GITHUB_OUTPUT"],"a") as f:print("config="+json.dumps(cfg,separators=(",",":")),file=f)
+        return
+    cfg=json.loads(os.environ["CUT_CONFIG"])
+    require(cfg["bindings"]==BINDINGS,"Unexpected bindings")
+    s=Session(clients["shared"],cfg["cut_id"],owner)
+    if s.holds("restored"):return
+    if mode=="rescue" and s.holds("confirmed"):
+        finish(s,clients,cfg,s.read()["anchor"])
+        return
+    digest=os.environ.get("ANCHOR_DIGEST","")
+    tag="bir-stage29-anchor-"+owner
+    def release(*args):
+        return subprocess.check_output(["gh","release",*args,"-R",writers.REPO],text=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp)
+        anchor=root/"anchor"
+        def save(evidence):
+            name="bir-stage29-retirement-"+owner
+            path=root/"receipt.json"
+            path.write_text(json.dumps(evidence,sort_keys=True))
+            try:release("create",name,"--target",os.environ["GITHUB_SHA"],"--draft","--latest=false",
+                        "--title",name,"--notes","Interrupted operations and physical fences",str(path))
+            except subprocess.CalledProcessError:release("view",name)
+            release("download",name,"-p",path.name,"-D",str(root/"proof"))
+            return json.loads((root/"proof"/path.name).read_text())
+        if mode=="rescue" and s.read()["phase"] in ("sealed","unsealing","aborting"):
+            recover(s,clients,cfg,anchor,save)
+            return
+        require(os.environ.get("ANCHOR_TAG")==tag,"Wrong release")
+        release("download",tag,"-D",str(anchor))
+        if mode=="rescue":
+            recover(s,clients,cfg,anchor,save)
+            return
+        require(mode=="trial" and s.holds("sealed"),"Unexpected trial operation")
+        try:
+            since=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            admit(s,clients,cfg,anchor,digest)
+            observe(s,clients,cfg,since)
+            confirm(s,clients,cfg,anchor,digest)
+        except Exception:
+            if not s.holds("confirmed"):recover(s,clients,cfg,anchor,save)
+            raise
+
+if __name__=="__main__":main()

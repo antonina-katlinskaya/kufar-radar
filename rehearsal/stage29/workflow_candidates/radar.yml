@@ -1,0 +1,138 @@
+# Inactive candidate; not located in .github/workflows. Do not install before coordinated cutover.
+name: Radar
+
+# Time-based Radar cadence is owned by the lightweight Cloudflare trigger.
+# GitHub Actions remains callable manually and on relevant production pushes.
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Run even during the night pause (23:00-07:00 Minsk)'
+        type: boolean
+        default: false
+  schedule:
+    # 06:50 Minsk (03:50 UTC) - second night pass.
+    - cron: '50 3 * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'radar/**'
+      - 'notifications/radar_technical.py'
+      - 'tests/test_bir_external_health.py'
+      - 'requirements.txt'
+      - '.github/workflows/radar.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kufar-bir-radar
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    # Night pause 23:00-07:00 Minsk: only the 01:00 pass (Cloudflare trigger at 01:07)
+    # and the 06:50 schedule run. Skipped runs make no Kufar/BIR requests.
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        run: |
+          now=$(TZ=Europe/Minsk date +%H%M)
+          run=true
+          if [ "$now" -ge 2300 ] || [ "$now" -lt 700 ]; then
+            run=false
+            if [ "$now" -ge 100 ] && [ "$now" -lt 130 ]; then run=true; fi
+          fi
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "push" ] || [ "${{ inputs.force }}" = "true" ]; then run=true; fi
+          echo "Minsk time $now -> run=$run"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+  scan:
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && github.ref == 'refs/heads/main' && vars.STAGE29_RUNTIME_ENABLED == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Validate explicit Stage 29 runtime
+        env:
+          STAGE29_RUNTIME_ENABLED: ${{ vars.STAGE29_RUNTIME_ENABLED }}
+          STAGE29_CONFIG_JSON: ${{ vars.STAGE29_RUNTIME_CONFIG }}
+        run: python -m rehearsal.stage29.workflow_config
+      - name: Refresh BIR snapshot before comparison
+        id: bir_refresh
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          BIR_SKIP_IF_FRESH_MINUTES: '10'
+          BIR_FAILURE_REASON_PATH: /tmp/bir-refresh-failure.json
+        run: |
+          for attempt in 1 2 3; do
+            if node rehearsal/stage29/collector_entry.mjs bir; then
+              exit 0
+            fi
+            if python -c 'import json,sys; sys.exit(0 if 7500 in json.load(open(sys.argv[1])).get("codes", []) else 1)' "$BIR_FAILURE_REASON_PATH" 2>/dev/null; then
+              echo "D1 daily quota exhausted; no further attempts until quota reset"
+              exit 1
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "BIR refresh failed after 3 attempts"
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
+      - name: Refresh Kufar bridge before comparison
+        id: kufar_bridge
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          KUFAR_PRIORITY_PROFILES: '11093294,11077002,11080367,8517496,11162944,10704279'
+        run: |
+          for attempt in 1 2; do
+            if node rehearsal/stage29/collector_entry.mjs bridge; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 2 ]; then
+              echo "Kufar bridge refresh failed after 2 attempts"
+              exit 1
+            fi
+            sleep 15
+          done
+      - name: Run radar
+        id: radar_scan
+        env:
+          KUFAR_PROFILE_ID: '11093294'
+          KUFAR_PROFILE_URL: 'https://re.kufar.by/p/ooo-mezhdunarodnaya-rielterskaya-kompaniya-etazhi/11093294'
+          BIR_SEARCH_URL: 'https://birby.by/search-by-parameters/'
+          BIR_REFRESH_MINUTES: '5'
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          HEADLESS: '1'
+          SEND_SCREENSHOTS: '0'
+        run: python -m rehearsal.stage29.consumer_entry radar
+
+      - name: Check owner technical routing
+        if: always()
+        run: python -m unittest discover -s tests -p 'test_radar_technical.py'
+      - name: Deliver owner-only technical faults independently of D1
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          BIR_REFRESH_OUTCOME: ${{ steps.bir_refresh.outcome }}
+          KUFAR_BRIDGE_OUTCOME: ${{ steps.kufar_bridge.outcome }}
+          RADAR_SCAN_OUTCOME: ${{ steps.radar_scan.outcome }}
+          BIR_FAILURE_REASON_PATH: /tmp/bir-refresh-failure.json
+        run: python notifications/radar_technical.py
+
