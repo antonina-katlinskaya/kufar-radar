@@ -11,7 +11,7 @@ ENTRY="stage29/deployment_entry.mjs"
 SCHEDULE="stage29/native_schedule.mjs"
 FILES=(ENTRY,SCHEDULE,"stage29/native_overlay.mjs","stage29/schedule_relay.mjs",
        "stage24/bir.mjs","stage24/bridge.mjs")
-PRIOR="b5e243a496eb28921d982481944f1f9b8b56592d"
+PRIOR="97de821cb214bb599f25bbbcd0d7c1d1000c77aa"
 KINDS=("child","bir","bridge")
 
 
