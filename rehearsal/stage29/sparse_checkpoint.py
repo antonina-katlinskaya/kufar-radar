@@ -81,6 +81,7 @@ def write_anchor(base,archives,packets,cfg,recipients,destination):
         require(len(seal_rows)==1 and seal_rows[0]["cut_id"]==cfg["cut_id"],"Baseline cut differs")
         require(schema_metadata(b)[1]==cfg["schema_digest"],"Baseline schema differs")
         refs=check_refs(db,index)
+        initial_sequences=b.query("SELECT name,seq FROM sqlite_sequence ORDER BY name")
     meta={"cut_id":cfg["cut_id"],"epoch":cfg["epoch"],"schema_digest":cfg["schema_digest"]}
     def build(out):
         assets=[write_db(out,"baseline",base,meta,recipients)]
@@ -90,7 +91,7 @@ def write_anchor(base,archives,packets,cfg,recipients,destination):
         pack=[{"metadata":m,"packet":json.loads(gzip.decompress(p))} for m,p in packets]
         assets.append(write_asset(out,"packets.krb",canonical(pack),{**meta,"kind":"sparse-archive-packets"},recipients))
         (out/"archive-index.json").write_bytes(canonical(index))
-        return {"version":1,"type":"sparse-anchor",**meta,"config":cfg,"archive_index_sha256":sha(canonical(index)),"archive_refs":refs,"packet_report":packet_report,"files":assets}
+        return {"version":1,"type":"sparse-anchor",**meta,"config":cfg,"initial_sequences":initial_sequences,"archive_index_sha256":sha(canonical(index)),"archive_refs":refs,"packet_report":packet_report,"files":assets}
     return publish_atomic(destination,build)
 def load_anchor_manifest(anchor,expected):
     a=Path(anchor);raw=(a/"manifest.json").read_bytes()
