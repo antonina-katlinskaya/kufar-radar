@@ -11,6 +11,7 @@ def native_entry(cfg,meta,plans):
     validate_config(cfg)
     if not cfg["cut_id"].startswith("trial-") or cfg["bindings"]!=BINDINGS:
         raise RuntimeError("Unpinned trial target")
+    if trial_meter.for_cut(meta,cfg)!=plans:raise RuntimeError("Native limits do not match cut")
     schema={r:[s for s,_ in stmts if s.startswith("CREATE ")] for r,stmts in plans.items()}
     compact={t:{k:m[k] for k in ("role","cols","pk","seq","base","triggers")} for t,m in meta.items()}
     src=Path(__file__).with_name("deployment_entry.mjs").read_text()
@@ -61,7 +62,7 @@ def preview():
     window=trial_window(size,usage)
     meta,digest=schema_metadata(base)
     plans=trial_meter.plan(meta,size,usage)
-    cfg=dict(version=1,cut_id="trial-preview",epoch=1,schema_digest=digest,bindings=BINDINGS)
+    cfg=dict(version=1,cut_id=f"trial-{window['trial_serialized_bytes_limit']}-preview",epoch=1,schema_digest=digest,bindings=BINDINGS)
     source=native_entry(cfg,meta,plans)
     out=Path(os.environ["RUNNER_TEMP"])/"meter-preview"
     out.mkdir()
