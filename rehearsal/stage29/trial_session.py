@@ -103,3 +103,97 @@ class Session:
         if not writers.park(active,lambda:self.verify(cfg,anchor,"closing")):return False
         self.move("closing","closed")
         return True
+
+    def open_trial(self,clients,cfg,anchor,digest,usage,overlay_states,route_ready):
+        from .sparse_checkpoint import load_anchor_manifest
+        from .trial_capacity import check
+        from .trial_meter import for_cut
+        from .trial_bundle import validate_trial
+        from .runtime_entry import Runtime,schema_metadata
+        require(self.verify(cfg,digest,"backed_up"),"No verified anchor for this run")
+        require(clients["shared"] is self.db and writers.parked(),"Missing external exclusion")
+        manifest,_=load_anchor_manifest(anchor,digest)
+        require(manifest["config"]==cfg and manifest.get("initial_sequences"),"Anchor binding differs")
+        rt=Runtime(cfg,clients)
+        meta,_=schema_metadata(rt.base)
+        plans=for_cut(meta,cfg)
+        validate_trial(clients,cfg,meta,plans)
+        require(self.gate.state()==({"mode":"legacy","epoch":cfg["epoch"]-1,"closed":1},[]),"Gate changed")
+        require(route_ready("overlay",cfg,overlay_states) is True,"Routing not verified")
+        check(rt.base._req("",None)["file_size"],usage,500,int(self.cut.split("-")[1]))
+        if not overlay_states or set(overlay_states)!=set(writers.JOBS):
+            raise RuntimeError("Missing explicit target state")
+        self.move("backed_up","opening")
+        self.gate.switch(cfg["epoch"]-1,"overlay",roles_verified=True,backup_verified=True,
+                         quota_verified=True,all_writers_routed=True)
+        def ready(mode):
+            return (mode=="overlay" and self.verify(cfg,digest,"opening") and
+                    self.gate.state()[0]==dict(mode=mode,epoch=cfg["epoch"],closed=0) and
+                    route_ready(mode,cfg,overlay_states) is True)
+        require(ready("overlay"),"Trial gate not confirmed")
+        writers.resume(self.snapshot(),"overlay",ready,overlay_states=overlay_states)
+        self.move("opening","trial")
+
+    def replay(self,account,token,analytics,anchor,save_evidence):
+        from .retire_trial import retire_from_anchor
+        from .sealed_recovery import recover_from_anchor
+        args=(account,token,analytics,anchor,self.read()["anchor"])
+        def exclusive(c,d):
+            return self.verify(c,d,"retiring")
+        if self.holds("closed"):self.move("closed","retiring")
+        if self.holds("retiring"):
+            retire_from_anchor(*args,exclusive,save_evidence)
+            self.move("retiring","retired")
+        if self.holds("retired"):
+            preview=recover_from_anchor(*args,lambda c,d:self.verify(c,d,"retired"))
+            self.move("retired","replaying",preview["plan_digest"])
+        require(self.holds("replaying"),"No replay authorized")
+        plan=self.read()["plan"]
+        result=recover_from_anchor(*args,lambda c,d:self.verify(c,d,"replaying"),expected_plan=plan)
+        require(result["applied"] and result["source_still_sealed"] and result["plan_digest"]==plan,
+                "Missing reconciliation receipt")
+        self.move("replaying","verified")
+        return result
+
+    def restore(self,clients,cfg,anchor,usage,legacy_ready):
+        from . import trial_rollback as rb
+        from .trial_capacity import check,MAX_TRIAL_BYTES,MAX_TRIAL_ROWS
+        from .runtime_entry import digest,schema_metadata
+        from .sparse_checkpoint import load_anchor_manifest
+        from .prepare_inactive_roles import BINDINGS
+        from .retire_trial import guards,installed,ROLES
+        from rehearsal.stage28.d1_overlay_transport import D1Rest
+        receipt=self.read()
+        require(receipt["phase"] in ("verified","restoring"),"Unverified replay")
+        manifest,_=load_anchor_manifest(anchor,receipt["anchor"])
+        require(cfg==manifest["config"] and cfg["bindings"]==BINDINGS and self.cut==cfg["cut_id"],
+                "Restoration target changed")
+        require(self.db is clients["shared"] and set(clients)==set(BINDINGS),"Unexpected clients")
+        for role,b in BINDINGS.items():
+            client=clients[role]
+            require(isinstance(client,D1Rest) and client.url.endswith("/database/"+b["id"])
+                    and not client.uncertain_write,"Wrong or uncertain D1 client")
+        base=clients["baseline"]
+        def access(db):
+            require(any(db is c for c in clients.values()),"Unpinned database")
+        def safe(mode):
+            return (mode=="legacy" and self.verify(cfg,receipt["anchor"],"restoring") and
+                    self.gate.state()==(dict(mode="overlay",epoch=cfg["epoch"],closed=1),[])
+                    and legacy_ready(mode,cfg,self.snapshot()) is True)
+        if receipt["phase"]=="verified":
+            require(writers.parked(),"Missing external exclusion")
+            for role in ROLES:
+                require(installed(clients[role])==guards(clients[role],role),"Missing physical fence")
+            meta,_=schema_metadata(base)
+            data=rb.plan(clients,cfg,meta,access=access,max_rows=MAX_TRIAL_ROWS,max_bytes=MAX_TRIAL_BYTES)
+            require(digest({"config":cfg,"delta":data})==receipt["plan"],"Plan changed before release")
+            def before(_):
+                check(base._req("",None)["file_size"],usage,0,0)
+                require(self.holds("verified") and writers.parked() and
+                        legacy_ready("legacy",cfg,self.snapshot()) is True,"Legacy route unavailable")
+            rb.unseal_local(clients,cfg,meta,data,access=access,before_batch=before)
+            self.move("verified","restoring")
+        require(safe("legacy") and not base.query("SELECT name FROM sqlite_schema WHERE name GLOB 'stage29_*'"),
+                "Legacy route cannot reopen")
+        writers.resume(self.snapshot(),"legacy",safe)
+        self.move("restoring","restored")
