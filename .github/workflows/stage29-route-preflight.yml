@@ -17,6 +17,20 @@ jobs:
       - name: Check existing production route prerequisites
         env:
           GH_TOKEN: ${{ github.token }}
-          STAGE29_RUNTIME_ENABLED: ${{ vars.STAGE29_RUNTIME_ENABLED }}
-          STAGE29_CONFIG_JSON: ${{ vars.STAGE29_RUNTIME_CONFIG }}
-        run: python -m rehearsal.stage29.anchor_control inspect
+          STAGE29_VARIABLES_TOKEN: ${{ secrets.STAGE29_VARIABLES_TOKEN }}
+        run: |
+          python -m rehearsal.stage29.anchor_control inspect
+          python - <<'PY'
+          import os
+          from rehearsal.stage29.anchor_control import github, variables_token, wc
+          url=github()+"/actions/variables"
+          name="STAGE29_CHECK_"+os.environ["GITHUB_RUN_ID"]+"_"+os.environ["GITHUB_RUN_ATTEMPT"]
+          token=variables_token()
+          wc.request(url,token,"POST",dict(name=name,value="inactive"))
+          try:
+              wc.request(url+"/"+name,token,"PATCH",dict(name=name,value="checked"))
+              assert wc.request(url+"/"+name,token)["value"]=="checked"
+          finally:
+              wc.request(url+"/"+name,token,"DELETE")
+          print("VARIABLE_WRITE_OK isolated check removed")
+          PY
