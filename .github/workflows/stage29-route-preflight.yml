@@ -14,23 +14,36 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Check existing production route prerequisites
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Size the next scheduled cohort including trial guards
         env:
-          GH_TOKEN: ${{ github.token }}
-          STAGE29_VARIABLES_TOKEN: ${{ secrets.STAGE29_VARIABLES_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
         run: |
-          python -m rehearsal.stage29.anchor_control inspect
           python - <<'PY'
           import os
-          from rehearsal.stage29.anchor_control import github, variables_token, wc
-          url=github()+"/actions/variables"
-          name="STAGE29_CHECK_"+os.environ["GITHUB_RUN_ID"]+"_"+os.environ["GITHUB_RUN_ATTEMPT"]
-          token=variables_token()
-          wc.request(url,token,"POST",dict(name=name,value="inactive"))
-          try:
-              wc.request(url+"/"+name,token,"PATCH",dict(name=name,value="checked"))
-              assert wc.request(url+"/"+name,token)["value"]=="checked"
-          finally:
-              wc.request(url+"/"+name,token,"DELETE")
-          print("VARIABLE_WRITE_OK isolated check removed")
+          from rehearsal.stage29.trial_capacity import before_seal,trial_window
+          from rehearsal.stage29.trial_meter import check_bir_batch,pinned_plan
+          from rehearsal.stage29.trial_bundle import native_entry
+          from rehearsal.stage29.prepare_inactive_roles import BINDINGS
+          from rehearsal.stage29.daily_checkpoint import account_usage
+          from rehearsal.stage29.runtime_entry import schema_metadata
+          from rehearsal.stage28.d1_overlay_transport import D1Rest
+          account=os.environ['CF_ACCOUNT_ID']
+          b=BINDINGS['baseline']
+          base=D1Rest(account,os.environ['CF_D1_API_TOKEN'],b['id'],readonly=True,expected_name=b['name'],allowed_ids={b['id']})
+          usage=account_usage(account,os.environ['CF_D1_ANALYTICS_TOKEN'])
+          size=base._req('',None)['file_size']
+          window=before_seal(size,usage)
+          limit=window['trial_serialized_bytes_limit']
+          assert limit<=trial_window(size+20480,usage)['trial_serialized_bytes_limit']
+          meta,digest=schema_metadata(base)
+          result=check_bir_batch(base,meta,limit)
+          cfg=dict(version=1,cut_id=f'trial-{limit}-preview',epoch=1,schema_digest=digest,bindings=BINDINGS)
+          src=native_entry(cfg,meta,pinned_plan(meta,limit))
+          print('PREFLIGHT',size,usage,limit,result,window['estimated_remaining_bytes'],len(src))
           PY
