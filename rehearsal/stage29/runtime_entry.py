@@ -69,11 +69,16 @@ class Runtime:
         self.gate=RemoteGate(clients["shared"])
         scope=clients["shared"].query("SELECT sql FROM sqlite_schema WHERE name='cutover_single_scope'")
         if len(scope)!=1 or "cutover scope already active" not in scope[0]["sql"]:raise RuntimeError("Scoped admission guard missing")
+        self.trial_meta=meta if cfg["cut_id"].startswith("trial-") else None
         self.owner=None
     def acquire(self,run_id):
         if self.owner is not None:raise RuntimeError("Already admitted")
         state,_=self.gate.state()
         if state!={"mode":"overlay","epoch":self.cfg["epoch"],"closed":0}:raise RuntimeError("Runtime epoch unavailable")
+        if self.trial_meta is not None:
+            from .trial_meter import for_cut
+            from .trial_bundle import validate_trial
+            validate_trial(self.clients,self.cfg,self.trial_meta,for_cut(self.trial_meta,self.cfg))
         self.gate.enter(run_id,"overlay",self.cfg["epoch"])
         self.owner=run_id
     def release(self):
