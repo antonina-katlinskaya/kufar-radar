@@ -144,7 +144,6 @@ class Session:
         lease=lambda:self.verify(cfg,anchor,"closing")
         if not writers.park(active,lease):return False
         state,owners=self.gate.state()
-        if owners:return False
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"config.json"
             path.write_text(json.dumps(cfg))
@@ -152,6 +151,7 @@ class Session:
             require(rt.clients["shared"].url==self.db.url,"Recovery account mismatch")
             def pending():
                 return rt.clients["ads"].query("SELECT ad_id FROM pending_proposals LIMIT 1")
+            if owners:return not pending() and lease() and writers.parked()
             if pending():
                 require(state==dict(mode="overlay",epoch=cfg["epoch"],closed=0)
                         and lease() and writers.parked(),"Cannot safely settle queue")
@@ -175,10 +175,25 @@ class Session:
         if remote and not self._settle_remote(cfg,anchor,active):return False
         if not state["closed"]:self.gate.close(cfg["epoch"])
         require(self.gate.state()[0]==dict(epoch=cfg["epoch"],mode="overlay",closed=1),"Gate remains open")
-        if self.gate.state()[1]:return False
+        # Interrupted owners are retired only after physical fencing and evidence readback.
         if not remote and not writers.park(active,lambda:self.verify(cfg,anchor,"closing")):return False
         self.move("closing","closed")
         return True
+
+    def cancel_staging(self,clients,cfg,anchor,digest,legacy_ready):
+        from .worker_release import stage_trial
+        from .anchor_control import set_route
+        require(self.gate.state()==(dict(mode="legacy",epoch=0,closed=1),[]),"Already admitted")
+        set_route(self,cfg,digest,False)
+        require(stage_trial(self,clients,cfg,anchor,digest,False),"Native cancellation incomplete")
+        self.abort_before_admission(clients["baseline"],legacy_ready)
+
+    def stage_routes(self,clients,cfg,anchor,digest,enable):
+        from .worker_release import stage_trial
+        from .anchor_control import set_route
+        require(self.verify(cfg,digest,"backed_up" if enable else "retired"),"Invalid deployment receipt")
+        require(stage_trial(self,clients,cfg,anchor,digest,enable),"Native staging incomplete")
+        if enable:set_route(self,cfg,digest,True)
 
     def open_trial(self,clients,cfg,anchor,digest,usage,overlay_states,route_ready):
         from .sparse_checkpoint import load_anchor_manifest
@@ -195,6 +210,8 @@ class Session:
         plans=for_cut(meta,cfg)
         validate_trial(clients,cfg,meta,plans)
         require(self.gate.state()==({"mode":"legacy","epoch":cfg["epoch"]-1,"closed":1},[]),"Gate changed")
+        from rehearsal.stage28.d1_overlay_transport import D1Rest
+        if isinstance(self.db,D1Rest):self.stage_routes(clients,cfg,anchor,digest,True)
         require(route_ready("overlay",cfg,overlay_states) is True,"Routing not verified")
         check(rt.base._req("",None)["file_size"],usage,500,int(self.cut.split("-")[1]))
         if not overlay_states or set(overlay_states)!=set(writers.JOBS):
@@ -220,6 +237,14 @@ class Session:
             retire_from_anchor(*args,exclusive,save_evidence)
             self.move("retiring","retired")
         if self.holds("retired"):
+            from rehearsal.stage28.d1_overlay_transport import D1Rest
+            if isinstance(self.db,D1Rest):
+                from .sparse_checkpoint import load_anchor_manifest
+                from .prepare_inactive_roles import BINDINGS
+                cfg=load_anchor_manifest(anchor,args[-1])[0]["config"]
+                clients={r:D1Rest(account,token,b["id"],readonly=True,expected_name=b["name"],
+                                  allowed_ids={b["id"]}) for r,b in BINDINGS.items() if r!="shared"}
+                self.stage_routes(dict(clients,shared=self.db),cfg,anchor,args[-1],False)
             preview=recover_from_anchor(*args,lambda c,d:self.verify(c,d,"retired"))
             self.move("retired","replaying",preview["plan_digest"])
         require(self.holds("replaying"),"No replay authorized")
@@ -257,6 +282,9 @@ class Session:
                     and legacy_ready(mode,cfg,self.snapshot()) is True)
         if receipt["phase"]=="verified":
             require(writers.parked(),"Missing external exclusion")
+            if isinstance(self.db,D1Rest):
+                from .anchor_control import set_route
+                set_route(self,cfg,receipt["anchor"],False)
             for role in ROLES:
                 require(installed(clients[role])==guards(clients[role],role),"Missing physical fence")
             meta,_=schema_metadata(base)
