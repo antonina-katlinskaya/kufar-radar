@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt pysqlite3==0.6.0 cryptography
-      - name: Install verified scheduler modules without opening routes
+      - name: Restore scheduled Bir freshness protection while all native routes remain parked
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
