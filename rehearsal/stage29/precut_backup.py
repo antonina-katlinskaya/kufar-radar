@@ -81,7 +81,7 @@ def main():
         # Require larger reserves to cover changes since the observation.
         if item["read"]>3500000 or item["write"]>70000:raise RuntimeError("Insufficient supervised headroom")
         usage=item
-    else:usage=account_usage(account,token)
+    else:usage=account_usage(account,os.environ["CF_D1_ANALYTICS_TOKEN"])
     allowance(usage,100000)
     raw,start,end=export_sql(account,token)
     source=root/"precut.sqlite"
