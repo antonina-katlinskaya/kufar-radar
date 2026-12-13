@@ -5,7 +5,7 @@ from .trial_capacity import trial_window
 # Separate D1 transactions cannot spend another role's reserve.
 SHARES = {"ads": (272,72), "bridge": (190,11), "bir": (30,16), "shared": (8,1)}
 MATCH_ROWS = 85
-MATCH_BYTES = 51000
+MATCH_BYTES = 62000
 PREFIX = "stage29_bound_"
 METER = "stage29_window"
 
@@ -141,7 +141,17 @@ def for_cut(meta,cfg):
     return pinned_plan(meta,int(match.group(1)))
 
 
+def check_peak(limit,tables):
+    # Observed 135 changes on Dec 13, plus 85 queued projections.
+    available=limit-256*tables
+    if available*SHARES["ads"][1]//100<712803 or SHARES["ads"][0]<270:
+        raise RuntimeError("Trial cannot absorb observed advertising peak")
+    if MATCH_ROWS<85 or MATCH_BYTES<27798+85*400 or available*SHARES["bridge"][1]//100<=MATCH_BYTES:
+        raise RuntimeError("Insufficient proposal reserve")
+
+
 def check_bir_batch(base,meta,limit):
+    check_peak(limit,sum(m["base"] for m in meta.values()))
     # Same oldest-first order and cohort size as the unmodified Bir collector.
     cols=meta["bir_objects"]["cols"]
     expression=charge(cols,"x")
