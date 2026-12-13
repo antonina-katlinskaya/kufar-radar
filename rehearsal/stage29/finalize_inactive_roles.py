@@ -14,7 +14,7 @@ from rehearsal.stage29.baseline_freeze import verify as verify_seal
 from rehearsal.stage29.d1_cutover_gate import RemoteGate
 from rehearsal.stage29.prepare_inactive_roles import plan,SCHEMA
 
-def finalize(clients,bindings,cut_id,epoch=1,*,apply=False):
+def finalize(clients,bindings,cut_id,epoch=1,*,apply=False,session=None):
     if set(clients)!={"baseline",*ROLES}:raise ValueError("Wrong bindings")
     base=clients["baseline"]
     meta,fingerprint=schema_metadata(base)
@@ -30,7 +30,13 @@ def finalize(clients,bindings,cut_id,epoch=1,*,apply=False):
     for role in ROLES:
         d=clients[role]
         _,expected=plan(meta,role)
-        if d.query(SCHEMA)!=expected:raise RuntimeError("Staged role schema differs: "+role)
+        actual_schema=d.query(SCHEMA)
+        if role=="shared" and session is not None:
+            from .trial_session import schema,DDL
+            if session.db is not d or session.cut!=cut_id or not session.holds("sealing") or schema(d)!=[{"sql":DDL}]:
+                raise RuntimeError("Invalid transition owner")
+            actual_schema=[r for r in actual_schema if r["name"]!="stage29_session"]
+        if actual_schema!=expected:raise RuntimeError("Staged role schema differs: "+role)
         tables={x["name"] for x in expected if x["type"]=="table"}
         for t in sorted(tables-{"overlay_revision","cutover_control","overlay_identity"}):
             if d.query("SELECT COUNT(*) AS n FROM "+ident(t))!=[{"n":0}]:raise RuntimeError("Staging role contains data: "+t)
