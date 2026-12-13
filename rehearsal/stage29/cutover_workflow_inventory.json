@@ -1,20 +1,20 @@
 {
   "source_main": "1aa8bf132ab2cf6077ba80cd4f6cc811a079c86d",
   "files": {
-    ".github/workflows/radar.yml": "e1de8ebe4e5c2210cc40d9b1c2be0f6404304868",
-    ".github/workflows/bir-history.yml": "736636b2f97157b34326648cb57bddc6412cf55a",
-    ".github/workflows/bir-detail-nightly.yml": "129779eea17f819d47b15d01c2249008b2137052",
-    ".github/workflows/price-alerts.yml": "0ccb45693b0279bc5e0cea0c345d1b8d5aca6fd5",
+    ".github/workflows/radar.yml": "9e56f94b84e6fb315a62c746ad9dff0121f090ec",
+    ".github/workflows/bir-history.yml": "8b90191b0d378960f5b5a079341645ad23a88e0f",
+    ".github/workflows/bir-detail-nightly.yml": "f73f9d28b2eaae1f119f7aa18a821ce30a885b0d",
+    ".github/workflows/price-alerts.yml": "bef691a20597c8cb08649a2a66ea5e878a3730f8",
     ".github/workflows/optimize-new-d1.yml": "b4d377c3893a8d6a63cfa9b2cb812d7aadc07e8e",
-    ".github/workflows/bir-backup.yml": "f16e2dbc07759d5c2c35c51c3a20606a8edb3717",
-    ".github/workflows/bir-permanent-backup.yml": "dfd947a7c1763f1db4c7287a212dbc9eb2c2cd51",
+    ".github/workflows/bir-backup.yml": "b585d932545ee4640f63caaab98346d5a2a250a3",
+    ".github/workflows/bir-permanent-backup.yml": "c156a8004eca79e8f76ba5878673d6b3ba8057f1",
     ".github/workflows/bir-cold-offload.yml": "3c2d008f85f87d10993e0fc8bbea2e974f1864be",
     ".github/workflows/bir-lossless-migration.yml": "20ec3419f71285489b196b91c23c7afb374a5018",
     ".github/workflows/maintenance-recovery.yml": "eb1a3830faeb9b48e06cb3d2831b2c7774dd81c5",
     ".github/workflows/storage-watchdog.yml": "9a31c2fb7fdc594470e417f85e37af3c4daed7a7",
     ".github/scripts/maintenance-recovery.json": "55a090b5d972a12eeeed8bea53971a22326b21b5",
     ".github/workflows/bir-separate-storage-proof.yml": "895f838064e4b09b456c215b4f9234ce61fc41eb",
-    ".github/workflows/bir-backup-readback-audit.yml": "db5c17206e7967cc84d837bd69a48458a9031ab1"
+    ".github/workflows/bir-backup-readback-audit.yml": "0fc6b90d4328ba81303466b09c823370084b1219"
   },
   "remaining_dependencies": [
     "bir-backup.yml and bir-permanent-backup.yml: replace old backup chain only after independent anchor and recurring backup are verified",
@@ -24,7 +24,7 @@
     "bir-separate-storage-proof.yml: manually dispatched workflow writes raw_payloads in the archive without publishing a corresponding packet. Must fence before final archive inventory/capture and keep disabled under the new architecture unless explicitly reworked.",
     "bir-backup-readback-audit.yml: read-only remote archive verification; retarget old backup trigger to independently verified new backup chain, retain integrity audit."
   ],
-  "status": "inactive candidates, not an activation authorization",
+  "status": "Dual routing for staged installation. Existing main must match the complete pinned inventory before parking.",
   "reviewed_unrelated_writers": {
     "notifications/bir_refresh_failure.py": "Writes technical outbox state in separate kufar-radar database, not Bir History; preserve delivery.",
     "notifications/bir_public_watchdog.py": "Writes technical watchdog state; preserve independent diagnostics."

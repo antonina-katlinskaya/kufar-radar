@@ -23,14 +23,19 @@ def guard_definitions(tables):
     return expected
 def names(tables):
     return set(guard_definitions(tables))
-def install(db,tables):
+def install(db,tables,*,seal=None):
     tables=set(tables)
     if not tables or SEAL in tables or user_tables(db)!=tables:raise RuntimeError("Unexpected baseline schema")
     stmts=[("CREATE TABLE "+SEAL+"(id INTEGER PRIMARY KEY CHECK(id=1),cut_id TEXT NOT NULL,sealed_at TEXT NOT NULL)",[])]
     stmts.extend((sql,[]) for _,sql in guard_definitions(tables).values())
+    if seal is not None:
+        cut,stamp=seal
+        if not cut or not stamp:raise ValueError("Missing cut identity")
+        stmts.append(("INSERT INTO "+SEAL+" VALUES(1,?,?)",[cut,stamp]))
     if len(stmts)>100:raise RuntimeError("Guard DDL exceeds atomic batch bound")
     db.batch(stmts)
-    verify(db,tables)
+    rows=verify(db,tables)
+    if seal is not None and rows!=[dict(cut_id=cut,sealed_at=stamp)]:raise RuntimeError("Seal not confirmed")
 def verify(db,tables,schema=None):
     tables=set(tables)
     if schema is None:

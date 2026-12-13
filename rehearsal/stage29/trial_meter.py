@@ -72,10 +72,10 @@ def statements(tables,rows,nbytes,role=None):
         if min(rows,nbytes)<=0:raise ValueError("No room for proposal drain")
     split=role in ("ads","bridge")
     reserve=f" OR (id=2 AND n BETWEEN 0 AND {MATCH_ROWS} AND b BETWEEN 0 AND {MATCH_BYTES})" if split else ""
-    ddl=(f"CREATE TABLE {METER}(id INTEGER PRIMARY KEY,n INTEGER NOT NULL,b INTEGER NOT NULL,"
-         f"CHECK((id=1 AND n BETWEEN 0 AND {rows} AND b BETWEEN 0 AND {nbytes}){reserve}))")
+    ddl=(f"CREATE TABLE {METER}(id INTEGER PRIMARY KEY,n INTEGER NOT NULL,b INTEGER NOT NULL,confirmed INTEGER NOT NULL DEFAULT 0 CHECK(confirmed IN (0,1)),"
+         f"CHECK((confirmed=1 AND id IN (1,2) AND n>=0 AND b>=0) OR (id=1 AND n BETWEEN 0 AND {rows} AND b BETWEEN 0 AND {nbytes}){reserve}))")
     seed="(1,0,0),(2,0,0)" if split else "(1,0,0)"
-    return [(ddl,[]),(f"INSERT INTO {METER} VALUES"+seed,[])]+[(sql,[]) for sql in definitions(tables,role).values()]
+    return [(ddl,[]),(f"INSERT INTO {METER}(id,n,b) VALUES"+seed,[])]+[(sql,[]) for sql in definitions(tables,role).values()]
 
 
 def plan(meta,size,usage):

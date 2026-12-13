@@ -10,7 +10,7 @@ DDL=("CREATE TABLE stage29_session(id INTEGER PRIMARY KEY CHECK(id=1),"
      "snapshot TEXT NOT NULL,anchor TEXT NOT NULL,plan TEXT NOT NULL)")
 TRANSITIONS={
     "unsealing":{"aborting"}, "parking":{"parked","aborting"}, "aborting":{"restored"},
-    "parked":{"sealing","aborting"}, "sealing":{"sealed"},
+    "parked":{"sealing","aborting"}, "sealing":{"sealed","aborting"},
     "sealed":{"backed_up"}, "backed_up":{"opening","closing"},
     "opening":{"trial","closing"}, "trial":{"closing","confirmed"},
     "closing":{"closed"}, "closed":{"retiring"}, "retiring":{"retired"},

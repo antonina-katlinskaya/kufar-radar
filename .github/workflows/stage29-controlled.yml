@@ -1,0 +1,107 @@
+name: Stage 29 controlled cutover
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        required: true
+        default: check
+        options: [check, reversible-trial]
+permissions:
+  actions: write
+  contents: write
+concurrency:
+  group: bir-stage29-cutover
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    outputs:
+      config: ${{ steps.run.outputs.config }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: python -m pip install -r requirements.txt cryptography httpx pysqlite3==0.6.0
+      - id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
+          STAGE29_VARIABLES_TOKEN: ${{ secrets.STAGE29_VARIABLES_TOKEN }}
+          STAGE29_OPERATION: ${{ inputs.operation }}
+        run: python -m rehearsal.stage29.cutover_run ${{ inputs.operation == 'check' && 'check' || 'prepare' }}
+  anchor:
+    needs: prepare
+    if: inputs.operation == 'reversible-trial' && needs.prepare.outputs.config != ''
+    uses: ./.github/workflows/stage29-final-anchor.yml
+    with:
+      config: ${{ needs.prepare.outputs.config }}
+    secrets: inherit
+  trial:
+    needs: [prepare, anchor]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: python -m pip install -r requirements.txt cryptography httpx pysqlite3==0.6.0
+      - id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
+          STAGE29_VARIABLES_TOKEN: ${{ secrets.STAGE29_VARIABLES_TOKEN }}
+          STAGE29_OPERATION: ${{ inputs.operation }}
+          CUT_CONFIG: ${{ needs.prepare.outputs.config }}
+          ANCHOR_DIGEST: ${{ needs.anchor.outputs.digest }}
+          ANCHOR_TAG: ${{ needs.anchor.outputs.tag }}
+        run: python -m rehearsal.stage29.cutover_run trial
+  rescue:
+    needs: [prepare, anchor, trial]
+    if: always() && needs.prepare.outputs.config != '' && needs.trial.result != 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: python -m pip install -r requirements.txt cryptography httpx pysqlite3==0.6.0
+      - id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
+          STAGE29_VARIABLES_TOKEN: ${{ secrets.STAGE29_VARIABLES_TOKEN }}
+          STAGE29_OPERATION: ${{ inputs.operation }}
+          CUT_CONFIG: ${{ needs.prepare.outputs.config }}
+          ANCHOR_DIGEST: ${{ needs.anchor.outputs.digest }}
+          ANCHOR_TAG: ${{ needs.anchor.outputs.tag }}
+        run: python -m rehearsal.stage29.cutover_run rescue
