@@ -97,6 +97,15 @@ export async function planBridge(profiles,invoke,now=Date.now()){
  }
  return {ok:failures.length===0&&proposalRecovery.ok,profilesTotal:profiles.length,selectedProfiles:selected.length,results,failures,market:market.ok?market.result:null,proposalRecovery,nativeChildCalls:calls};
 }
+// Preserve the deployed Bir backup schedule. Manual scans always run.
+export async function recentBir(base,delta,budget,now=Date.now()){
+ const sql="SELECT checked_at FROM bir_scans WHERE status='ok' ORDER BY checked_at DESC LIMIT 1";
+ const [origin]=await budget.batch(base,[S(sql)]);
+ const [changes]=await budget.batch(delta,[S(sql)]);
+ const last=[origin[0]?.checked_at,changes[0]?.checked_at].filter(Boolean).sort().at(-1);
+ const age=now-Date.parse(last||'');
+ return Number.isFinite(age)&&age>=0&&age<30*60*1000;
+}
 export function parent(kind,cfg,meta){
  validate(cfg);if(!CRON[kind])throw Error('Unknown parent');
  async function execute(env,slot){
@@ -116,8 +125,12 @@ export function parent(kind,cfg,meta){
   try{
    let result;
    if(kind==='bir'){
-    const v=await invoke('bir');
-    result=v.ok?v.result:{ok:false,error:v.error};
+    if(slot && await recentBir(env.BASELINE,roles.bir,budget)){
+     result={ok:true,skipped:true,reason:'recent_success'};
+    }else{
+     const v=await invoke('bir');
+     result=v.ok?v.result:{ok:false,error:v.error};
+    }
    }else{
     const db=nativeBindings(env.BASELINE,roles,meta,budget).BRIDGE_DB;
     const profiles=(await db.prepare("SELECT p.profile_id,s.last_success_at FROM kufar_profiles p LEFT JOIN kufar_bridge_state s ON s.profile_id=p.profile_id WHERE p.enabled=1 AND p.source='v7_census' ORDER BY p.profile_id").all()).results;
