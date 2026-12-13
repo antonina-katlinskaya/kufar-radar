@@ -3,7 +3,7 @@ import re
 from .trial_capacity import trial_window
 
 # Separate D1 transactions cannot spend another role's reserve.
-SHARES = {"ads": (272,80), "bridge": (190,11), "bir": (30,8), "shared": (8,1)}
+SHARES = {"ads": (272,72), "bridge": (190,11), "bir": (30,16), "shared": (8,1)}
 MATCH_ROWS = 85
 MATCH_BYTES = 51000
 PREFIX = "stage29_bound_"
@@ -109,9 +109,11 @@ def readback(db,stmts):
 def install(clients,cfg,meta,size,usage,check_exclusive):
     from .d1_cutover_gate import RemoteGate
     from rehearsal.stage28.overlay_runtime import APPEND
-    plans=plan(meta,size,usage)
-    if plans!=for_cut(meta,cfg):
-        raise RuntimeError("Recalculate pinned window before installation")
+    plans=for_cut(meta,cfg)
+    limit=int(cfg["cut_id"].split("-")[1])
+    if limit>trial_window(size,usage)["trial_serialized_bytes_limit"]:
+        raise RuntimeError("Sealed size exceeds the pinned rollback window")
+    check_bir_batch(clients["baseline"],meta,limit)
     expected=({"mode":"legacy","epoch":cfg["epoch"]-1,"closed":1},[])
     gate=RemoteGate(clients["shared"])
     for role,stmts in plans.items():
@@ -137,3 +139,16 @@ def for_cut(meta,cfg):
     match=re.fullmatch(r"trial-([1-9][0-9]{4,6})-[A-Za-z0-9._-]+",cfg["cut_id"])
     if not match:raise ValueError("Missing pinned trial window")
     return pinned_plan(meta,int(match.group(1)))
+
+
+def check_bir_batch(base,meta,limit):
+    # Same oldest-first order and cohort size as the unmodified Bir collector.
+    cols=meta["bir_objects"]["cols"]
+    expression=charge(cols,"x")
+    sql=("SELECT count(*) AS n,coalesce(sum("+expression+"),0) AS cost FROM "
+         "(SELECT * FROM bir_objects WHERE present=1 ORDER BY coalesce(detail_fetched_at,''),id LIMIT 24) AS x")
+    sample=base.query(sql)[0]
+    allowed=(limit-256*sum(m["base"] for m in meta.values()))*SHARES["bir"][1]//100
+    if sample["cost"]+4096>allowed:
+        raise RuntimeError("Insufficient Bir capacity for one complete detail batch")
+    return dict(rows=sample["n"],projected_bytes=sample["cost"],available_bytes=allowed)
