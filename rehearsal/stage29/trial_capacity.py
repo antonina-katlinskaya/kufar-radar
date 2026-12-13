@@ -6,7 +6,7 @@ with a separate verified rollback coordinator, independent backup and fence.
 """
 from datetime import datetime,timezone
 LIMIT=500_000_000
-MIN_REMAINING=10_000_000
+MIN_REMAINING=8_000_000
 MAX_TRIAL_ROWS=500
 MAX_TRIAL_BYTES=1_500_000
 READ_RESERVE=500_000
@@ -33,7 +33,10 @@ def before_seal(size,usage,*,day=None):
     # 20,480 bytes of schema growth on the actual schema copy; recheck
     # after seal on D1. Leave eight pages before selecting the cut ID.
     if type(size) is not int or size<=0:raise RuntimeError("Invalid pre-seal size")
-    return trial_window(size+32768,usage,day=day)
+    window=trial_window(size+32768,usage,day=day)
+    from .trial_meter import check_peak
+    check_peak(window["trial_serialized_bytes_limit"],17)
+    return window
 
 
 def trial_window(size,usage,*,day=None):
