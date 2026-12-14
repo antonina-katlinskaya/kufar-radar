@@ -1,5 +1,8 @@
 name: Stage 29 controlled cutover
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage29-controlled.yml']
   workflow_dispatch:
     inputs:
       operation:
@@ -40,7 +43,7 @@ jobs:
           CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
           STAGE29_VARIABLES_TOKEN: ${{ secrets.STAGE29_VARIABLES_TOKEN }}
           STAGE29_OPERATION: ${{ inputs.operation }}
-        run: python -m rehearsal.stage29.cutover_run ${{ inputs.operation == 'check' && 'check' || 'prepare' }}
+        run: python -m rehearsal.stage29.cutover_run ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'reversible-trial' && 'prepare' || 'check' }}
   anchor:
     needs: prepare
     if: inputs.operation == 'reversible-trial' && needs.prepare.outputs.config != ''
