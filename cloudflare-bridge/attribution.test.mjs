@@ -31,3 +31,20 @@ test('Only Alyona profile gets two additional deep pages', () => {
     assert.equal(deepPageBudget(profile), 2);
   }
 });
+
+import { shouldRegisterMarketAccount as monolithic } from './worker.mjs';
+import { shouldRegisterMarketAccount as split } from '../rehearsal/stage24/bridge.mjs';
+for (const [label, register] of [['monolithic',monolithic],['split',split]]) {
+  test(label+' discovers new sellers without accumulating aliases of existing ads',()=>{
+    const known=new Map([['known','account:known'],['verified','12345678']]);
+    assert.equal(register('new',undefined,known),true);
+    assert.equal(register('new',{profile_id:'account:new'},known),true);
+    assert.equal(register('new',{profile_id:'account:old'},known),false);
+    assert.equal(register('new',{profile_id:'12345678'},known),false);
+    assert.equal(register('known',undefined,known),false);
+    assert.equal(register('verified',undefined,known),false);
+    assert.equal(register(123,undefined,new Map([['123','account:123']])),false);
+    assert.equal(register(null,undefined,known),false);
+    assert.equal(register('',undefined,known),false);
+  });
+}
