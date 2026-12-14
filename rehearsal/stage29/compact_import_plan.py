@@ -67,10 +67,11 @@ def prepare(db,output,recipients,snapshot):
             total+=n;write_estimate+=writes
         # Do not install filtering triggers during historical data import.
         # All original indexes are retained, including implicit unique indexes.
-        for typ,name,t,sql in rows:
-            if typ in ("table","index"):emit("schema",t,[sql],0,0)
+        for phase in ("table","index"):
+            for typ,name,t,sql in rows:
+                if typ==phase:emit("schema",t,[sql],0,0)
         table_report={}
-        with contextlib.closing(sqlite3.connect(":memory:")) as target:
+        with contextlib.closing(sqlite3.connect(str(Path(tmp)/"verified.sqlite"))) as target:
             target.create_function("unistr",1,unistr,deterministic=True)
             for typ in ("table","index"):
                 for k,n,t,s in rows:
