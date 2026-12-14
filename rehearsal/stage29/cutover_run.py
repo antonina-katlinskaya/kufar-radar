@@ -180,6 +180,30 @@ def finish(s,clients,cfg,digest):
             require(db.query(f"SELECT confirmed FROM {METER}")==[{"confirmed":1}]*len(rows),"Unconfirmed role")
     writers.resume(s.snapshot(),"overlay",valid,overlay_states=states)
 
+def rescue_preparation(clients,owner):
+    from .trial_session import schema,DDL
+    db,base=clients["shared"],clients["baseline"]
+    rows=schema(db)
+    if not rows:return
+    require(rows==[{"sql":DDL}],"Unexpected session schema")
+    row,=db.query("SELECT owner,cut_id FROM stage29_session WHERE id=1")
+    require(row["owner"]==owner and row["cut_id"].endswith("-"+owner),"Foreign session")
+    s=Session(db,row["cut_id"],owner)
+    state=s.read()
+    phase=state["phase"]
+    if phase in ("restored","confirmed"):return
+    require(not state["anchor"] and not state["plan"] and
+            s.gate.state()==({"mode":"legacy","epoch":0,"closed":1},[]),"Full recovery required")
+    legacy=lambda snap:ready("legacy",None,snap)
+    require(legacy(s.snapshot()),"Legacy inventory changed")
+    if phase in ("parking","parked","aborting"):
+        s.abort_unsealed(base)
+    else:
+        require(phase in ("sealing","sealed","unsealing"),"Not a preparation failure")
+        # Never assume an interrupted seal request failed just because it is not visible yet.
+        s.abort_before_admission(base,legacy)
+    require(s.holds("restored"),"Preparation recovery incomplete")
+
 def main():
     import subprocess,sys,tempfile
     from pathlib import Path
@@ -191,11 +215,16 @@ def main():
     if mode=="check":
         print("Read-only checks passed",preflight(clients,owner).cut)
         return
+    if mode=="completed-rescue":
+        require(os.environ["GITHUB_EVENT_NAME"]=="workflow_run","Invalid completion event")
+        return rescue_preparation(clients,os.environ["FAILED_OWNER"])
     require(os.getenv("STAGE29_OPERATION")=="reversible-trial","Missing trial request")
     if mode=="prepare":
         cfg=prepare(clients,owner)
         with open(os.environ["GITHUB_OUTPUT"],"a") as f:print("config="+json.dumps(cfg,separators=(",",":")),file=f)
         return
+    if mode=="rescue" and not os.environ.get("CUT_CONFIG"):
+        return rescue_preparation(clients,owner)
     cfg=json.loads(os.environ["CUT_CONFIG"])
     require(cfg["bindings"]==BINDINGS,"Unexpected bindings")
     s=Session(clients["shared"],cfg["cut_id"],owner)

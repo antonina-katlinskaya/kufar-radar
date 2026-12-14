@@ -78,11 +78,15 @@ def states():
 
 
 def idle():
-    for job in JOBS:
-        if gh(job+"/runs?exclude_pull_requests=true&per_page=1&status=in_progress")["total_count"]:
-            return False
-        for status in ("queued","waiting","pending","requested"):
-            if gh(job+"/runs?per_page=1&status="+status)["total_count"]: return False
+    paths={".github/workflows/"+job for job in JOBS}
+    for status in ("in_progress","queued","waiting","pending","requested"):
+        data=request("https://api.github.com/repos/"+REPO+"/actions/runs?per_page=100&status="+status,
+                     os.environ["GH_TOKEN"])
+        runs=data["workflow_runs"]
+        if data["total_count"]!=len(runs) or len(runs)>=100:return False
+        for run in runs:
+            path=run.get("path")
+            if not path or path.split("@")[0] in paths:return False
     return True
 
 

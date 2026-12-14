@@ -82,7 +82,7 @@ jobs:
         run: python -m rehearsal.stage29.cutover_run trial
   rescue:
     needs: [prepare, anchor, trial]
-    if: always() && needs.prepare.outputs.config != '' && needs.trial.result != 'success'
+    if: always() && github.ref == 'refs/heads/main' && github.run_attempt == 1 && github.event_name == 'workflow_dispatch' && inputs.operation == 'reversible-trial' && needs.trial.result != 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
