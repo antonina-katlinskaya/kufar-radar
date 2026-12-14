@@ -18,7 +18,9 @@ class RecoveryChecks(unittest.TestCase):
         def run(r, w, size=480000000):
             return budget(size, usage, r, w, 200, 500000)
         self.assertFalse(run(20, 2)["authorization_to_activate"])
-        for args in [(100000, 1), (1, 10000), (1, 2, 489000000), (None, 1)]:
+        # 500 MB minus 7 MB reserve, 1 MB fixed, 3 x 500000 and 200 x 4096.
+        self.assertFalse(run(1, 2, 489_680_800)["authorization_to_activate"])
+        for args in [(100000, 1), (1, 10000), (1, 2, 489_680_801), (None, 1)]:
             with self.assertRaises(RuntimeError):
                 run(*args)
 

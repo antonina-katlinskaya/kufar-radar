@@ -80,10 +80,16 @@ def states():
 def idle():
     paths={".github/workflows/"+job for job in JOBS}
     for status in ("in_progress","queued","waiting","pending","requested"):
-        data=request("https://api.github.com/repos/"+REPO+"/actions/runs?per_page=100&status="+status,
-                     os.environ["GH_TOKEN"])
-        runs=data["workflow_runs"]
-        if data["total_count"]!=len(runs) or len(runs)>=100:return False
+        for attempt in range(3):
+            data=request("https://api.github.com/repos/"+REPO+"/actions/runs?per_page=100&status="+status,
+                         os.environ["GH_TOKEN"])
+            runs=data["workflow_runs"]
+            if len(runs)>=100 or data["total_count"]>=100:return False
+            if data["total_count"]==len(runs):break
+            # GitHub can count a job that just changed status. Never accept a partial page.
+            if attempt==2:return False
+            import time
+            time.sleep(1)
         for run in runs:
             path=run.get("path")
             if not path or path.split("@")[0] in paths:return False
