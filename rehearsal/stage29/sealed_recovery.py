@@ -62,11 +62,13 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
     # Read-only discovery must not demand space for a hypothetical maximum.
     # Check actual rows and bytes before creating any writable connection.
     rows, nbytes = 0, 0
+    journal = None
 
     def guard():
         rb.require(verify_exclusion(cfg) is True, "Missing exclusive fence or checkpoint")
-        rb.require(not any(d.uncertain_write for d in clients.values()), "Uncertain D1 result")
-        read, written = (sum(d.metrics[k] for d in clients.values())
+        tracked = list(clients.values()) + ([journal] if journal is not None else [])
+        rb.require(not any(d.uncertain_write for d in tracked), "Uncertain D1 result")
+        read, written = (sum(d.metrics[k] for d in tracked)
                          for k in ("rows_read", "rows_written"))
         return budget(base._req("", None)["file_size"], usage, read, written, rows, nbytes)
 
@@ -101,6 +103,18 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
     if expected_plan is None:
         return dict(result, applied=False)
     rb.require(expected_plan == fingerprint, "Changed recovery plan")
+    from . import recovery_journal
+    journal = recovery_journal.connect(account, token)
+    def journal_guard():
+        guard()
+        rb.closed(clients, cfg)
+        rb.require(rb.verify(base, ORIGINAL)[0]["cut_id"] == cfg["cut_id"], "Seal changed")
+        rb.require(journal._req("", None)["file_size"] + 3*nbytes_total + 10_000_000
+                   < cap.LIMIT-cap.MIN_REMAINING, "Insufficient recovery journal space")
+    nbytes_total = result["serialized_bytes"]
+    usage = account_usage(account, analytics_token)
+    data = recovery_journal.stage(journal, cfg, data, expected_plan, journal_guard)
+    result["journal_verified"] = True
     writer = D1Rest(account, token, BINDINGS["baseline"]["id"], readonly=False,
                     expected_name=BINDINGS["baseline"]["name"],
                     allowed_ids={BINDINGS["baseline"]["id"]})
