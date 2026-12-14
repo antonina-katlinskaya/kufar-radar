@@ -4,7 +4,8 @@ from . import trial_capacity as cap
 ADS=frozenset(("kufar_ads_live","kufar_bridge_events"))
 # Original unprojected bytes, including event data. Separate byte account for replay.
 LIMITS={"ads":(428,1_145_000),"bridge":(190,137_000),"bir":(30,186_000),"shared":(8,7_000)}
-ADS_RETURN=310_000
+ADS_JSON=310_000
+ADS_RETURN=220_000
 ENVELOPES=17*256
 PHYSICAL=ADS_RETURN+ENVELOPES+sum(b for k,(_,b) in LIMITS.items() if k!="ads")
 ROWS=sum(n for n,_ in LIMITS.values())
@@ -24,7 +25,10 @@ def check(size,usage,*,day=None):
         raise RuntimeError("Full capture exceeds plan bound")
     cap.check(size,usage,a,ADS_RETURN,day=day)
     reserved=cap.ROW_OVERHEAD*a+3*ADS_RETURN
-    return cap.check(size+reserved,usage,ROWS-a,PHYSICAL-ADS_RETURN,day=day)
+    result=cap.check(size+reserved,usage,ROWS-a,PHYSICAL-ADS_RETURN,day=day)
+    result.update(baseline_bytes=size,trial_rows_limit=ROWS,trial_serialized_bytes_limit=PHYSICAL,
+                  estimated_rollback_growth_bytes=result["estimated_rollback_growth_bytes"]+reserved)
+    return result
 
 def verify_parts(data,meta):
     import json
@@ -33,6 +37,10 @@ def verify_parts(data,meta):
     for group in groups(data):
         rows=sum(len(data[t]["rows"])+len(data[t]["deleted"]) for t in group)
         size=sum(len(json.dumps(compact[t],ensure_ascii=False).encode()) for t in group)
+        if group==ADS:
+            if size>ADS_JSON+256*len(ADS):raise RuntimeError("Return JSON exceeds bound")
+            from .replay_values import materialize
+            size=sum(materialize(meta[t],compact[t])[1] for t in ADS)+256*len(ADS)
         n,b=(LIMITS["ads"][0],ADS_RETURN+256*len(ADS)) if group==ADS else (ROWS-LIMITS["ads"][0],PHYSICAL-ADS_RETURN-256*len(ADS))
         if rows>min(n,cap.MAX_TRIAL_ROWS) or size>b:raise RuntimeError("Recovery partition over budget")
         if any((meta[t]["role"]=="ads")!=(group==ADS) for t in group):
@@ -64,15 +72,23 @@ def plans(meta):
         tables=tm.inventory(meta,role,APPEND)
         stmts=tm.statements(tables,rows,nbytes,role)
         if role=="ads":
+            from .replay_values import sql_size
             ddl,args=stmts[0]
-            ddl=ddl.replace("confirmed INTEGER","saved INTEGER NOT NULL DEFAULT 0 CHECK(saved>=0),confirmed INTEGER")
-            ddl=ddl.replace("OR (id=1 AND n BETWEEN",f"OR (id=1 AND b-saved BETWEEN 0 AND {ADS_RETURN} AND n BETWEEN")
+            ddl=ddl.replace("confirmed INTEGER","bound_bytes INTEGER NOT NULL DEFAULT 0,saved INTEGER NOT NULL DEFAULT 0 CHECK(saved>=0),confirmed INTEGER")
+            ddl=ddl.replace("OR (id=1 AND n BETWEEN",f"OR (id=1 AND b-saved BETWEEN 0 AND {ADS_JSON} AND bound_bytes-saved BETWEEN 0 AND {ADS_RETURN} AND n BETWEEN")
             stmts[0]=(ddl,args)
             for i,(sql,args) in enumerate(stmts):
-                if ' ON "kufar_ads_live" ' not in sql:continue
-                plus="0" if " AFTER DELETE " in sql else projected_cost("NEW")
-                minus="0" if " AFTER INSERT " in sql else projected_cost("OLD")
-                stmts[i]=(sql.replace(" SET n=n+",f" SET saved=saved+({plus})-({minus}),n=n+"),args)
+                table=next((t for t in tables if f' ON "{t}" ' in sql),None)
+                if not table:continue
+                def cost(alias):
+                    if (alias=="NEW" and " AFTER DELETE " in sql) or (alias=="OLD" and " AFTER INSERT " in sql):
+                        return "0","0"
+                    return sql_size(tables[table],alias),projected_cost(alias) if table=="kufar_ads_live" else "0"
+                add,plus=cost("NEW")
+                sub,minus=cost("OLD")
+                prefix=f" SET bound_bytes=bound_bytes+{add}-{sub},saved=saved+({plus})-({minus}),n=n+"
+                if " SET n=n+" not in sql:raise RuntimeError("Changed trigger template")
+                stmts[i]=(sql.replace(" SET n=n+",prefix),args)
         result[role]=stmts
     return result
 

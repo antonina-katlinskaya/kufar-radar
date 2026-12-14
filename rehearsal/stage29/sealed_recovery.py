@@ -23,7 +23,7 @@ def budget(size, usage, reads, writes, rows, nbytes):
     return cap.check(size, usage, rows, nbytes)
 
 
-def remaining(rb, base, meta, data):
+def remaining(rb, base, meta, data, *, grouped=False):
     """Reserve growth only for records not already verified on the sealed source."""
     import json
     count = size = 0
@@ -34,7 +34,11 @@ def remaining(rb, base, meta, data):
         rows = [row for row in part["rows"] if current.get(tuple(rb.key(m,row))) != row]
         deleted = [row for row in part["deleted"] if tuple(rb.key(m,row)) in current]
         count += len(rows) + len(deleted)
-        size += len(json.dumps(dict(rows=rows, deleted=deleted, seq=part["seq"]), ensure_ascii=False).encode())
+        part_left=dict(rows=rows, deleted=deleted, seq=part["seq"])
+        if grouped and m["role"]=="ads":
+            from .replay_values import materialize
+            size+=256+materialize(m,part_left)[1]
+        else:size+=len(json.dumps(part_left,ensure_ascii=False).encode())
     return count, size
 
 
@@ -102,7 +106,7 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
     nbytes = sum(len(json.dumps(v, ensure_ascii=False).encode()) for v in data.values())
     result = dict(plan_digest=fingerprint, rows=rows, serialized_bytes=nbytes,
                   source_still_sealed=True, gate_opened=False)
-    rows, nbytes = remaining(rb, base, meta, return_store.physical(cfg,data))
+    rows, nbytes = remaining(rb, base, meta, return_store.physical(cfg,data),grouped=gr.active(cfg))
     guard()
     if expected_plan is None:
         return dict(result, applied=False)
@@ -123,6 +127,9 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
         from .return_snapshot import save
         journal.write_ceiling = 256 + cap.MAX_TRIAL_ROWS
         data,items = return_store.persist(journal,data,journal_guard)
+        if gr.active(cfg):
+            from .replay_values import materialize
+            for t in gr.ADS:data[t]=materialize(meta[t],data[t])[0]
         save(dict(config=cfg,projected=data,payloads=items),fingerprint)
         usage=account_usage(account,analytics_token)
         journal_guard()
@@ -139,7 +146,7 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
         usage = account_usage(account, analytics_token)
         current_size = base._req("", None)["file_size"]
         if current_size + 3*nbytes + cap.ROW_OVERHEAD*rows + 1_000_000 > cap.LIMIT-cap.MIN_REMAINING:
-            rows, nbytes = remaining(rb, base, meta, data)
+            rows, nbytes = remaining(rb, base, meta, data,grouped=gr.active(cfg))
         guard()
         rb.closed(clients, cfg)
         rb.require(rb.verify(base, ORIGINAL)[0]["cut_id"] == cfg["cut_id"], "Seal changed")

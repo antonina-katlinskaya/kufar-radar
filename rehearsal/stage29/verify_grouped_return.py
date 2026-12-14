@@ -31,9 +31,32 @@ def main():
             for t in (ADS,EVENTS):
                 cols=meta[t]["cols"]
                 db.batch([(values_sql(t,cols),[r[k] for k in cols]) for r in data[t]])
-            meter=db.query("SELECT n,b,b-saved AS physical FROM stage29_window WHERE id=1")[0]
+            meter=db.query("SELECT n,b,b-saved AS projected_json,bound_bytes-saved AS physical FROM stage29_window WHERE id=1")[0]
             check(meter["n"]==428 and meter["physical"]<=gr.ADS_RETURN,"Peak not covered")
-            print("REAL_GROUP",meter,flush=True)
+            from .replay_values import materialize
+            from .return_store import split
+            from .sealed_recovery import remaining
+            from . import trial_rollback as rb
+            projected,_=split({t:dict(rows=data[t],deleted=[],seq=data["seq"] if t==EVENTS else None) for t in (ADS,EVENTS)})
+            exact=0
+            for t in (ADS,EVENTS):
+                part,n=materialize(meta[t],projected[t])
+                check(part==projected[t],"Changed bound parameters")
+                exact+=n
+            check(exact<=meter["physical"] and meter["projected_json"]<=gr.ADS_JSON,"Underestimated return")
+            print("REAL_GROUP",meter,"verified_values",exact,flush=True)
+            with sqlite3.connect(":memory:") as dest:
+                target=LocalDB(dest)
+                target.batch(plan(meta,"ads")[0])
+                check(remaining(rb,target,meta,projected,grouped=True)==(428,exact+512),"Budget mismatch")
+                for t in (ADS,EVENTS):
+                    cols=meta[t]["cols"]
+                    part,_=materialize(meta[t],projected[t])
+                    target.batch([(values_sql(t,cols),[row[k] for k in cols]) for row in part["rows"]])
+                target.execute("UPDATE sqlite_sequence SET seq=? WHERE name=? AND seq<=?",[data["seq"],EVENTS,data["seq"]])
+                rb._verify_rows({"baseline":target},meta,projected,names=gr.ADS)
+                check(remaining(rb,target,meta,projected,grouped=True)==(0,512),"Replay not idempotent")
+                print("BOUND_REPLAY_VERIFIED",flush=True)
             try:db.execute("INSERT INTO overlay_deleted_kufar_ads_live(ad_id) VALUES(?)",["overflow"])
             except sqlite3.IntegrityError:pass
             else:raise RuntimeError("Missing meter rejection")
