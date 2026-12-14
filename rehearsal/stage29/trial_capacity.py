@@ -108,6 +108,24 @@ def forecast_hours(rows,expected,detail):
     return hours
 
 
+PAUSED_HOUR="2026-12-14T14:00:00Z"
+
+def reconcile_pause(report,expected):
+    rows=report["d1AnalyticsAdaptiveGroups"]
+    if PAUSED_HOUR not in expected or len(rows)!=4:return rows
+    if [r["dimensions"]["datetimeHour"] for r in rows]!=[h for h in expected if h!=PAUSED_HOUR]:
+        raise RuntimeError("Unrelated hourly gap")
+    if report.get("pause")!=[] or len(report.get("window",[]))!=1:
+        raise RuntimeError("Unresolved pause usage")
+    totals=report["window"][0]["sum"]
+    for k in ("rowsRead","rowsWritten"):
+        values=[r["sum"][k] for r in rows]
+        if any(type(x) is not int or x<0 for x in [*values,totals[k]]) or sum(values)!=totals[k] or totals[k]==0:
+            raise RuntimeError("Inconsistent five-hour usage")
+    out=list(rows)
+    out.insert(expected.index(PAUSED_HOUR),{"dimensions":{"datetimeHour":PAUSED_HOUR},"sum":{"rowsRead":0,"rowsWritten":0}})
+    return out
+
 def before_parking(cut):
     import os,json,re,urllib.request
     from datetime import timedelta
@@ -124,6 +142,11 @@ def before_parking(cut):
     query=('query {viewer {accounts(filter:{accountTag:"'+account+'"}) {d1AnalyticsAdaptiveGroups('
            'limit:6,orderBy:[datetimeHour_ASC],filter:{datetime_geq:"'+expected[0]+'",datetime_leq:"'
            +stamp(end-timedelta(seconds=1))+'"}) {dimensions {datetimeHour} sum {rowsRead rowsWritten}}}}}')
+    if PAUSED_HOUR in expected:
+        for alias,start,stop in (("window",expected[0],stamp(end-timedelta(seconds=1))),
+                                 ("pause",PAUSED_HOUR,"2026-12-14T14:59:59Z")):
+            query=query[:-3]+(" "+alias+':d1AnalyticsAdaptiveGroups(limit:1,filter:{datetime_geq:"'+start+
+                              '",datetime_leq:"'+stop+'"}) {sum {rowsRead rowsWritten}}}}}')
     if "2026-12-14T07:00:00Z" in expected:
         query=query[:-3]+(' drill:d1AnalyticsAdaptiveGroups(limit:100,filter:{'
                          'datetime_geq:"2026-12-14T07:00:00Z",datetime_leq:"2026-12-14T07:59:59Z"})'
@@ -138,7 +161,7 @@ def before_parking(cut):
     with urllib.request.urlopen(request,timeout=30) as response:report=json.load(response)
     if report.get("errors"):raise RuntimeError("Hourly account analytics unavailable")
     account_report,=report["data"]["viewer"]["accounts"]
-    rows=account_report["d1AnalyticsAdaptiveGroups"]
+    rows=reconcile_pause(account_report,expected)
     hours=forecast_hours(rows,expected,account_report.get("drill"))
     usage=account_usage(account,token)
     export_budget(usage,hours,now,account_report.get("week"))
