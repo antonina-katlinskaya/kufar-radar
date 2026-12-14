@@ -22,7 +22,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt cryptography pysqlite3==0.6.0
-      - name: Read-only archive reconstruction and verified current compact recovery image
+      - run: python -m pytest -q rehearsal/stage29/test_archive_extension.py
+      - name: Reconstruct all archive pages and verify current compact recovery image
         env:
           GH_TOKEN: ${{ github.token }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}

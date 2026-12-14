@@ -31,6 +31,19 @@ def verify_inventory_rows(rows,base_payloads,all_payloads,extension_stamps,base_
             assert r["created_at"] in extension_stamps.get(key,())
     return {"original":len(original),"additional":len(rows)-len(original)}
 
+def read_inventory(db):
+    # At most 5,000 rows, including the final partial page. The old fixed
+    # 60-page loop silently stopped at 4,500, below the authorized cap.
+    rows=[];cursor="";cap=5000;page=75
+    for _ in range((cap+page-1)//page+1):
+        part=db.query("SELECT sha256,payload_bytes,created_at FROM raw_payloads WHERE sha256>? ORDER BY sha256 LIMIT 75",[cursor])
+        rows.extend(part)
+        assert len(rows)<=cap and db.metrics["rows_read"]<=cap,"Archive read cap exceeded"
+        if len(part)<page:return rows
+        assert part[-1]["sha256"]>cursor,"Archive cursor stalled"
+        cursor=part[-1]["sha256"]
+    raise RuntimeError("Archive pagination incomplete")
+
 def main():
     import pysqlite3 as sqlite
     source,out=map(Path,sys.argv[1:3])
@@ -68,13 +81,7 @@ def main():
     assert BASELINE_ROWS<=report["unique_payloads"]<=5000
     i="fdb1168b-6b59-4c78-8986-8b1b68c36929"
     db=D1Rest(account,token,i,readonly=True,expected_name="bir-raw-history-01",allowed_ids={i})
-    rows=[];cursor=""
-    for _ in range(60):
-        part=db.query("SELECT sha256,payload_bytes,created_at FROM raw_payloads WHERE sha256>? ORDER BY sha256 LIMIT 75",[cursor])
-        rows.extend(part)
-        assert len(rows)<=5000 and db.metrics["rows_read"]<=5000
-        if len(part)<75:break
-        assert part[-1]["sha256"]>cursor;cursor=part[-1]["sha256"]
+    rows=read_inventory(db)
     verified=verify_inventory_rows(rows,old_hash,by_hash,stamps)
     out.mkdir(exist_ok=False)
     c=sqlite.connect(str(out/"bir-raw-history-01.sqlite"))
