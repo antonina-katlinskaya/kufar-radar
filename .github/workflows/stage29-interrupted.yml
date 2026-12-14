@@ -1,4 +1,4 @@
-name: Stage 29 interrupted preparation
+name: Stage 29 interrupted cutover
 on:
   workflow_run:
     workflows: ['Stage 29 controlled cutover']
@@ -6,7 +6,7 @@ on:
     types: [completed]
 permissions:
   actions: write
-  contents: read
+  contents: write
 jobs:
   reconcile:
     if: >-
@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          ref: ${{ github.event.workflow_run.head_sha }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'

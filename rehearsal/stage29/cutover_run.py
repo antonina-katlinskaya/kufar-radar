@@ -204,6 +204,23 @@ def rescue_preparation(clients,owner):
         s.abort_before_admission(base,legacy)
     require(s.holds("restored"),"Preparation recovery incomplete")
 
+def interrupted_session(clients,owner):
+    from .trial_session import schema,DDL
+    db=clients["shared"]
+    rows=schema(db)
+    if not rows:return None
+    require(rows==[{"sql":DDL}],"Unexpected session schema")
+    row,=db.query("SELECT cut_id,owner FROM stage29_session WHERE id=1")
+    require(row["owner"]==owner and row["cut_id"].endswith("-"+owner),"Foreign session")
+    session=Session(db,row["cut_id"],owner)
+    state=session.read()
+    if state["phase"]=="restored":return None
+    if not state["anchor"]:
+        rescue_preparation(clients,owner)
+        return None
+    return session
+
+
 def main():
     import subprocess,sys,tempfile
     from pathlib import Path
@@ -215,24 +232,26 @@ def main():
     if mode=="check":
         print("Read-only checks passed",preflight(clients,owner).cut)
         return
-    if mode=="completed-rescue":
+    fallback=mode=="completed-rescue"
+    if fallback:
         require(os.environ["GITHUB_EVENT_NAME"]=="workflow_run","Invalid completion event")
-        return rescue_preparation(clients,os.environ["FAILED_OWNER"])
-    require(os.getenv("STAGE29_OPERATION")=="reversible-trial","Missing trial request")
+        owner=os.environ["FAILED_OWNER"]
+        mode="rescue"
+    else:
+        require(os.getenv("STAGE29_OPERATION")=="reversible-trial","Missing trial request")
     if mode=="prepare":
         cfg=prepare(clients,owner)
         with open(os.environ["GITHUB_OUTPUT"],"a") as f:print("config="+json.dumps(cfg,separators=(",",":")),file=f)
         return
-    if mode=="rescue" and not os.environ.get("CUT_CONFIG"):
-        return rescue_preparation(clients,owner)
-    cfg=json.loads(os.environ["CUT_CONFIG"])
-    require(cfg["bindings"]==BINDINGS,"Unexpected bindings")
-    s=Session(clients["shared"],cfg["cut_id"],owner)
-    if s.holds("restored"):return
-    if mode=="rescue" and s.holds("confirmed"):
-        finish(s,clients,cfg,s.read()["anchor"])
-        return
-    digest=os.environ.get("ANCHOR_DIGEST","")
+    if mode=="rescue":
+        s=interrupted_session(clients,owner)
+        if s is None:return
+        digest=s.read()["anchor"]
+    else:
+        cfg=json.loads(os.environ["CUT_CONFIG"])
+        require(cfg["bindings"]==BINDINGS,"Unexpected bindings")
+        s=Session(clients["shared"],cfg["cut_id"],owner)
+        digest=os.environ.get("ANCHOR_DIGEST","")
     tag="bir-stage29-anchor-"+owner
     def release(*args):
         return subprocess.check_output(["gh","release",*args,"-R",writers.REPO],text=True)
@@ -248,12 +267,14 @@ def main():
             except subprocess.CalledProcessError:release("view",name)
             release("download",name,"-p",path.name,"-D",str(root/"proof"))
             return json.loads((root/"proof"/path.name).read_text())
-        if mode=="rescue" and s.read()["phase"] in ("sealed","unsealing","aborting"):
-            recover(s,clients,cfg,anchor,save)
-            return
-        require(os.environ.get("ANCHOR_TAG")==tag,"Wrong release")
+        if mode!="rescue":require(os.environ.get("ANCHOR_TAG")==tag,"Wrong release")
         release("download",tag,"-D",str(anchor))
         if mode=="rescue":
+            cfg=load_anchor_manifest(anchor,digest)[0]["config"]
+            require(cfg["bindings"]==BINDINGS and cfg["cut_id"]==s.cut,"Wrong recovery target")
+            if s.holds("confirmed"):
+                finish(s,clients,cfg,digest)
+                return
             recover(s,clients,cfg,anchor,save)
             return
         require(mode=="trial" and s.holds("sealed"),"Unexpected trial operation")
