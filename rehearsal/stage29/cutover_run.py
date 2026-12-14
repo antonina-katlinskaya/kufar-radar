@@ -282,7 +282,16 @@ def main():
     clients=connections()
     if mode=="check":
         cut=preflight(clients,owner).cut
-        require(writers.idle(),"Writer inventory not idle")
+        # GitHub's status inventory can lag behind a just-completed job.
+        # Never accept an incomplete inventory; allow only bounded read-only
+        # retries. Actual preparation independently checks the same fence.
+        deadline=time.monotonic()+90
+        while not writers.idle():
+            require(time.monotonic()<deadline,"Writer inventory not idle")
+            print("Waiting for complete idle writer inventory; no changes",flush=True)
+            time.sleep(10)
+        require(routes.legacy_inventory()==os.environ["GITHUB_SHA"],"Main changed during check")
+        require(routes.route_values().get("STAGE29_RUNTIME_ENABLED","0")=="0","Route changed during check")
         print("Read-only checks passed",cut)
         return
     fallback=mode=="completed-rescue"
