@@ -5,7 +5,7 @@ from . import writer_control as writers,anchor_control as routes,baseline_freeze
 from .trial_session import Session,require
 from .runtime_entry import ORIGINAL,schema_metadata
 from .trial_capacity import before_seal,before_parking
-from .trial_meter import check_bir_batch
+from .trial_meter import check_bir_batch,require_live_ads_capacity
 from .prepare_inactive_roles import BINDINGS,plan,verify
 from .finalize_inactive_roles import finalize
 from .trial_bundle import prepare_trial
@@ -30,7 +30,11 @@ def ready(mode,cfg,states):
 def preflight(clients,owner):
     routes.inspect()
     base=clients["baseline"]
-    limit=before_seal(base._req("",None)["file_size"],usage())["trial_serialized_bytes_limit"]
+    size=base._req("",None)["file_size"]
+    daily=usage()
+    from .trial_capacity import trial_window
+    require_live_ads_capacity(trial_window(size+32768,daily)["trial_serialized_bytes_limit"],len(ORIGINAL))
+    limit=before_seal(size,daily)["trial_serialized_bytes_limit"]
     cut=f"trial-{limit}-{owner}"
     before_parking(cut)
     meta,_=schema_metadata(base)

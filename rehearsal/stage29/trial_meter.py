@@ -141,6 +141,16 @@ def for_cut(meta,cfg):
     return pinned_plan(meta,int(match.group(1)))
 
 
+def require_live_ads_capacity(limit,tables):
+    # 2026-12-14 16:08–16:10 UTC. 214 distinct IDs and 214 events.
+    # Current cards re-priced by charge(), not a historical payload reconstruction.
+    # Count the original rows only. Proposal reservations are separate.
+    rows,percent=SHARES["ads"]
+    available=(limit-256*tables)*percent//100
+    if rows<428 or available<1_004_970+47_563:
+        raise RuntimeError(f"Measured Kufar group requires 428 rows and 1052533 bytes; ads has {rows} rows and {available} bytes")
+
+
 def check_peak(limit,tables):
     # Observed 135 changes on Dec 13, plus 85 queued projections.
     available=limit-256*tables
