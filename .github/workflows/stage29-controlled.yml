@@ -24,7 +24,7 @@ jobs:
       cancel-in-progress: false
     env:
       STAGE29_SCAN_GROUP: bir-history-d1-scan
-    name: Verify live routes, recovery storage, writer runs and job status
+    name: Verify live routes, recovery storage, writer runs and job status after restored route cleanup
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1
     outputs:
       config: ${{ steps.run.outputs.config }}
