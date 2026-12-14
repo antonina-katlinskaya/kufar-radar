@@ -101,6 +101,7 @@ def restore_local(source, destination, cfg, data, expected_plan, expected_source
             with contextlib.closing(opened(copy)) as dst:
                 src.backup(dst)
                 before = database_fingerprint(dst)
+                require(digest(before) == expected_source, "Anchor copy differs")
                 require(set(before["tables"]) - {"_cf_KV", "stage29_baseline_seal"} == ORIGINAL
                         or set(before["tables"]) == ORIGINAL, "Wrong anchor table inventory")
                 triggers = list(dst.execute(
