@@ -111,9 +111,12 @@ def install(clients,cfg,meta,size,usage,check_exclusive):
     from rehearsal.stage28.overlay_runtime import APPEND
     plans=for_cut(meta,cfg)
     limit=int(cfg["cut_id"].split("-")[1])
-    if limit>trial_window(size,usage)["trial_serialized_bytes_limit"]:
+    from . import grouped_return as gr
+    if gr.active(cfg):
+        gr.check(size,usage)
+    elif limit>trial_window(size,usage)["trial_serialized_bytes_limit"]:
         raise RuntimeError("Sealed size exceeds the pinned rollback window")
-    check_bir_batch(clients["baseline"],meta,limit)
+    check_bir_batch(clients["baseline"],meta,limit,grouped=gr.active(cfg))
     expected=({"mode":"legacy","epoch":cfg["epoch"]-1,"closed":1},[])
     gate=RemoteGate(clients["shared"])
     for role,stmts in plans.items():
@@ -136,6 +139,8 @@ def install(clients,cfg,meta,size,usage,check_exclusive):
 
 
 def for_cut(meta,cfg):
+    from . import grouped_return as gr
+    if gr.active(cfg):return gr.plans(meta)
     match=re.fullmatch(r"trial-([1-9][0-9]{4,6})-[A-Za-z0-9._-]+",cfg["cut_id"])
     if not match:raise ValueError("Missing pinned trial window")
     return pinned_plan(meta,int(match.group(1)))
@@ -160,8 +165,8 @@ def check_peak(limit,tables):
         raise RuntimeError("Insufficient proposal reserve")
 
 
-def check_bir_batch(base,meta,limit):
-    check_peak(limit,sum(m["base"] for m in meta.values()))
+def check_bir_batch(base,meta,limit,*,grouped=False):
+    if not grouped:check_peak(limit,sum(m["base"] for m in meta.values()))
     # Same oldest-first order and cohort size as the unmodified Bir collector.
     cols=meta["bir_objects"]["cols"]
     expression=charge(cols,"x")
@@ -169,6 +174,9 @@ def check_bir_batch(base,meta,limit):
          "(SELECT * FROM bir_objects WHERE present=1 ORDER BY coalesce(detail_fetched_at,''),id LIMIT 24) AS x")
     sample=base.query(sql)[0]
     allowed=(limit-256*sum(m["base"] for m in meta.values()))*SHARES["bir"][1]//100
+    if grouped:
+        from .grouped_return import LIMITS
+        allowed=LIMITS["bir"][1]
     if sample["cost"]+4096>allowed:
         raise RuntimeError("Insufficient Bir capacity for one complete detail batch")
     return dict(rows=sample["n"],projected_bytes=sample["cost"],available_bytes=allowed)
