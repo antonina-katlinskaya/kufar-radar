@@ -80,19 +80,25 @@ def states():
 def idle():
     paths={".github/workflows/"+job for job in JOBS}
     for status in ("in_progress","queued","waiting","pending","requested"):
-        for attempt in range(3):
-            data=request("https://api.github.com/repos/"+REPO+"/actions/runs?per_page=100&status="+status,
-                         os.environ["GH_TOKEN"])
-            runs=data["workflow_runs"]
-            if len(runs)>=100 or data["total_count"]>=100:return False
-            if data["total_count"]==len(runs):break
-            # GitHub can count a job that just changed status. Never accept a partial page.
-            if attempt==2:return False
-            import time
-            time.sleep(1)
+        suffix="/runs?per_page=100&status="+status
+        data=request("https://api.github.com/repos/"+REPO+"/actions"+suffix,os.environ["GH_TOKEN"])
+        runs=data["workflow_runs"]
         for run in runs:
             path=run.get("path")
-            if not path or path.split("@")[0] in paths:return False
+            if path and path.split("@")[0] in paths:
+                print("WRITER_BUSY",path,run["id"],status,run.get("created_at"),flush=True)
+                return False
+        if len(runs)<100 and data["total_count"]==len(runs) and all(r.get("path") for r in runs):
+            continue
+        # An incomplete repository listing cannot prove exclusion. Require a
+        # complete, empty response for this status from every pinned workflow.
+        print("WRITER_INVENTORY",status,data["total_count"],len(runs),flush=True)
+        for job in JOBS:
+            scoped=gh(job+suffix)
+            if scoped["total_count"]!=0 or scoped["workflow_runs"]:
+                print("WRITER_BLOCKED",job,status,scoped["total_count"],
+                      [x["id"] for x in scoped["workflow_runs"][:3]],flush=True)
+                return False
     return True
 
 

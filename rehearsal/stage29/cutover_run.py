@@ -254,7 +254,9 @@ def main():
     owner=os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]
     clients=connections()
     if mode=="check":
-        print("Read-only checks passed",preflight(clients,owner).cut)
+        cut=preflight(clients,owner).cut
+        require(writers.idle(),"Writer inventory not idle")
+        print("Read-only checks passed",cut)
         return
     fallback=mode=="completed-rescue"
     if fallback:
