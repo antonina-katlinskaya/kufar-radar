@@ -92,8 +92,13 @@ def isolated_october_run(run,current,url,token):
     if os.environ.get("GITHUB_REPOSITORY")!=REPO or os.environ.get("GITHUB_REF")!="refs/heads/main":
         return False
     job=os.environ.get("GITHUB_JOB")
-    if job in ("prepare","rescue","reconcile") and os.getenv("STAGE29_SCAN_GROUP")=="bir-history-d1-scan":
-        workflow="stage29-interrupted.yml" if job=="reconcile" else "stage29-controlled.yml"
+    # The dedicated recovery workflow holds the very same job-level
+    # concurrency group as the original scheduled writer. Keep the exact
+    # workflow/job whitelist and the pinned zero-job October run checks.
+    workflows={"prepare":"stage29-controlled.yml","rescue":"stage29-controlled.yml",
+               "reconcile":"stage29-interrupted.yml","resume":"stage29-resume-retired.yml"}
+    if job in workflows and os.getenv("STAGE29_SCAN_GROUP")=="bir-history-d1-scan":
+        workflow=workflows[job]
         if os.getenv("GITHUB_WORKFLOW_REF")==REPO+"/.github/workflows/"+workflow+"@refs/heads/main":
             print("Empty October scan excluded by active GitHub concurrency group",flush=True)
             return True
