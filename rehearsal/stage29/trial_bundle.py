@@ -12,6 +12,12 @@ def native_entry(cfg,meta,plans):
     if not cfg["cut_id"].startswith("trial-") or cfg["bindings"]!=BINDINGS:
         raise RuntimeError("Unpinned trial target")
     if trial_meter.for_cut(meta,cfg)!=plans:raise RuntimeError("Native limits do not match cut")
+    # Preserve the exact field order of finalize_inactive_roles' deployment
+    # config, including the physical binding inventory. The encrypted anchor
+    # uses sorted canonical JSON; loading it must reconstruct the same native
+    # module bytes as the original admission, not an alternate version.
+    cfg={k:cfg[k] for k in ("version","cut_id","epoch","schema_digest","bindings")}
+    cfg["bindings"]={r:{k:cfg["bindings"][r][k] for k in ("id","name")} for r in BINDINGS}
     schema={r:[s for s,_ in stmts if s.startswith("CREATE ")] for r,stmts in plans.items()}
     compact={t:{k:m[k] for k in ("role","cols","pk","seq","base","triggers")} for t,m in meta.items()}
     src=Path(__file__).with_name("deployment_entry.mjs").read_text()
