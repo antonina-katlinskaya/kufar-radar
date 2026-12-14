@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   audit:
-    if: github.ref == 'refs/heads/main' && (vars.STAGE29_RUNTIME_ENABLED == '' || vars.STAGE29_RUNTIME_ENABLED == '0') && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -148,29 +148,3 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
               f.write("### Verified backup readback and local-only storage audit\n\n```json\n"+json.dumps(report,indent=2)+"\n```\n")
           PY
-  audit_overlay:
-    name: audit
-    if: github.ref == 'refs/heads/main' && vars.STAGE29_RUNTIME_ENABLED == '1' && (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_branch == 'main'))
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - run: pip install -r requirements.txt cryptography pysqlite3==0.6.0
-      - run: python -m rehearsal.stage29.workflow_config
-        env:
-          STAGE29_RUNTIME_ENABLED: ${{ vars.STAGE29_RUNTIME_ENABLED }}
-          STAGE29_CONFIG_JSON: ${{ vars.STAGE29_RUNTIME_CONFIG }}
-      - run: python -m rehearsal.stage29.checkpoint_release audit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          UPSTREAM_RUN: ${{ github.event.workflow_run.id }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
-          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
