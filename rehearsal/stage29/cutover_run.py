@@ -46,13 +46,30 @@ def daytime():
     require(4*60<=now.hour*60+now.minute<19*60+30,"Outside Radar daytime trial window")
 
 
+def wait_for_writers(session,snapshot):
+    # Called before session creation. No route changes while waiting.
+    deadline=time.monotonic()+600
+    target(snapshot)
+    while True:
+        daytime()
+        require(time.monotonic()<deadline,"GitHub writers busy for ten minutes")
+        if writers.idle():
+            require(routes.legacy_inventory()==os.environ["GITHUB_SHA"],"main changed during admission")
+            require(writers.states()==snapshot,"Workflow state changed during admission")
+            before_parking(session.cut)
+            daytime()
+            if writers.idle():
+                require(time.monotonic()<deadline,"Writer wait expired")
+                return
+        print("Waiting for a complete idle GitHub inventory; legacy writers remain enabled",flush=True)
+        time.sleep(15)
+
+
 def prepare(clients,owner):
     daytime()
     s=preflight(clients,owner)
     base=clients["baseline"]
-    require(writers.idle(),"Active GitHub writers")
-    target(writers.states())
-    s.start()
+    s.start(before_create=lambda snapshot:wait_for_writers(s,snapshot))
     try:
         if not s.park_legacy():
             for _ in range(12):

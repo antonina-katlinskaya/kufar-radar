@@ -43,7 +43,7 @@ class Session:
     def holds(self,phase):
         return self.read()["phase"]==phase
 
-    def start(self):
+    def start(self,*,before_create=None):
         require(self.gate.state()==({"mode":"legacy","epoch":0,"closed":1},[]),"Unprepared shared gate")
         require(not schema(self.db),"Another trial session exists")
         from rehearsal.stage28.d1_overlay_transport import D1Rest
@@ -54,6 +54,10 @@ class Session:
         for name in writers.WORKERS:
             require(writers.schedules(name)==writers.OLD.get(name,[]) and
                     writers.public(name)==(name in writers.OLD),"Unexpected starting route")
+        if before_create is not None:
+            before_create(snapshot)
+            require(self.gate.state()==({"mode":"legacy","epoch":0,"closed":1},[]) and
+                    not schema(self.db),"Cutover state changed during wait")
         self.db.batch([(DDL,[]),("INSERT INTO stage29_session VALUES(1,?,?,'parking',?,'','')",
                                  [self.cut,self.owner,json.dumps(snapshot,sort_keys=True)])])
         require(self.holds("parking") and self.snapshot()==snapshot,"Session creation not confirmed")
