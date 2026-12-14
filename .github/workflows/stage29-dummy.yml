@@ -1,0 +1,8 @@
+name: Inert stage 29 test writer
+on: workflow_dispatch
+permissions: {}
+jobs:
+  inert:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo inert

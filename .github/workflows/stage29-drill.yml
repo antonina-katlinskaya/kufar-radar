@@ -1,0 +1,50 @@
+name: Isolated stage 29 interruption
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage29-drill.yml']
+permissions:
+  actions: write
+  contents: read
+jobs:
+  interrupt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt cryptography httpx pysqlite3==0.6.0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          STAGE29_OPERATION: reversible-trial
+          CUT_CONFIG: ''
+        run: |
+          rc=0
+          python stage29_drill.py stop || rc=$?
+          test "$rc" = 73
+  recover:
+    needs: interrupt
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt cryptography httpx pysqlite3==0.6.0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          STAGE29_OPERATION: reversible-trial
+          CUT_CONFIG: ''
+        run: python stage29_drill.py recover
