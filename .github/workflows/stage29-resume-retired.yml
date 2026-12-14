@@ -28,7 +28,7 @@ jobs:
         with:
           node-version: '24'
       - run: python -m pip install -r requirements.txt cryptography httpx pysqlite3==0.6.0
-      - name: Recover only the verified retired session
+      - name: Recover only the verified retired session under the recognized exclusive scan group
         env:
           GH_TOKEN: ${{ github.token }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
