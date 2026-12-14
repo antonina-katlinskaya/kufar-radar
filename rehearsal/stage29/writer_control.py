@@ -77,15 +77,51 @@ def states():
     return result
 
 
+def isolated_october_run(run,current,url,token):
+    # The old scheduled scan shares GitHub's exclusive group with prepare.
+    # Once prepare ends, only a verified immutable baseline is sufficient.
+    expected=dict(id=37655538588,workflow_id=371878510,run_attempt=1,
+                  path=".github/workflows/bir-history.yml",event="schedule",
+                  head_sha="3ec641910463ef2728c57c0d944b08e594d75a5b",head_branch="main",
+                  created_at="2026-10-07T16:57:32Z",updated_at="2026-10-07T16:57:32Z",
+                  status="queued",conclusion=None)
+    if any(any(k not in obj or obj[k]!=v for k,v in expected.items()) for obj in (run,current)):
+        return False
+    jobs=request(url+"/jobs?filter=all&per_page=100",token)
+    if jobs["total_count"]!=0 or jobs["jobs"]!=[]:return False
+    if os.environ.get("GITHUB_REPOSITORY")!=REPO or os.environ.get("GITHUB_REF")!="refs/heads/main":
+        return False
+    job=os.environ.get("GITHUB_JOB")
+    if job in ("prepare","rescue","reconcile") and os.getenv("STAGE29_SCAN_GROUP")=="bir-history-d1-scan":
+        workflow="stage29-interrupted.yml" if job=="reconcile" else "stage29-controlled.yml"
+        if os.getenv("GITHUB_WORKFLOW_REF")==REPO+"/.github/workflows/"+workflow+"@refs/heads/main":
+            print("Empty October scan excluded by active GitHub concurrency group",flush=True)
+            return True
+    from rehearsal.stage28.d1_overlay_transport import D1Rest
+    from .prepare_inactive_roles import BINDINGS
+    from .runtime_entry import ORIGINAL
+    from .baseline_freeze import verify
+    def db(role):
+        b=BINDINGS[role]
+        return D1Rest(os.environ["CF_ACCOUNT_ID"],os.environ["CF_D1_API_TOKEN"],b["id"],
+                      readonly=True,expected_name=b["name"],allowed_ids={b["id"]})
+    owner=os.environ["GITHUB_RUN_ID"]+"-"+os.environ["GITHUB_RUN_ATTEMPT"]
+    sealed=verify(db("baseline"),ORIGINAL)
+    session=db("shared").query("SELECT owner,cut_id FROM stage29_session WHERE id=1")
+    if len(sealed)!=1 or session!=[dict(owner=owner,cut_id=sealed[0]["cut_id"])]:return False
+    print("Empty October scan excluded by verified baseline seal",flush=True)
+    return True
+
+
 def live_run(run):
-    # Search indexes can lag. Only an authoritative terminal result for the
-    # same attempt, with no unfinished jobs, can clear a listed writer.
+    # A nonterminal run must be independently excluded from writing.
     rid=int(run["id"])
     url="https://api.github.com/repos/"+REPO+"/actions/runs/"+str(rid)
     token=os.environ["GH_TOKEN"]
     current=request(url,token)
     print("WRITER_DETAIL",rid,run["path"],run.get("created_at"),current.get("event"),
           current["status"],current.get("conclusion"),current.get("run_attempt"),flush=True)
+    if isolated_october_run(run,current,url,token):return False
     if (current["id"]!=rid or current["path"]!=run["path"] or
         current["workflow_id"]!=run["workflow_id"] or current["head_sha"]!=run["head_sha"] or
         current.get("run_attempt")!=run.get("run_attempt") or

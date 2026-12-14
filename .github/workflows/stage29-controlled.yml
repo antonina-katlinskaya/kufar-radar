@@ -18,6 +18,12 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare:
+    concurrency:
+      group: bir-history-d1-scan
+      queue: max
+      cancel-in-progress: false
+    env:
+      STAGE29_SCAN_GROUP: bir-history-d1-scan
     name: Verify admission against individual writer runs and job status
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1
     outputs:
@@ -81,6 +87,12 @@ jobs:
           ANCHOR_TAG: ${{ needs.anchor.outputs.tag }}
         run: python -m rehearsal.stage29.cutover_run trial
   rescue:
+    concurrency:
+      group: bir-history-d1-scan
+      queue: max
+      cancel-in-progress: false
+    env:
+      STAGE29_SCAN_GROUP: bir-history-d1-scan
     needs: [prepare, anchor, trial]
     if: always() && github.ref == 'refs/heads/main' && github.run_attempt == 1 && github.event_name == 'workflow_dispatch' && inputs.operation == 'reversible-trial' && needs.trial.result != 'success'
     runs-on: ubuntu-24.04

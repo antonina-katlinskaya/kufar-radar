@@ -9,6 +9,12 @@ permissions:
   contents: write
 jobs:
   reconcile:
+    concurrency:
+      group: bir-history-d1-scan
+      queue: max
+      cancel-in-progress: false
+    env:
+      STAGE29_SCAN_GROUP: bir-history-d1-scan
     if: >-
       github.event.workflow_run.event == 'workflow_dispatch' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
