@@ -77,8 +77,27 @@ def states():
     return result
 
 
+def live_run(run):
+    # Search indexes can lag. Only an authoritative terminal result for the
+    # same attempt, with no unfinished jobs, can clear a listed writer.
+    rid=int(run["id"])
+    url="https://api.github.com/repos/"+REPO+"/actions/runs/"+str(rid)
+    token=os.environ["GH_TOKEN"]
+    current=request(url,token)
+    print("WRITER_DETAIL",rid,run["path"],run.get("created_at"),current.get("event"),
+          current["status"],current.get("conclusion"),current.get("run_attempt"),flush=True)
+    if (current["id"]!=rid or current["path"]!=run["path"] or
+        current["workflow_id"]!=run["workflow_id"] or current["head_sha"]!=run["head_sha"] or
+        current.get("run_attempt")!=run.get("run_attempt") or
+        current["status"]!="completed" or not current.get("conclusion")):return True
+    jobs=request(url+"/jobs?per_page=100",token)
+    return (len(jobs["jobs"])!=jobs["total_count"] or
+            any(j["status"]!="completed" for j in jobs["jobs"]))
+
+
 def idle():
     paths={".github/workflows/"+job for job in JOBS}
+    busy=False
     for status in ("in_progress","queued","waiting","pending","requested"):
         suffix="/runs?per_page=100&status="+status
         data=request("https://api.github.com/repos/"+REPO+"/actions"+suffix,os.environ["GH_TOKEN"])
@@ -86,8 +105,7 @@ def idle():
         for run in runs:
             path=run.get("path")
             if path and path.split("@")[0] in paths:
-                print("WRITER_BUSY",path,run["id"],status,run.get("created_at"),flush=True)
-                return False
+                if live_run(run):busy=True
         if len(runs)<100 and data["total_count"]==len(runs) and all(r.get("path") for r in runs):
             continue
         # An incomplete repository listing cannot prove exclusion. Require a
@@ -99,7 +117,7 @@ def idle():
                 print("WRITER_BLOCKED",job,status,scoped["total_count"],
                       [x["id"] for x in scoped["workflow_runs"][:3]],flush=True)
                 return False
-    return True
+    return not busy
 
 
 def park(snapshot, check_lease):
