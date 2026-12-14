@@ -18,6 +18,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare:
+    name: Check quotas and route ownership before parking
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1
     outputs:
       config: ${{ steps.run.outputs.config }}
