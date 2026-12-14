@@ -28,8 +28,33 @@ def ready(mode,cfg,states):
              mode=="overlay" and values.get("STAGE29_RUNTIME_ENABLED")=="1" and
              json.loads(values["STAGE29_RUNTIME_CONFIG"])==cfg))
 
+def check_recovery_routes():
+    import httpx
+    from . import worker_release as release,return_store as store
+    from .ads_recovery import DEST
+    account=os.environ["CF_ACCOUNT_ID"]
+    require(all(writers.schedules(k)==v and writers.public(k) for k,v in writers.OLD.items()),
+            "Legacy schedule or endpoint drift")
+    target(writers.states())
+    expected={name:(release.ROOT/name).read_bytes() for name in release.FILES}
+    with httpx.Client(base_url=f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/",
+                      headers={"Authorization":"Bearer "+os.environ["CF_WORKERS_API_TOKEN"]},timeout=45) as c:
+        for kind in release.KINDS:
+            name,_=release.settings(c,kind,False)
+            require(release.module_map(c.get(name))==expected,"Inactive Worker drift: "+kind)
+    db=D1Rest(account,os.environ["CF_D1_API_TOKEN"],DEST,readonly=True,
+              expected_name="bir-stage29-ads-recovery",allowed_ids={DEST})
+    require({r["name"]:r["sql"] for r in db.query("SELECT name,sql FROM sqlite_schema WHERE name GLOB 'stage29_payload*'")}==store.DDL,
+            "Return payload protection differs")
+    from .trial_capacity import MAX_TRIAL_BYTES,LIMIT,MIN_REMAINING
+    require(db._req("",None)["file_size"]+3*MAX_TRIAL_BYTES+10_000_000<LIMIT-MIN_REMAINING,
+            "Recovery D1 has insufficient space")
+    print("ROUTES_VERIFIED legacy schedules, GitHub inventory, native modules and bindings, recovery storage",flush=True)
+
+
 def preflight(clients,owner):
     routes.inspect()
+    check_recovery_routes()
     base=clients["baseline"]
     size=base._req("",None)["file_size"]
     daily=usage()
