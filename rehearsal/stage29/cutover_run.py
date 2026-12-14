@@ -41,7 +41,13 @@ def preflight(clients,owner):
         verify(clients[role],schema,role,meta)
     return Session(clients["shared"],cut,owner)
 
+def daytime():
+    now=datetime.now(timezone.utc)
+    require(4*60<=now.hour*60+now.minute<19*60+30,"Outside Radar daytime trial window")
+
+
 def prepare(clients,owner):
+    daytime()
     s=preflight(clients,owner)
     base=clients["baseline"]
     require(writers.idle(),"Active GitHub writers")
@@ -81,6 +87,7 @@ def target(snapshot):
     return states
 
 def admit(s,clients,cfg,anchor,digest):
+    daytime()
     manifest,_=load_anchor_manifest(anchor,digest)
     require(manifest["config"]==cfg and manifest["initial_sequences"],"Wrong publication")
     states=target(s.snapshot())

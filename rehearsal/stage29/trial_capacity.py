@@ -49,7 +49,22 @@ def trial_window(size,usage,*,day=None):
     if nbytes<50_000:raise RuntimeError("No full-row trial window")
     return check(size,usage,MAX_TRIAL_ROWS,nbytes,day=day)
 
-def export_budget(usage,hours,now):
+def night_reserve(rows,now):
+    # Last seven complete UTC days, all databases incl. daily jobs and 01:07 Minsk pass.
+    from datetime import timedelta
+    if not rows or len(rows)!=168:return None
+    end=now.replace(hour=0,minute=0,second=0,microsecond=0)
+    maxima=[0]*4
+    for i,row in enumerate(rows):
+        stamp=end-timedelta(hours=168-i)
+        if row["dimensions"]["datetimeHour"]!=stamp.strftime("%Y-%m-%dT%H:%M:%SZ"):return None
+        n=row["sum"]["rowsWritten"]
+        if type(n)!=int or n<0:return None
+        if stamp.hour>=20:maxima[stamp.hour-20]=max(maxima[stamp.hour-20],n)
+    return max(WRITE_RESERVE,sum(maxima))
+
+
+def export_budget(usage,hours,now,history=None):
     from statistics import median
     from math import ceil
     from datetime import timedelta
@@ -61,6 +76,11 @@ def export_budget(usage,hours,now):
         rates=[h[key] for h in hours]
         if any(type(v)!=int or v<0 for v in rates):raise RuntimeError("Invalid hourly usage")
         projected[key]=ceil(median(rates)*remaining)
+    reserve=night_reserve(history,now)
+    if reserve is not None and 9<=now.hour<20:
+        # The pinned Radar gate pauses normal collection 20:00–04:00 UTC.
+        # Keep the active five-hour rate until then and a separate overnight envelope.
+        projected["rowsWritten"]=ceil(median([h["rowsWritten"] for h in hours])*(remaining-4))+reserve
     # Dec 13 export minute. Keep normal monitoring and rollback separate.
     reads=usage["read"]+600824+ROLLBACK_READ_ALLOWANCE+max(READ_RESERVE,projected["rowsRead"])
     writes=usage["write"]+ROLLBACK_WRITE_ALLOWANCE+max(WRITE_RESERVE,projected["rowsWritten"])
@@ -108,6 +128,11 @@ def before_parking(cut):
         query=query[:-3]+(' drill:d1AnalyticsAdaptiveGroups(limit:100,filter:{'
                          'datetime_geq:"2026-12-14T07:00:00Z",datetime_leq:"2026-12-14T07:59:59Z"})'
                          '{dimensions{databaseId} sum{rowsWritten}}}}}')
+    if 9<=now.hour<20:
+        day=end.replace(hour=0)
+        query=query[:-3]+(' week:d1AnalyticsAdaptiveGroups(limit:169,orderBy:[datetimeHour_ASC],filter:{'
+                         'datetime_geq:"'+stamp(day-timedelta(days=7))+'",datetime_leq:"'
+                         +stamp(day-timedelta(seconds=1))+'"}) {dimensions {datetimeHour} sum {rowsWritten}}}}}')
     request=urllib.request.Request("https://api.cloudflare.com/client/v4/graphql",
         data=json.dumps({"query":query}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
     with urllib.request.urlopen(request,timeout=30) as response:report=json.load(response)
@@ -116,7 +141,7 @@ def before_parking(cut):
     rows=account_report["d1AnalyticsAdaptiveGroups"]
     hours=forecast_hours(rows,expected,account_report.get("drill"))
     usage=account_usage(account,token)
-    export_budget(usage,hours,now)
+    export_budget(usage,hours,now,account_report.get("week"))
     b=BINDINGS["baseline"]
     db=D1Rest(account,os.environ["CF_D1_API_TOKEN"],b["id"],readonly=True,expected_name=b["name"],allowed_ids={b["id"]})
     window=before_seal(db._req("",None)["file_size"],usage)

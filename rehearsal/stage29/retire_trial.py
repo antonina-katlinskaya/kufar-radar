@@ -36,7 +36,7 @@ def installed(db):
         "SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name GLOB 'stage29_retired_*'")}
 
 
-def retire(clients, cfg, check_exclusive, save_evidence):
+def retire(clients, cfg, check_exclusive, save_evidence, *, baseline=None):
     """No reopening. Caller verifies anchor, routing, budget, lease and destination IDs.
     Evidence sink must confirm an independent readback of the exact evidence.
     """
@@ -48,7 +48,7 @@ def retire(clients, cfg, check_exclusive, save_evidence):
     def check():
         require(check_exclusive(cfg) is True, "Exclusive recovery unavailable")
         require(gate.state()[0]==expected, "Trial gate must remain closed")
-        require(not clients["ads"].query("SELECT ad_id FROM pending_proposals LIMIT 1"),
+        require(baseline is not None or not clients["ads"].query("SELECT ad_id FROM pending_proposals LIMIT 1"),
                 "Drain proposals before terminal retirement")
 
     check()
@@ -62,14 +62,13 @@ def retire(clients, cfg, check_exclusive, save_evidence):
         present = installed(db)
         require(not present or present==all_guards[role], "Conflicting retirement guards")
 
-    # Freeze ads first so a proposal cannot arrive between the drain check
-    # and retirement. A pending queue must abort this entire first batch.
+    # Freeze every role before settling any interrupted proposal.
     for role in ("ads","bridge","bir","shared"):
         db = clients[role]
         check()
         if not installed(db):
             statements = [(sql,[]) for sql in all_guards[role].values()]
-            if role=="ads":
+            if role=="ads" and baseline is None:
                 # UPDATE on a nonempty queue hits the new BEFORE UPDATE trigger.
                 require(len(statements)<100, "No room for atomic queue check")
                 statements.append(("UPDATE pending_proposals SET ad_id=ad_id",[]))
@@ -77,6 +76,13 @@ def retire(clients, cfg, check_exclusive, save_evidence):
         require(installed(db)==all_guards[role], "Retirement readback differs")
 
     check()
+    if baseline is not None:
+        from .frozen_queue import settle
+        def lease():
+            check()
+            return True
+        settle(dict(clients,baseline=baseline),cfg,lease)
+    require(not clients["ads"].query("SELECT ad_id FROM pending_proposals LIMIT 1"),"Unsettled proposals")
     state, owners = gate.state()
     ticks = shared.query("SELECT kind,slot,run_id FROM stage29_tick_runs WHERE state='running' ORDER BY kind,slot")
     ids = {o["run_id"] for o in owners}
@@ -124,6 +130,6 @@ def retire_from_anchor(account, token, analytics_token, anchor, digest, check_le
     check(base._req("",None)["file_size"],account_usage(account,analytics_token),0,0)
     require(verify(base,ORIGINAL)[0]["cut_id"]==cfg["cut_id"], "Baseline seal differs")
     clients = {role:db(role) for role in ROLES}
-    evidence = retire(clients,cfg,lambda c:check_lease(c,digest),save_evidence)
+    evidence = retire(clients,cfg,lambda c:check_lease(c,digest),save_evidence,baseline=base)
     require(parked() and check_lease(cfg,digest) is True, "Exclusion lost before recovery")
     return evidence

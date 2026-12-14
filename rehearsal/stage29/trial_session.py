@@ -14,7 +14,7 @@ TRANSITIONS={
     "sealed":{"backed_up"}, "backed_up":{"opening","closing"},
     "opening":{"trial","closing"}, "trial":{"closing","confirmed"},
     "closing":{"closed"}, "closed":{"retiring"}, "retiring":{"retired"},
-    "retired":{"replaying"}, "replaying":{"verified"}, "verified":{"restoring"},
+    "retired":{"replaying"}, "replaying":{"verified"}, "verified":{"releasing"}, "releasing":{"restoring"},
     "restoring":{"restored"}
 }
 
@@ -139,33 +139,14 @@ class Session:
         return bool(anchor and cfg["cut_id"]==self.cut and r["phase"]==phase and r["anchor"]==anchor)
 
     def _settle_remote(self,cfg,anchor,active):
-        import os, subprocess, tempfile
-        from pathlib import Path
         from .prepare_inactive_roles import BINDINGS
-        from .runtime_entry import remote_runtime
         require(cfg["bindings"]==BINDINGS and self.db.url.endswith("/database/"+BINDINGS["shared"]["id"])
                 and not self.db.uncertain_write,"Unverified shared client")
         lease=lambda:self.verify(cfg,anchor,"closing")
         if not writers.park(active,lease):return False
-        state,owners=self.gate.state()
-        with tempfile.TemporaryDirectory() as tmp:
-            path=Path(tmp)/"config.json"
-            path.write_text(json.dumps(cfg))
-            rt=remote_runtime(path)
-            require(rt.clients["shared"].url==self.db.url,"Recovery account mismatch")
-            def pending():
-                return rt.clients["ads"].query("SELECT ad_id FROM pending_proposals LIMIT 1")
-            if owners:return not pending() and lease() and writers.parked()
-            if pending():
-                require(state==dict(mode="overlay",epoch=cfg["epoch"],closed=0)
-                        and lease() and writers.parked(),"Cannot safely settle queue")
-                env=os.environ.copy()
-                env.pop("STAGE29_SCHEDULED_SLOT",None)
-                subprocess.run(["node",str(Path(__file__).with_name("settle_trial.mjs")),str(path)],
-                               env=env,check=True,timeout=180)
-            require(lease() and writers.parked() and self.gate.state()==(state,[]) and not pending(),
-                    "Settlement incomplete")
-        return True
+        # Only settle after every delta has been physically fenced, even
+        # when the last owner exited after the coordinator closed admission.
+        return lease() and writers.parked()
 
     def close_trial(self,cfg,anchor,active):
         require(cfg["cut_id"]==self.cut,"Wrong trial")
@@ -268,7 +249,7 @@ class Session:
         from .retire_trial import guards,installed,ROLES
         from rehearsal.stage28.d1_overlay_transport import D1Rest
         receipt=self.read()
-        require(receipt["phase"] in ("verified","restoring"),"Unverified replay")
+        require(receipt["phase"] in ("verified","releasing","restoring"),"Unverified replay")
         manifest,_=load_anchor_manifest(anchor,receipt["anchor"])
         require(cfg==manifest["config"] and cfg["bindings"]==BINDINGS and self.cut==cfg["cut_id"],
                 "Restoration target changed")
@@ -284,22 +265,37 @@ class Session:
             return (mode=="legacy" and self.verify(cfg,receipt["anchor"],"restoring") and
                     self.gate.state()==(dict(mode="overlay",epoch=cfg["epoch"],closed=1),[])
                     and legacy_ready(mode,cfg,self.snapshot()) is True)
-        if receipt["phase"]=="verified":
+        if receipt["phase"] in ("verified","releasing"):
             require(writers.parked(),"Missing external exclusion")
-            if isinstance(self.db,D1Rest):
+            if receipt["phase"]=="verified":
                 from .anchor_control import set_route
                 set_route(self,cfg,receipt["anchor"],False)
             for role in ROLES:
                 require(installed(clients[role])==guards(clients[role],role),"Missing physical fence")
-            meta,_=schema_metadata(base)
-            data=rb.plan(clients,cfg,meta,access=access,max_rows=MAX_TRIAL_ROWS,max_bytes=MAX_TRIAL_BYTES)
-            require(digest({"config":cfg,"delta":data})==receipt["plan"],"Plan changed before release")
+            if receipt["phase"]=="verified":
+                self.move("verified","releasing")
             def before(_):
                 check(base._req("",None)["file_size"],usage,0,0)
-                require(self.holds("verified") and writers.parked() and
+                require(self.verify(cfg,receipt["anchor"],"releasing") and writers.parked() and
                         legacy_ready("legacy",cfg,self.snapshot()) is True,"Legacy route unavailable")
-            rb.unseal_local(clients,cfg,meta,data,access=access,before_batch=before)
-            self.move("verified","restoring")
+            before(None)
+            meta,_=schema_metadata(base)
+            if base.query("SELECT name FROM sqlite_schema WHERE name GLOB 'stage29_*'"):
+                data=rb.plan(clients,cfg,meta,access=access,max_rows=MAX_TRIAL_ROWS,max_bytes=MAX_TRIAL_BYTES)
+                require(digest({"config":cfg,"delta":data})==receipt["plan"],"Plan changed before release")
+                rb.unseal_local(clients,cfg,meta,data,access=access,before_batch=before)
+            else:
+                # D1 committed the unseal before the coordinator could advance.
+                from .runtime_entry import SCHEMA_SQL,ORIGINAL
+                schema=[r for r in base.query(SCHEMA_SQL) if r["tbl_name"] in ORIGINAL]
+                require(digest({"schema":schema,"sequences":manifest["initial_sequences"]})==
+                        cfg["schema_digest"],"Released schema changed")
+                rb.closed(clients,cfg)
+                data=rb._delta_plan(clients,meta,MAX_TRIAL_ROWS,MAX_TRIAL_BYTES)
+                require(digest({"config":cfg,"delta":data})==receipt["plan"],"Released plan changed")
+                rb._verify_rows(clients,meta,data)
+                before(None)
+            self.move("releasing","restoring")
         require(safe("legacy") and not base.query("SELECT name FROM sqlite_schema WHERE name GLOB 'stage29_*'"),
                 "Legacy route cannot reopen")
         writers.resume(self.snapshot(),"legacy",safe)

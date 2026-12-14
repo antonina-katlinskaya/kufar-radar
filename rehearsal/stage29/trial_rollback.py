@@ -72,6 +72,9 @@ def plan(clients,cfg,meta,*,access=local_only,max_rows=MAX_ROWS,max_bytes=MAX_PL
     closed(clients,cfg)
     base=clients["baseline"]
     require(verify(base,ORIGINAL)[0]["cut_id"]==cfg["cut_id"],"Wrong baseline")
+    return _delta_plan(clients,meta,max_rows,max_bytes)
+
+def _delta_plan(clients,meta,max_rows,max_bytes):
     # Additional physical queue/version state remains in original deltas.
     # The legacy collectors use the original 17 tables. Do not discard extras.
     tables={};total=0;total_bytes=0
@@ -143,6 +146,10 @@ def reconcile(clients,cfg,meta,planned,*,stop_after=None,access=local_only,befor
 def verify_reconciled(clients,cfg,meta,planned):
     closed(clients,cfg);base=clients["baseline"]
     require(verify(base,ORIGINAL)[0]["cut_id"]==cfg["cut_id"],"Wrong baseline")
+    _verify_rows(clients,meta,planned)
+
+def _verify_rows(clients,meta,planned):
+    base=clients["baseline"]
     for t in sorted(ORIGINAL):
         m=meta[t];p=planned[t]
         current=get_many(base,t,m,[key(m,r) for r in p["rows"]+p["deleted"]])
