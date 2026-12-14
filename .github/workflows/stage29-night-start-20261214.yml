@@ -1,0 +1,48 @@
+name: Stage 29 authorized one-time night start
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage29-night-start-20261214.yml']
+permissions:
+  actions: write
+  contents: read
+concurrency:
+  group: stage29-night-start-20261214
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify exact successful admission and dispatch one explicit night trial
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python - <<'PY'
+          import os,json,subprocess
+          from datetime import datetime,timezone
+          repo="antonina-katlinskaya/kufar-radar"
+          assert os.environ["GITHUB_REPOSITORY"]==repo
+          now=datetime.now(timezone.utc)
+          assert now.date().isoformat()=="2026-12-14" and 20*60<=now.hour*60+now.minute<21*60+10
+          def api(path):
+              return json.loads(subprocess.check_output(["gh","api","repos/"+repo+"/"+path],text=True))
+          head=api("git/ref/heads/main")["object"]["sha"]
+          assert head==os.environ["GITHUB_SHA"],"Main changed"
+          commit=api("commits/"+head)
+          approved="1c15ed67462385cabce88ee84739e92fbfaa8c22"
+          assert [p["sha"] for p in commit["parents"]]==[approved],"Unexpected additional changes"
+          assert [f["filename"] for f in commit["files"]]==[".github/workflows/stage29-night-start-20261214.yml"],"Unexpected changes"
+          for rid in (49388681475,49388681418):
+              r=api("actions/runs/"+str(rid))
+              assert r["head_sha"]==approved and r["status"]=="completed" and r["conclusion"]=="success"
+          # This launcher may only be used once, on the exact dated commit.
+          runs=api("actions/workflows/stage29-night-start-20261214.yml/runs?per_page=100")
+          assert runs["total_count"]==1 and runs["workflow_runs"][0]["id"]==int(os.environ["GITHUB_RUN_ID"])
+          existing=api("actions/workflows/stage29-controlled.yml/runs?event=workflow_dispatch&per_page=100")
+          assert not any(r["created_at"]>="2026-12-14T20:45:49Z" for r in existing["workflow_runs"]),"A trial already dispatched"
+          subprocess.check_call(["gh","workflow","run","stage29-controlled.yml","-R",repo,"--ref","main","-f","operation=night-trial"])
+          print("ONE_TIME_NIGHT_TRIAL_REQUESTED",flush=True)
+          PY
