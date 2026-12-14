@@ -1,0 +1,28 @@
+name: Reconcile October Bir schedule
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage29-clear-stale.yml']
+permissions:
+  actions: write
+jobs:
+  reconcile:
+    if: github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url="repos/$GITHUB_REPOSITORY/actions/runs/37655538588"
+          gh api "$url/jobs" | jq -e '.total_count==0 and (.jobs|length)==0'
+          gh api "$url" | jq -e '.id==37655538588 and .event=="schedule" and .head_branch=="main" and .path==".github/workflows/bir-history.yml" and .created_at=="2026-10-07T16:57:32Z" and .status=="queued" and .run_attempt==1 and .conclusion==null'
+          gh api --method POST "$url/cancel"
+          for i in {1..10}; do
+            sleep 5
+            state=$(gh api "$url" --jq '[.status,.conclusion]|join(" ")')
+            echo "$state"
+            if [ "$state" = "completed cancelled" ]; then exit 0; fi
+          done
+          exit 1
