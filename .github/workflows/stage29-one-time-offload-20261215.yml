@@ -1,0 +1,113 @@
+name: Stage 29 one-time authorized inactive payload offload
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage29-one-time-offload-20261215.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: bir-stage29-cutover
+  cancel-in-progress: false
+jobs:
+  offload:
+    if: github.repository == 'antonina-katlinskaya/kufar-radar' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && vars.STAGE29_RUNTIME_ENABLED != '1'
+    concurrency:
+      group: bir-cold-payload-offload
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt cryptography pysqlite3==0.6.0
+      - name: Verify recent independent backup and single execution
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json,os,subprocess
+          from datetime import datetime,timezone,timedelta
+          repo=os.environ["GITHUB_REPOSITORY"]
+          runs=json.loads(subprocess.check_output(["gh","run","list","-R",repo,"-w","bir-backup-readback-audit.yml","-s","success","-L","1","--json","updatedAt,conclusion"],text=True))
+          assert runs and runs[0]["conclusion"]=="success"
+          assert datetime.now(timezone.utc)-datetime.fromisoformat(runs[0]["updatedAt"].replace("Z","+00:00"))<timedelta(days=2),"Recent backup required"
+          r=json.loads(subprocess.check_output(["gh","api","repos/"+repo+"/actions/workflows/stage29-one-time-offload-20261215.yml/runs?per_page=100"],text=True))
+          assert r["total_count"]==1 and r["workflow_runs"][0]["id"]==int(os.environ["GITHUB_RUN_ID"]),"One-time run only"
+          print("BACKUP_AND_SINGLE_RUN_VERIFIED",flush=True)
+          PY
+      - name: Offload bounded inactive cards only to existing archive, verify every changed card
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
+          STAGE29_VARIABLES_TOKEN: ${{ secrets.STAGE29_VARIABLES_TOKEN }}
+          OFFLOAD_LIMIT: '200'
+        run: |
+          python -u - <<'PY'
+          import os,importlib.util,json,io,contextlib
+          from datetime import datetime,timezone
+          from rehearsal.stage29.daily_checkpoint import account_usage
+          from rehearsal.stage29 import writer_control as wc,anchor_control as routes
+          from rehearsal.stage29.prepare_inactive_roles import BINDINGS
+          from radar.archive_shards import FIRST_ID
+          spec=importlib.util.spec_from_file_location("offload",".github/scripts/bir_cold_offload.py")
+          m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+          assert m.MAIN==BINDINGS["baseline"]["id"]
+          assert FIRST_ID=="fdb1168b-6b59-4c78-8986-8b1b68c36929"
+          assert os.environ["GITHUB_REPOSITORY"]==wc.REPO
+          def guard():
+              assert routes.legacy_inventory()==os.environ["GITHUB_SHA"],"Main changed"
+              assert routes.route_values().get("STAGE29_RUNTIME_ENABLED","0")=="0" and not routes.route_values().get("STAGE29_RUNTIME_CONFIG"),"Runtime route active"
+              assert all(wc.schedules(k)==v and wc.public(k) for k,v in wc.OLD.items()),"Legacy route drift"
+              assert all(not wc.schedules(k) and not wc.public(k) for k in set(wc.NEW)|{wc.CHILD}),"Native route active"
+              assert not m.rows(m.MAIN,"SELECT name FROM sqlite_schema WHERE name GLOB 'stage29_*'"),"Source sealed"
+              shared=BINDINGS["shared"]["id"]
+              assert m.rows(shared,"SELECT mode,epoch,closed FROM cutover_control")==[dict(mode="legacy",epoch=0,closed=1)]
+              assert not m.rows(shared,"SELECT run_id FROM cutover_owners LIMIT 1")
+              assert not m.rows(shared,"SELECT name FROM sqlite_schema WHERE name='stage29_session'")
+          def usage():
+              return account_usage(os.environ["CF_ACCOUNT_ID"],os.environ["CF_D1_ANALYTICS_TOKEN"])
+          def existing_archive(list_page,create,describe,initialize,batch_bytes):
+              a=describe(FIRST_ID)
+              assert a["name"]=="bir-raw-history-01" and a["uuid"]==FIRST_ID
+              assert a["file_size"]+max(2000000,4*batch_bytes)<440000000
+              assert m.rows(FIRST_ID,"SELECT name FROM sqlite_schema WHERE type='table' AND name='raw_payloads'")==[dict(name="raw_payloads")]
+              return a["name"],FIRST_ID,False
+          m.provision=existing_archive
+          projection=m.projection
+          def no_nested(value):
+              assert "_radar_return_sha256" not in json.loads(value),"Nested recovery pointer"
+              return projection(value)
+          m.projection=no_nested
+          guard()
+          start=m.api("/"+m.MAIN)["file_size"]
+          initial=usage();total=0;logical=0
+          assert initial["read"]+30000+500000+100000<5000000 and initial["write"]+7000+20000<100000,"Quota reserve"
+          for attempt in range(6):
+              guard()
+              current=usage()
+              assert current["date"]==initial["date"],"Quota day changed"
+              assert current["read"]+10000+600000<5000000 and current["write"]+1800+20000<100000,"Quota reserve"
+              output=io.StringIO()
+              with contextlib.redirect_stdout(output):
+                  m.main()
+              print(output.getvalue(),end="",flush=True)
+              report=json.loads(output.getvalue().strip().splitlines()[-1])
+              assert report["verified"] and report["deleted_rows"]==0
+              total+=report["offloaded"];logical+=report.get("source_bytes_saved",0)
+              size=m.api("/"+m.MAIN)["file_size"]
+              print("ONE_TIME_PROGRESS",json.dumps(dict(cards=total,logical_bytes=logical,physical_bytes_freed=start-size,current_bytes=size)),flush=True)
+              if start-size>=1000000:break
+              if report["offloaded"]==0:break
+              if logical>=2000000:break
+          guard()
+          end=m.api("/"+m.MAIN)["file_size"]
+          print("ONE_TIME_OFFLOAD_COMPLETE",json.dumps(dict(cards=total,logical_bytes=logical,physical_bytes_freed=start-end,before=start,after=end,goal_reached=start-end>=1000000,deleted_rows=0,regular_offload_reenabled=False)),flush=True)
+          PY
