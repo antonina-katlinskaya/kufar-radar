@@ -8,9 +8,22 @@ const chunks=(a,n=75)=>Array.from({length:Math.ceil(a.length/n)},(_,i)=>a.slice(
 const unique=a=>[...new Set(a)];
 const tomb=t=>'overlay_deleted_'+t;
 const S=(sql,params=[])=>({sql,params});
+export function classifyD1(e){
+ const m=[e?.message??e,e?.cause?.message,e?.cause?.cause?.message].join(' ').toLowerCase();
+ for(const k of ['read','write']){
+  if(m.includes("your account has exceeded d1's free tier daily row "+k+" limit"))return 'daily_'+k+'_quota';
+ }
+ if(m.includes('check constraint failed'))return m.includes('stage29_window')||
+   ['confirmed','n between','b between'].every(k=>m.includes(k))?'trial_meter_constraint':'sqlite_constraint';
+ if(m.includes('cutover scope already active'))return 'cutover_scope';
+ if(m.includes('retired trial'))return 'retired_trial';
+ if(m.includes('missing trial meter'))return 'missing_trial_meter';
+ return 'unknown';
+}
 export class NativeBudget{
  constructor(limit=50){this.limit=limit;this.calls=0;this.reads=0;this.writes=0;this.uncertainWrite=false;}
  async batch(db,items){
+  if(this.failure)throw Error('D1 halted: '+this.failure);
   if(!items.length)return [];
   if(this.calls>=this.limit)throw Error('D1 per-invocation budget exhausted');
   if(items.some(x=>x.params.length>100||x.sql.length>100000))throw Error('D1 statement bound');
@@ -19,8 +32,15 @@ export class NativeBudget{
   const mutating=items.some(x=>!/^SELECT\b/i.test(x.sql));
   try{
    result=await db.batch(items.map(x=>db.prepare(x.sql).bind(...x.params)));
-   if(result.length!==items.length||result.some(x=>x.success===false))throw Error('D1 batch rejected');
-  }catch(e){if(mutating)this.uncertainWrite=true;throw e;}
+   if(result.length!==items.length)throw Error('D1 batch rejected');
+   const failed=result.find(x=>x.success===false);
+   if(failed)throw Error(failed.error||'D1 batch rejected');
+  }catch(e){
+   if(mutating)this.uncertainWrite=true;
+   this.failure=classifyD1(e);
+   console.error('STAGE29_D1',this.failure,{mutating});
+   throw Error('D1 halted: '+this.failure);
+  }
   for(const x of result){this.reads+=x.meta?.rows_read||0;this.writes+=x.meta?.rows_written||0;}
   return result.map(x=>x.results||[]);
  }

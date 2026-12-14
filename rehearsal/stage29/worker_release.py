@@ -128,7 +128,7 @@ def release_inactive():
             for n,raw in current.items():
                 if raw==modules[n]:continue
                 sha=hashlib.sha1(f"blob {len(raw)}\0".encode()+raw).hexdigest()
-                check(n==SCHEDULE and sha==PRIOR,"Unrecognized active module "+n+" "+sha)
+                check((n==SCHEDULE and sha==PRIOR) or (n=="stage29/native_overlay.mjs" and sha=="8613f80766b6a389598129cf544dd0048c47be5b"),"Unrecognized active module "+n+" "+sha)
             prior[name]=current
         for kind in KINDS:
             name,items=settings(c,kind,False)
@@ -150,5 +150,8 @@ def release_inactive():
 
 if __name__=="__main__":
     check(os.environ.get("GITHUB_REPOSITORY")=="antonina-katlinskaya/kufar-radar" and
-          os.environ.get("GITHUB_REF")=="refs/heads/rehearsal/stage29-readiness","Wrong staging branch")
+          (os.environ.get("GITHUB_REF")=="refs/heads/rehearsal/stage29-readiness" or
+           (os.environ.get("GITHUB_REF")=="refs/heads/main" and os.getenv("GITHUB_EVENT_NAME")=="push" and
+            os.getenv("GITHUB_WORKFLOW_REF")=="antonina-katlinskaya/kufar-radar/.github/workflows/stage29-parked-diagnostics.yml@refs/heads/main")),
+          "Wrong staging branch")
     release_inactive()
