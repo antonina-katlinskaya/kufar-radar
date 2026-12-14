@@ -10,6 +10,8 @@ export async function packRaw(raw) {
   let binary='';for(let i=0;i<zipped.length;i++)binary+=String.fromCharCode(zipped[i]);
   const envelope={_radar_raw_v:1,_radar_raw_gzip:btoa(binary),_radar_raw_sha256:digest};
   if(Object.hasOwn(obj,'category'))envelope.category=obj.category;
+  // Keep the fields consumed directly by the SQL employee view.
+  for(const k of ['account_id','account_parameters'])if(Object.hasOwn(obj,k))envelope[k]=obj[k];
   if(Object.hasOwn(obj,'ad_parameters'))envelope.ad_parameters=(obj.ad_parameters||[]).filter(x=>x&&['category','year_built'].includes(x.p));
   const result=JSON.stringify(envelope);
   return new TextEncoder().encode(result).length<bytes.length?result:raw;
