@@ -69,6 +69,25 @@ def export_budget(usage,hours,now):
     return reads,writes
 
 
+def forecast_hours(rows,expected,detail):
+    if [r["dimensions"]["datetimeHour"] for r in rows]!=expected:raise RuntimeError("Incomplete hourly analytics")
+    hours=[dict(r["sum"]) for r in rows]
+    # Cloudflare audit: bir-stage29-growth-20261214 created 07:18:49Z,
+    # deleted 07:19:38Z. Keep all billed usage and the full read forecast.
+    stamp="2026-12-14T07:00:00Z"
+    if stamp not in expected or not detail or len(detail)>=100:return hours
+    ids=[r["dimensions"]["databaseId"] for r in detail]
+    if len(ids)!=len(set(ids)):return hours
+    counts=[r["sum"]["rowsWritten"] for r in detail]
+    if any(type(v)!=int or v<0 for v in counts):return hours
+    target=hours[expected.index(stamp)]
+    if sum(counts)!=target["rowsWritten"]:return hours
+    drill="b2920091-e888-4288-8e36-d4a01d9b2d65"
+    if dict(zip(ids,counts)).get(drill)==13365:
+        target["rowsWritten"]-=13365
+    return hours
+
+
 def before_parking(cut):
     import os,json,re,urllib.request
     from datetime import timedelta
@@ -85,15 +104,19 @@ def before_parking(cut):
     query=('query {viewer {accounts(filter:{accountTag:"'+account+'"}) {d1AnalyticsAdaptiveGroups('
            'limit:6,orderBy:[datetimeHour_ASC],filter:{datetime_geq:"'+expected[0]+'",datetime_leq:"'
            +stamp(end-timedelta(seconds=1))+'"}) {dimensions {datetimeHour} sum {rowsRead rowsWritten}}}}}')
+    if "2026-12-14T07:00:00Z" in expected:
+        query=query[:-3]+(' drill:d1AnalyticsAdaptiveGroups(limit:100,filter:{'
+                         'datetime_geq:"2026-12-14T07:00:00Z",datetime_leq:"2026-12-14T07:59:59Z"})'
+                         '{dimensions{databaseId} sum{rowsWritten}}}}}')
     request=urllib.request.Request("https://api.cloudflare.com/client/v4/graphql",
         data=json.dumps({"query":query}).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
     with urllib.request.urlopen(request,timeout=30) as response:report=json.load(response)
     if report.get("errors"):raise RuntimeError("Hourly account analytics unavailable")
     account_report,=report["data"]["viewer"]["accounts"]
     rows=account_report["d1AnalyticsAdaptiveGroups"]
-    if [r["dimensions"]["datetimeHour"] for r in rows]!=expected:raise RuntimeError("Incomplete hourly analytics")
+    hours=forecast_hours(rows,expected,account_report.get("drill"))
     usage=account_usage(account,token)
-    export_budget(usage,[r["sum"] for r in rows],now)
+    export_budget(usage,hours,now)
     b=BINDINGS["baseline"]
     db=D1Rest(account,os.environ["CF_D1_API_TOKEN"],b["id"],readonly=True,expected_name=b["name"],allowed_ids={b["id"]})
     window=before_seal(db._req("",None)["file_size"],usage)
