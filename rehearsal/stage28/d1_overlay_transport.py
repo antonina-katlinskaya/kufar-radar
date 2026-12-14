@@ -13,24 +13,50 @@ class D1Rest:
         self.url=f"https://api.cloudflare.com/client/v4/accounts/{account}/d1/database/{db_id}"
         self.headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"}
         self.readonly=readonly;self.metrics=collections.Counter();self.uncertain_write=False
-        self.write_ceiling=None;self.quota_exhausted=False
+        self.write_ceiling=None;self.quota_exhausted=False;self.halted_reason=None
         info=self._req("",None)
         if info["uuid"]!=db_id or info["name"]!=expected_name:raise ValueError("Unexpected physical database")
     def _failure(self,http,errors):
         codes=[x["code"] for x in errors if isinstance(x,dict) and type(x.get("code")) is int]
-        if 7500 in codes:self.quota_exhausted=True
+        # 7500 is a generic D1 error, NOT a quota signal by itself.
+        # Recognize only fixed diagnostic signatures; never log raw SQL,
+        # source rows, credentials, or the untrusted response message.
+        messages=[str(x.get("message","")).lower() for x in errors if isinstance(x,dict)]
+        categories=set()
+        for m in messages:
+            for direction in ("read","write"):
+                if f"your account has exceeded d1's free tier daily row {direction} limit" in m:
+                    categories.add("daily_"+direction+"_quota")
+            if "check constraint failed" in m:
+                categories.add("trial_meter_constraint" if (
+                    "stage29_window" in m or
+                    all(k in m for k in ("confirmed", "n between", "b between"))
+                ) else "sqlite_constraint")
+            if "cutover scope already active" in m:categories.add("cutover_scope")
+            if "retired trial" in m:categories.add("retired_trial")
+            if "missing trial meter" in m:categories.add("missing_trial_meter")
+        quota=bool(categories & {"daily_read_quota","daily_write_quota"})
+        if quota:self.quota_exhausted=True
+        # Preserve the original fail-closed behavior for every generic D1
+        # failure: classification must never authorize another mutation.
+        category=",".join(sorted(categories)) or "unclassified"
+        if 7500 in codes or quota:self.halted_reason=category
         path=os.getenv("BIR_FAILURE_REASON_PATH")
         if path:
-            # Preserve quota evidence even if the following release attempt fails.
             target=Path(path)
             previous={}
             try:previous=json.loads(target.read_text())
             except (OSError,ValueError):pass
-            if 7500 not in previous.get("codes",[]):
-                target.write_text(json.dumps({"http":http,"codes":codes}))
-        return RuntimeError(f"D1 HTTP {http}; error codes {codes}")
+            # The older notifier and shell use codes=[7500] exclusively as
+            # the confirmed quota sentinel. Preserve actual numeric codes
+            # separately and keep the first failure unless quota is proven.
+            if not previous or (quota and 7500 not in previous.get("codes",[])):
+                compat=sorted(set([c for c in codes if c!=7500]+([7500] if quota else [])))
+                target.write_text(json.dumps({"http":http,"codes":compat,"api_codes":codes,"category":category}))
+        return RuntimeError(f"D1 HTTP {http}; error codes {codes}; category {category}")
     def _req(self,suffix,body):
         if self.quota_exhausted:raise RuntimeError("D1 daily free quota exhausted; resets at 00:00 UTC")
+        if self.halted_reason is not None:raise RuntimeError("D1 connection halted after "+self.halted_reason)
         raw=None if body is None else json.dumps(body,ensure_ascii=False).encode()
         if raw is not None and len(raw)>20_000_000:raise ValueError("Request too large")
         try:
