@@ -7,6 +7,7 @@ with a separate verified rollback coordinator, independent backup and fence.
 from datetime import datetime,timezone
 LIMIT=500_000_000
 MIN_REMAINING=7_000_000
+ROW_OVERHEAD=4_096
 MAX_TRIAL_ROWS=500
 MAX_TRIAL_BYTES=1_500_000
 READ_RESERVE=500_000
@@ -21,7 +22,7 @@ def check(size,usage,rows=MAX_TRIAL_ROWS,nbytes=MAX_TRIAL_BYTES,*,day=None):
     # Allow for payload/index/page allocation beyond serialized bytes.
     # Observed 4.29 MB local growth for 10.56 MB historical delta is not a
     # Cloudflare guarantee. This estimate deliberately over-reserves.
-    estimated=3*nbytes+8192*rows+1_000_000
+    estimated=3*nbytes+ROW_OVERHEAD*rows+1_000_000
     if LIMIT-size-estimated<MIN_REMAINING:raise RuntimeError("Insufficient conservative return-capacity reserve")
     if usage["read"]+ROLLBACK_READ_ALLOWANCE+READ_RESERVE>5_000_000:raise RuntimeError("Insufficient rollback read quota reserve")
     if usage["write"]+ROLLBACK_WRITE_ALLOWANCE+WRITE_RESERVE>100_000:raise RuntimeError("Insufficient rollback write quota reserve")
@@ -43,7 +44,7 @@ def trial_window(size,usage,*,day=None):
     # Preserve the row ceiling for broad profile changes. Round down in
     # 50 kB increments so that small file growth does not consume the floor.
     check(size,usage,0,0,day=day)
-    available=LIMIT-size-MIN_REMAINING-1_000_000-8192*MAX_TRIAL_ROWS
+    available=LIMIT-size-MIN_REMAINING-1_000_000-ROW_OVERHEAD*MAX_TRIAL_ROWS
     nbytes=min(MAX_TRIAL_BYTES,(available//150_000)*50_000)
     if nbytes<50_000:raise RuntimeError("No full-row trial window")
     return check(size,usage,MAX_TRIAL_ROWS,nbytes,day=day)

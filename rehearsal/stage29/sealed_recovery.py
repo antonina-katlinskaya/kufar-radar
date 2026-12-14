@@ -112,7 +112,7 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
         nonlocal usage, rows, nbytes
         usage = account_usage(account, analytics_token)
         current_size = base._req("", None)["file_size"]
-        if current_size + 3*nbytes + 8192*rows + 1_000_000 > cap.LIMIT-cap.MIN_REMAINING:
+        if current_size + 3*nbytes + cap.ROW_OVERHEAD*rows + 1_000_000 > cap.LIMIT-cap.MIN_REMAINING:
             rows, nbytes = remaining(rb, base, meta, data)
         guard()
         rb.closed(clients, cfg)
