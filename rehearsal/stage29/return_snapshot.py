@@ -11,7 +11,9 @@ from rehearsal.stage27.envelope import sha
 def save(data,plan):
     repo="antonina-katlinskaya/kufar-radar"
     check(os.environ["GITHUB_REPOSITORY"]==repo and os.environ["GITHUB_REF"]=="refs/heads/main","Wrong repository")
-    tag="bir-return-data-"+plan
+    import uuid
+    # A retry never overwrites a draft or a published independent copy.
+    tag="bir-return-data-"+plan+"-"+uuid.uuid4().hex[:12]
     recipients=json.loads(Path("rehearsal/stage27/recipients.json").read_bytes())["recipients"]
     def gh(*args):
         subprocess.run(["gh","release",*args,"-R",repo],check=True,stdout=subprocess.DEVNULL)

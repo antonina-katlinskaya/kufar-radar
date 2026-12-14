@@ -245,7 +245,7 @@ class Session:
         return result
 
     def restore(self,clients,cfg,anchor,usage,legacy_ready):
-        from . import trial_rollback as rb
+        from . import trial_rollback as rb, return_store
         from .trial_capacity import check,MAX_TRIAL_BYTES,MAX_TRIAL_ROWS
         from .runtime_entry import digest,schema_metadata
         from .sparse_checkpoint import load_anchor_manifest
@@ -287,6 +287,7 @@ class Session:
             if base.query("SELECT name FROM sqlite_schema WHERE name GLOB 'stage29_*'"):
                 data=rb.plan(clients,cfg,meta,access=access,max_rows=MAX_TRIAL_ROWS,max_bytes=MAX_TRIAL_BYTES)
                 require(digest({"config":cfg,"delta":data})==receipt["plan"],"Plan changed before release")
+                data=return_store.verify_before_release(cfg,data,lambda:before(None))
                 rb.unseal_local(clients,cfg,meta,data,access=access,before_batch=before)
             else:
                 # D1 committed the unseal before the coordinator could advance.
@@ -297,6 +298,7 @@ class Session:
                 rb.closed(clients,cfg)
                 data=rb._delta_plan(clients,meta,MAX_TRIAL_ROWS,MAX_TRIAL_BYTES)
                 require(digest({"config":cfg,"delta":data})==receipt["plan"],"Released plan changed")
+                data=return_store.verify_before_release(cfg,data,lambda:before(None))
                 rb._verify_rows(clients,meta,data)
                 before(None)
             self.move("releasing","restoring")

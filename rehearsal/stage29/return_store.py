@@ -63,3 +63,48 @@ def persist(db,data,guard,*,verify_only=False):
               "Logical ad changed")
     guard()
     return projected,items
+
+def enabled(cfg):
+    # An older admitted session must always use its original byte-exact plan.
+    return cfg["cut_id"].split("-",3)[2]=="payload"
+
+def physical(cfg,data):
+    return split(data)[0] if enabled(cfg) else data
+
+def verify_before_release(cfg,data,guard):
+    if not enabled(cfg):return data
+    import os
+    from rehearsal.stage28.d1_overlay_transport import D1Rest
+    db=D1Rest(os.environ["CF_ACCOUNT_ID"],os.environ["CF_D1_API_TOKEN"],DEST,readonly=True,
+              expected_name="bir-stage29-ads-recovery",allowed_ids={DEST})
+    result,_=persist(db,data,guard,verify_only=True)
+    return result
+
+def recover_offline(blob,expected_sha,private_key,expected_plan):
+    """Rebuild logical rows without D1. Caller pins both hashes independently."""
+    import gzip
+    from rehearsal.stage27.envelope import sha as file_sha,recover
+    from .runtime_entry import digest
+    from .ads_recovery import EVENTS,fingerprint
+    check(file_sha(blob)==expected_sha,"Wrong return asset")
+    meta,packed=recover(blob,private_key)
+    check(meta.get("kind")=="return-data" and meta.get("plan")==expected_plan,"Wrong recovery cut")
+    raw=gzip.decompress(packed)
+    check(file_sha(raw)==meta["file_sha256"],"Wrong plaintext digest")
+    packet=json.loads(raw)
+    restored=packet["projected"]
+    items=packet["payloads"]
+    used=set()
+    for row in restored[ADS]["rows"]:
+        ref=json.loads(row["raw_json"])
+        if KEY in ref:
+            row["raw_json"]=resolve(ref,items.get)
+            used.add(ref[KEY])
+    check(used==set(items),"Payload inventory mismatch")
+    if "config" in packet:
+        plan=digest(dict(config=packet["config"],delta=restored))
+    else:
+        plan=fingerprint({ADS:restored[ADS]["rows"],EVENTS:restored[EVENTS]["rows"],
+                          "seq":restored[EVENTS]["seq"]})[0]
+    check(plan==expected_plan,"Restored plan differs")
+    return restored

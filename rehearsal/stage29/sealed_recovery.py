@@ -45,7 +45,7 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
     First call returns only a plan digest. Pin it externally across retries.
     """
     import json
-    from . import trial_rollback as rb
+    from . import trial_rollback as rb, return_store
     from .runtime_entry import validate_config, SCHEMA_SQL, ORIGINAL, schema_metadata, digest
     from .prepare_inactive_roles import BINDINGS
     from .daily_checkpoint import account_usage
@@ -98,7 +98,7 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
     nbytes = sum(len(json.dumps(v, ensure_ascii=False).encode()) for v in data.values())
     result = dict(plan_digest=fingerprint, rows=rows, serialized_bytes=nbytes,
                   source_still_sealed=True, gate_opened=False)
-    rows, nbytes = remaining(rb, base, meta, data)
+    rows, nbytes = remaining(rb, base, meta, return_store.physical(cfg,data))
     guard()
     if expected_plan is None:
         return dict(result, applied=False)
@@ -115,6 +115,14 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
     usage = account_usage(account, analytics_token)
     data = recovery_journal.stage(journal, cfg, data, expected_plan, journal_guard)
     result["journal_verified"] = True
+    if return_store.enabled(cfg):
+        from .return_snapshot import save
+        journal.write_ceiling = 256 + cap.MAX_TRIAL_ROWS
+        data,items = return_store.persist(journal,data,journal_guard)
+        save(dict(config=cfg,projected=data,payloads=items),fingerprint)
+        usage=account_usage(account,analytics_token)
+        journal_guard()
+        result["return_payloads"] = len(items)
     writer = D1Rest(account, token, BINDINGS["baseline"]["id"], readonly=False,
                     expected_name=BINDINGS["baseline"]["name"],
                     allowed_ids={BINDINGS["baseline"]["id"]})

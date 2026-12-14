@@ -35,7 +35,7 @@ def preflight(clients,owner):
     from .trial_capacity import trial_window
     require_live_ads_capacity(trial_window(size+32768,daily)["trial_serialized_bytes_limit"],len(ORIGINAL))
     limit=before_seal(size,daily)["trial_serialized_bytes_limit"]
-    cut=f"trial-{limit}-{owner}"
+    cut=f"trial-{limit}-payload-{owner}"
     before_parking(cut)
     meta,_=schema_metadata(base)
     check_bir_batch(base,meta,limit)
