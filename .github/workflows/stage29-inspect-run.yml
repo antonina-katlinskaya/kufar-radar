@@ -1,0 +1,26 @@
+name: Verify October Bir execution state
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage29-inspect-run.yml']
+permissions:
+  actions: read
+  checks: read
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          run="$repo/actions/runs/37655538588"
+          gh api "$run" > "$RUNNER_TEMP/run.json"
+          jq -c '{status,updated_at,created_at,run_started_at,run_attempt,check_suite_id,head_sha,workflow_id}' "$RUNNER_TEMP/run.json"
+          suite=$(jq -er '.check_suite_id' "$RUNNER_TEMP/run.json")
+          gh api "$run/jobs?filter=all" --jq '{total_count,jobs:[.jobs[]|{id,status,conclusion}]}'
+          gh api "$repo/check-suites/$suite" --jq '{id,status,conclusion,head_sha,updated_at,latest_check_runs_count}'
+          gh api "$repo/check-suites/$suite/check-runs?filter=all" --jq '{total_count,checks:[.check_runs[]|{name,status,conclusion}]}'
