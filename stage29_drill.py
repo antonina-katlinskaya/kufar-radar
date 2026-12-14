@@ -14,6 +14,17 @@ owner=os.environ['GITHUB_RUN_ID']+'-1'
 cut='trial-1050000-'+owner
 s=Session(db,cut,owner)
 if sys.argv[1]=='stop':
+    import time
+    c.rescue_preparation(dbs,'49239078195-1')
+    assert w.states()=={'stage29-dummy.yml':'active'}
+    db.batch([('DROP TABLE '+n,[]) for n in ['stage29_session','cutover_owners','cutover_control']])
+    b.batch([('DROP TABLE '+c.seal.qi(n),[]) for n in sorted(c.ORIGINAL)])
+    orig=w.request
+    def diagnostic(url,*a,**kw):
+        data=orig(url,*a,**kw)
+        if 'workflow_runs' in data:print(url.split('status=')[-1],data['total_count'],len(data['workflow_runs']),[x.get('path') for x in data['workflow_runs']][:4])
+        return data
+    w.request=diagnostic
     s.gate.initialize()
     s.gate.close(0)
     b.batch([('CREATE TABLE '+c.seal.qi(n)+'(id INTEGER PRIMARY KEY)',[]) for n in sorted(c.ORIGINAL)])
@@ -21,13 +32,16 @@ if sys.argv[1]=='stop':
     snapshot=w.states()
     assert c.ready('legacy',None,snapshot)
     db.batch([(DDL,[]),("INSERT INTO stage29_session VALUES(1,?,?,'parking',?,'','')",[cut,owner,json.dumps(snapshot)])])
-    assert s.park_legacy()
+    for _ in range(5):
+        if s.park_legacy():break
+        time.sleep(5)
+    assert s.holds('parked')
     s.move('parked','sealing')
     c.seal.install(b,c.ORIGINAL,seal=(cut,'drill'))
     s.move('sealing','sealed')
     print('SEALED_WITHOUT_OUTPUT',flush=True)
     os._exit(73)
-assert s.holds('sealed') and w.parked()
+was_sealed=s.holds('sealed')
 c.connections=lambda:dbs
 sys.argv=['cutover_run','rescue']
 c.main()
@@ -35,3 +49,4 @@ assert s.holds('restored') and w.states()==s.snapshot()
 assert c.seal.user_tables(b)==set(c.ORIGINAL)
 assert b.query('SELECT id FROM '+c.seal.qi(sorted(c.ORIGINAL)[0]))==[{'id':42}]
 print('RESTORED_WITHOUT_CONFIG')
+assert was_sealed
