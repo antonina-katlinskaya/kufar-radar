@@ -18,10 +18,13 @@ def read_archived_payload(sha256, archive=ARCHIVE_NAME):
         raise ValueError("Archived payload length mismatch")
     return payload
 
-def decode_raw(value, archive_reader=None):
+def decode_raw(value, archive_reader=None, *, return_reader=None):
     obj = json.loads(value or '{}')
     if not isinstance(obj, dict):
         raise ValueError('Raw listing must be a JSON object')
+    if "_radar_return_sha256" in obj:
+        from .return_payload import resolve
+        return decode_raw(resolve(obj,return_reader))
     if "_radar_raw_ref" in obj:
         ref = obj["_radar_raw_ref"]
         if not isinstance(ref, dict) or ref.get("v") != 1 or not valid_name(ref.get("archive")):
