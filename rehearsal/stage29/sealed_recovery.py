@@ -45,7 +45,7 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
     First call returns only a plan digest. Pin it externally across retries.
     """
     import json
-    from . import trial_rollback as rb, return_store
+    from . import trial_rollback as rb, return_store, grouped_return as gr
     from .runtime_entry import validate_config, SCHEMA_SQL, ORIGINAL, schema_metadata, digest
     from .prepare_inactive_roles import BINDINGS
     from .daily_checkpoint import account_usage
@@ -70,7 +70,11 @@ def recover(account, token, analytics_token, cfg, initial_sequences, verify_excl
         rb.require(not any(d.uncertain_write for d in tracked), "Uncertain D1 result")
         read, written = (sum(d.metrics[k] for d in tracked)
                          for k in ("rows_read", "rows_written"))
-        return budget(base._req("", None)["file_size"], usage, read, written, rows, nbytes)
+        size=base._req("",None)["file_size"]
+        if gr.active(cfg):
+            budget(size,usage,read,written,0,0)
+            return gr.remaining(size,usage,rows,nbytes)
+        return budget(size,usage,read,written,rows,nbytes)
 
     def access(db):
         rb.require(any(db is d for d in clients.values()), "Foreign recovery client")

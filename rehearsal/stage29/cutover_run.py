@@ -4,8 +4,9 @@ from datetime import datetime,timezone
 from . import writer_control as writers,anchor_control as routes,baseline_freeze as seal
 from .trial_session import Session,require
 from .runtime_entry import ORIGINAL,schema_metadata
-from .trial_capacity import before_seal,before_parking
-from .trial_meter import check_bir_batch,require_live_ads_capacity
+from .trial_capacity import before_parking
+from .trial_meter import check_bir_batch
+from . import grouped_return as gr
 from .prepare_inactive_roles import BINDINGS,plan,verify
 from .finalize_inactive_roles import finalize
 from .trial_bundle import prepare_trial
@@ -32,13 +33,12 @@ def preflight(clients,owner):
     base=clients["baseline"]
     size=base._req("",None)["file_size"]
     daily=usage()
-    from .trial_capacity import trial_window
-    require_live_ads_capacity(trial_window(size+32768,daily)["trial_serialized_bytes_limit"],len(ORIGINAL))
-    limit=before_seal(size,daily)["trial_serialized_bytes_limit"]
-    cut=f"trial-{limit}-payload-{owner}"
+    gr.check(size+32768,daily)
+    limit=gr.PHYSICAL
+    cut=f"trial-{limit}-payload-groups-{owner}"
     before_parking(cut)
     meta,_=schema_metadata(base)
-    check_bir_batch(base,meta,limit)
+    check_bir_batch(base,meta,limit,grouped=True)
     require(seal.user_tables(base)==ORIGINAL,"Unexpected source")
     for role in sorted(set(BINDINGS)-{"baseline"}):
         _,schema=plan(meta,role)
@@ -139,11 +139,10 @@ def recover(s,clients,cfg,anchor,save):
     require(s.holds("restored"),"Incomplete legacy restoration")
 
 def observe(s,clients,cfg,since):
-    from .trial_capacity import check
     end=time.monotonic()+18*60
     while time.monotonic()<end:
         require(s.holds("trial"),"Trial ownership changed")
-        check(clients["baseline"]._req("",None)["file_size"],usage(),500,int(s.cut.split("-")[1]))
+        gr.admission(clients["baseline"]._req("",None)["file_size"],usage(),cfg)
         ticks=clients["shared"].query("SELECT kind,state FROM stage29_tick_runs")
         require(not any(t["state"]=="failed" for t in ticks),"Cloudflare collection failed")
         passed=set()
@@ -168,7 +167,6 @@ def confirm(s,clients,cfg,anchor,digest):
     import tempfile
     from pathlib import Path
     from .checkpoint_release import run
-    from .trial_capacity import check
     from .trial_bundle import validate_trial
     from .trial_meter import for_cut
     require(s.verify(cfg,digest,"trial"),"Trial no longer active")
@@ -185,7 +183,7 @@ def confirm(s,clients,cfg,anchor,digest):
     require(not clients["shared"].query("SELECT kind FROM stage29_tick_runs WHERE state!='completed' LIMIT 1"),"Incomplete collection")
     meta,_=schema_metadata(clients["baseline"])
     validate_trial(clients,cfg,meta,for_cut(meta,cfg))
-    check(clients["baseline"]._req("",None)["file_size"],usage(),500,int(s.cut.split("-")[1]))
+    gr.admission(clients["baseline"]._req("",None)["file_size"],usage(),cfg)
     require(writers.parked() and s.verify(cfg,digest,"trial"),"Confirmation lost exclusion")
     s.move("trial","confirmed")
     finish(s,clients,cfg,digest)

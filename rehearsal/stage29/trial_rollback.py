@@ -72,13 +72,25 @@ def plan(clients,cfg,meta,*,access=local_only,max_rows=MAX_ROWS,max_bytes=MAX_PL
     closed(clients,cfg)
     base=clients["baseline"]
     require(verify(base,ORIGINAL)[0]["cut_id"]==cfg["cut_id"],"Wrong baseline")
+    from . import grouped_return as gr
+    if gr.active(cfg):
+        return grouped_plan(clients,meta,max_rows,max_bytes)
     return _delta_plan(clients,meta,max_rows,max_bytes)
 
-def _delta_plan(clients,meta,max_rows,max_bytes):
+def grouped_plan(clients,meta,max_rows,max_bytes):
+    from . import grouped_return as gr
+    parts={}
+    for group in gr.groups(ORIGINAL):
+        parts.update(_delta_plan(clients,meta,min(max_rows,gr.cap.MAX_TRIAL_ROWS),max_bytes,names=group))
+    require(sum(len(json.dumps(v,ensure_ascii=False).encode()) for v in parts.values())<=max_bytes,"Aggregate rollback bytes exceeded")
+    gr.verify_parts(parts,meta)
+    return parts
+
+def _delta_plan(clients,meta,max_rows,max_bytes,*,names=ORIGINAL):
     # Additional physical queue/version state remains in original deltas.
     # The legacy collectors use the original 17 tables. Do not discard extras.
     tables={};total=0;total_bytes=0
-    for t in sorted(ORIGINAL):
+    for t in sorted(names):
         m=meta[t];d=clients[m["role"]]
         rows=page_rows(d,t,m,max_rows-total)
         total+=len(rows)
@@ -108,7 +120,14 @@ def reconcile(clients,cfg,meta,planned,*,stop_after=None,access=local_only,befor
     require(verify(base,ORIGINAL)[0]["cut_id"]==cfg["cut_id"],"Wrong baseline")
     guards=guard_definitions(ORIGINAL)
     commits=0;mutations=0
-    for t in sorted(ORIGINAL):
+    from . import grouped_return as gr
+    order=sorted(ORIGINAL)
+    if gr.active(cfg):
+        first,second=gr.groups(ORIGINAL)
+        order=sorted(first)+sorted(second)
+    for t in order:
+        if gr.active(cfg) and t==min(second):
+            _verify_rows(clients,meta,planned,names=first)
         m=meta[t];p=planned[t];items=[]
         current=get_many(base,t,m,[key(m,r) for r in p["rows"]+p["deleted"]])
         # An append-only record can never replace distinct historical data.
@@ -148,9 +167,9 @@ def verify_reconciled(clients,cfg,meta,planned):
     require(verify(base,ORIGINAL)[0]["cut_id"]==cfg["cut_id"],"Wrong baseline")
     _verify_rows(clients,meta,planned)
 
-def _verify_rows(clients,meta,planned):
+def _verify_rows(clients,meta,planned,*,names=ORIGINAL):
     base=clients["baseline"]
-    for t in sorted(ORIGINAL):
+    for t in sorted(names):
         m=meta[t];p=planned[t]
         current=get_many(base,t,m,[key(m,r) for r in p["rows"]+p["deleted"]])
         for row in p["rows"]:require(current.get(tuple(key(m,row)))==row,"Rollback row differs")

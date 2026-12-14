@@ -202,7 +202,8 @@ class Session:
         from rehearsal.stage28.d1_overlay_transport import D1Rest
         if isinstance(self.db,D1Rest):self.stage_routes(clients,cfg,anchor,digest,True)
         require(route_ready("overlay",cfg,overlay_states) is True,"Routing not verified")
-        check(rt.base._req("",None)["file_size"],usage,500,int(self.cut.split("-")[1]))
+        from .grouped_return import admission
+        admission(rt.base._req("",None)["file_size"],usage,cfg)
         if not overlay_states or set(overlay_states)!=set(writers.JOBS):
             raise RuntimeError("Missing explicit target state")
         self.move("backed_up","opening")
@@ -296,7 +297,9 @@ class Session:
                 require(digest({"schema":schema,"sequences":manifest["initial_sequences"]})==
                         cfg["schema_digest"],"Released schema changed")
                 rb.closed(clients,cfg)
-                data=rb._delta_plan(clients,meta,MAX_TRIAL_ROWS,MAX_TRIAL_BYTES)
+                from .grouped_return import active
+                reader=rb.grouped_plan if active(cfg) else rb._delta_plan
+                data=reader(clients,meta,MAX_TRIAL_ROWS,MAX_TRIAL_BYTES)
                 require(digest({"config":cfg,"delta":data})==receipt["plan"],"Released plan changed")
                 data=return_store.verify_before_release(cfg,data,lambda:before(None))
                 rb._verify_rows(clients,meta,data)
