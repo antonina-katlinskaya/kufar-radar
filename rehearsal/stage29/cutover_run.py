@@ -70,9 +70,30 @@ def preflight(clients,owner):
         verify(clients[role],schema,role,meta)
     return Session(clients["shared"],cut,owner)
 
+def night_trial():
+    return os.getenv("STAGE29_OPERATION")=="night-trial"
+
 def daytime():
     now=datetime.now(timezone.utc)
-    require(4*60<=now.hour*60+now.minute<19*60+30,"Outside Radar daytime trial window")
+    if night_trial():
+        # One user-authorized supervised exception, never a recurring night
+        # schedule. Allow sufficient time before the 01:07 Minsk pass.
+        require(now.date().isoformat()=="2026-12-14" and 20*60<=now.hour*60+now.minute<21*60+10,
+                "Outside one-time night admission window")
+    else:
+        require(4*60<=now.hour*60+now.minute<19*60+30,"Outside Radar daytime trial window")
+
+def dispatch_night_radar(s,cfg,digest):
+    if not night_trial():return
+    daytime()
+    require(s.verify(cfg,digest,"trial") and ready("overlay",cfg,target(s.snapshot())),
+            "Night scan route not verified")
+    # The pre-parking forecast reserves this one extra complete Radar pass.
+    # Dispatch the existing supported force input once; never retry a
+    # potentially accepted dispatch. Normal observation verifies completion.
+    writers.request(routes.github()+"/actions/workflows/radar.yml/dispatches",
+                    os.environ["GH_TOKEN"],"POST",{"ref":"main","inputs":{"force":"true"}})
+    print("NIGHT_RADAR_DISPATCH_ACCEPTED",flush=True)
 
 
 def wait_for_writers(session,snapshot):
@@ -300,7 +321,7 @@ def main():
         owner=os.environ["FAILED_OWNER"]
         mode="rescue"
     else:
-        require(os.getenv("STAGE29_OPERATION")=="reversible-trial","Missing trial request")
+        require(os.getenv("STAGE29_OPERATION") in ("reversible-trial","night-trial"),"Missing trial request")
     if mode=="prepare":
         cfg=prepare(clients,owner)
         with open(os.environ["GITHUB_OUTPUT"],"a") as f:print("config="+json.dumps(cfg,separators=(",",":")),file=f)
@@ -343,6 +364,7 @@ def main():
         try:
             since=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             admit(s,clients,cfg,anchor,digest)
+            dispatch_night_radar(s,cfg,digest)
             observe(s,clients,cfg,since)
             confirm(s,clients,cfg,anchor,digest)
         except Exception:

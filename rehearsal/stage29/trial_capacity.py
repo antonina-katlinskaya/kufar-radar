@@ -64,7 +64,7 @@ def night_reserve(rows,now):
     return max(WRITE_RESERVE,sum(maxima))
 
 
-def export_budget(usage,hours,now,history=None):
+def export_budget(usage,hours,now,history=None,*,night_scan=False):
     from statistics import median
     from math import ceil
     from datetime import timedelta
@@ -84,6 +84,12 @@ def export_budget(usage,hours,now,history=None):
     # Dec 13 export minute. Keep normal monitoring and rollback separate.
     reads=usage["read"]+600824+ROLLBACK_READ_ALLOWANCE+max(READ_RESERVE,projected["rowsRead"])
     writes=usage["write"]+ROLLBACK_WRITE_ALLOWANCE+max(WRITE_RESERVE,projected["rowsWritten"])
+    if night_scan:
+        # Extra allowance above the normal export, rollback and overnight
+        # reserve, based on today's measured complete 15-minute cohorts
+        # (maximum 38,405 reads and 5,575 writes). Do not lower any reserve.
+        reads+=100000
+        writes+=6000
     if reads>5000000 or writes>100000:
         raise RuntimeError(f"Projected daily D1 use including export and return: {reads} reads, {writes} writes")
     return reads,writes
@@ -164,7 +170,7 @@ def before_parking(cut):
     rows=reconcile_pause(account_report,expected)
     hours=forecast_hours(rows,expected,account_report.get("drill"))
     usage=account_usage(account,token)
-    export_budget(usage,hours,now,account_report.get("week"))
+    export_budget(usage,hours,now,account_report.get("week"),night_scan=os.getenv("STAGE29_OPERATION")=="night-trial")
     b=BINDINGS["baseline"]
     db=D1Rest(account,os.environ["CF_D1_API_TOKEN"],b["id"],readonly=True,expected_name=b["name"],allowed_ids={b["id"]})
     from . import grouped_return as gr
