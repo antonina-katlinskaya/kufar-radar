@@ -58,12 +58,13 @@ def preflight(clients,owner):
     base=clients["baseline"]
     size=base._req("",None)["file_size"]
     daily=usage()
-    gr.check(size+32768,daily)
-    limit=gr.PHYSICAL
-    cut=f"trial-{limit}-payload-groups-{owner}"
+    cut=gr.new_cut(owner)
+    cfg={"cut_id":cut}
+    limit=gr.physical_limit(cfg)
+    gr.check(size+32768,daily,cfg=cfg)
     before_parking(cut)
     meta,_=schema_metadata(base)
-    check_bir_batch(base,meta,limit,grouped=True)
+    check_bir_batch(base,meta,limit,grouped=True,cfg=cfg)
     require(seal.user_tables(base)==ORIGINAL,"Unexpected source")
     for role in sorted(set(BINDINGS)-{"baseline"}):
         _,schema=plan(meta,role)

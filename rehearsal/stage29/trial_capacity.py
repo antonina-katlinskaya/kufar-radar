@@ -175,7 +175,7 @@ def before_parking(cut):
     db=D1Rest(account,os.environ["CF_D1_API_TOKEN"],b["id"],readonly=True,expected_name=b["name"],allowed_ids={b["id"]})
     from . import grouped_return as gr
     if gr.active(dict(cut_id=cut)):
-        gr.check(db._req("",None)["file_size"]+32768,usage)
+        gr.check(db._req("",None)["file_size"]+32768,usage,cfg={"cut_id":cut})
         return
     window=before_seal(db._req("",None)["file_size"],usage)
     if int(cut.split("-")[1])!=window["trial_serialized_bytes_limit"]:

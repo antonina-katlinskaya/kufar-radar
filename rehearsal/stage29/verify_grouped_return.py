@@ -21,7 +21,8 @@ def main():
     size=base._req("",None)["file_size"]
     data=read_group(src)
     check(fingerprint(data)[0]=="135a22a707e84a7492e0f6309dd80d76f3078cf7f6868fa9c5bd4cfc5886bea8","Cohort drift")
-    for role,stmts in gr.plans(meta).items():
+    cfg={"cut_id":gr.new_cut("preview")}
+    for role,stmts in gr.plans(meta,cfg).items():
         with sqlite3.connect(":memory:") as c:
             db=LocalDB(c)
             db.batch(plan(meta,role)[0])
@@ -61,8 +62,8 @@ def main():
             except sqlite3.IntegrityError:pass
             else:raise RuntimeError("Missing meter rejection")
             check(db.query("SELECT n FROM stage29_window WHERE id=1")==[{"n":428}],"Partial overflow")
-    print("BIR",check_bir_batch(base,meta,gr.PHYSICAL,grouped=True),flush=True)
-    print("SEALED_RESERVE",size,gr.check(size+32768,usage)["estimated_remaining_bytes"],flush=True)
+    print("BIR",check_bir_batch(base,meta,gr.physical_limit(cfg),grouped=True,cfg=cfg),flush=True)
+    print("SEALED_RESERVE",size,gr.check(size+32768,usage,cfg=cfg)["estimated_remaining_bytes"],flush=True)
     check(not any(d.metrics["rows_written"] for d in (base,src)),"Unexpected write")
 
 if __name__=="__main__":main()

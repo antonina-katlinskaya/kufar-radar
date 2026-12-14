@@ -68,10 +68,10 @@ def exercise(path,root,stack):
         base.execute("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)",[t,0])
     prepare(clients)
     meta,_=schema_metadata(base)
-    owner="123456-1";cut=f"trial-{gr.PHYSICAL}-payload-groups-{owner}"
+    owner="123456-1";cut=gr.new_cut(owner)
     run.seal.install(base,ORIGINAL,seal=(cut,"2026-12-14T16:00:00Z"))
     cfg=run.finalize(clients,BINDINGS,cut,apply=True)["config"]
-    for r,stmts in gr.plans(meta).items():clients[r].batch(stmts)
+    for r,stmts in gr.plans(meta,cfg).items():clients[r].batch(stmts)
     key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
     pub=key.public_key().public_numbers()
     recipients=[dict(id="fixture",n=b64(pub.n.to_bytes(384,"big")),e=b64(pub.e.to_bytes(3,"big")))]

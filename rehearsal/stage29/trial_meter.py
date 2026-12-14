@@ -113,10 +113,10 @@ def install(clients,cfg,meta,size,usage,check_exclusive):
     limit=int(cfg["cut_id"].split("-")[1])
     from . import grouped_return as gr
     if gr.active(cfg):
-        gr.check(size,usage)
+        gr.check(size,usage,cfg=cfg)
     elif limit>trial_window(size,usage)["trial_serialized_bytes_limit"]:
         raise RuntimeError("Sealed size exceeds the pinned rollback window")
-    check_bir_batch(clients["baseline"],meta,limit,grouped=gr.active(cfg))
+    check_bir_batch(clients["baseline"],meta,limit,grouped=gr.active(cfg),cfg=cfg)
     expected=({"mode":"legacy","epoch":cfg["epoch"]-1,"closed":1},[])
     gate=RemoteGate(clients["shared"])
     for role,stmts in plans.items():
@@ -140,7 +140,7 @@ def install(clients,cfg,meta,size,usage,check_exclusive):
 
 def for_cut(meta,cfg):
     from . import grouped_return as gr
-    if gr.active(cfg):return gr.plans(meta)
+    if gr.active(cfg):return gr.plans(meta,cfg)
     match=re.fullmatch(r"trial-([1-9][0-9]{4,6})-[A-Za-z0-9._-]+",cfg["cut_id"])
     if not match:raise ValueError("Missing pinned trial window")
     return pinned_plan(meta,int(match.group(1)))
@@ -165,7 +165,7 @@ def check_peak(limit,tables):
         raise RuntimeError("Insufficient proposal reserve")
 
 
-def check_bir_batch(base,meta,limit,*,grouped=False):
+def check_bir_batch(base,meta,limit,*,grouped=False,cfg=None):
     if not grouped:check_peak(limit,sum(m["base"] for m in meta.values()))
     # Same oldest-first order and cohort size as the unmodified Bir collector.
     cols=meta["bir_objects"]["cols"]
@@ -179,4 +179,15 @@ def check_bir_batch(base,meta,limit,*,grouped=False):
         allowed=LIMITS["bir"][1]
     if sample["cost"]+4096>allowed:
         raise RuntimeError("Insufficient Bir capacity for one complete detail batch")
-    return dict(rows=sample["n"],projected_bytes=sample["cost"],available_bytes=allowed)
+    result=dict(rows=sample["n"],projected_bytes=sample["cost"],available_bytes=allowed)
+    if grouped:
+        from . import grouped_return as gr
+        if gr.compact_bir(cfg):
+            from .replay_values import sql_size
+            cost=sql_size(cols,"x")
+            actual=base.query("SELECT count(*) n,coalesce(sum("+cost+"),0) AS cost FROM "
+                              "(SELECT * FROM bir_objects WHERE present=1 ORDER BY coalesce(detail_fetched_at,''),id LIMIT 24) AS x")[0]
+            if actual["n"]!=sample["n"] or actual["cost"]+4096>gr.BIR_RETURN:
+                raise RuntimeError("Insufficient compact Bir capacity for full detail batch")
+            result.update(bound_bytes=actual["cost"],bound_limit=gr.BIR_RETURN)
+    return result

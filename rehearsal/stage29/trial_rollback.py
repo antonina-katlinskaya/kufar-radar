@@ -74,16 +74,16 @@ def plan(clients,cfg,meta,*,access=local_only,max_rows=MAX_ROWS,max_bytes=MAX_PL
     require(verify(base,ORIGINAL)[0]["cut_id"]==cfg["cut_id"],"Wrong baseline")
     from . import grouped_return as gr
     if gr.active(cfg):
-        return grouped_plan(clients,meta,max_rows,max_bytes)
+        return grouped_plan(clients,meta,max_rows,max_bytes,cfg=cfg)
     return _delta_plan(clients,meta,max_rows,max_bytes)
 
-def grouped_plan(clients,meta,max_rows,max_bytes):
+def grouped_plan(clients,meta,max_rows,max_bytes,*,cfg=None):
     from . import grouped_return as gr
     parts={}
     for group in gr.groups(ORIGINAL):
         parts.update(_delta_plan(clients,meta,min(max_rows,gr.cap.MAX_TRIAL_ROWS),max_bytes,names=group))
     require(sum(len(json.dumps(v,ensure_ascii=False).encode()) for v in parts.values())<=max_bytes,"Aggregate rollback bytes exceeded")
-    gr.verify_parts(parts,meta)
+    gr.verify_parts(parts,meta,cfg)
     return parts
 
 def _delta_plan(clients,meta,max_rows,max_bytes,*,names=ORIGINAL):

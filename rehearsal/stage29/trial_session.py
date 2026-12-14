@@ -298,8 +298,8 @@ class Session:
                         cfg["schema_digest"],"Released schema changed")
                 rb.closed(clients,cfg)
                 from .grouped_return import active
-                reader=rb.grouped_plan if active(cfg) else rb._delta_plan
-                data=reader(clients,meta,MAX_TRIAL_ROWS,MAX_TRIAL_BYTES)
+                data=(rb.grouped_plan(clients,meta,MAX_TRIAL_ROWS,MAX_TRIAL_BYTES,cfg=cfg) if active(cfg)
+                      else rb._delta_plan(clients,meta,MAX_TRIAL_ROWS,MAX_TRIAL_BYTES))
                 require(digest({"config":cfg,"delta":data})==receipt["plan"],"Released plan changed")
                 data=return_store.verify_before_release(cfg,data,lambda:before(None))
                 rb._verify_rows(clients,meta,data)
