@@ -90,8 +90,8 @@ def migrate(limit, budget):
     budget.run("INSERT OR IGNORE INTO bir_lossless_position VALUES (1,'')")
     cursor = budget.run("SELECT last_ad_id FROM bir_lossless_position WHERE id=1")["results"][0]["last_ad_id"]
     checked = changed = saved = concurrent = 0
-    while checked < limit:
-        n = min(25, limit - checked, (budget.read_limit-budget.read-64)//8,
+    while changed < limit:
+        n = min(25, limit - changed, (budget.read_limit-budget.read-64)//8,
                 (budget.write_limit-budget.written-16)//8)
         if n < 1:
             break
