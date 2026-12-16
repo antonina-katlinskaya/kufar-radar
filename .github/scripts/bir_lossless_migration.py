@@ -54,76 +54,89 @@ def query(body):
         raise RuntimeError("D1 rejected statement")
     return result["result"]
 
-def select(sql, params=()):
-    return query({"sql": sql, "params": list(params)})[0]["results"]
+class Budget:
+    def __init__(self, reads, writes):
+        self.read_limit = reads
+        self.write_limit = writes
+        self.read = self.written = 0
+        self.size = None
 
-def migrate(limit):
-    assert 1 <= limit <= 2000
-    before = select("SELECT COUNT(*) AS n FROM kufar_ads_live")[0]["n"]
-    checked = changed = saved = concurrent = skipped = 0
-    cursor = ""
-    meta_size = None
+    def fits(self, reads, writes):
+        return self.read + reads <= self.read_limit and self.written + writes <= self.write_limit
+
+    def run(self, sql, params=()):
+        result, = query({"sql": sql, "params": list(params)})
+        meta = result["meta"]
+        self.read += meta["rows_read"]
+        self.written += meta["rows_written"]
+        self.size = meta["size_after"]
+        if not self.fits(0, 0):
+            raise RuntimeError(f"D1 budget exceeded: {self.read} reads, {self.written} writes")
+        return result
+
+
+def migrate(limit, budget):
+    if not 1 <= limit <= 5000 or not budget.fits(128, 32):
+        raise ValueError("Invalid limit or insufficient budget")
+    page_sql = ("SELECT ad_id,raw_json FROM kufar_ads_live WHERE ad_id>? "
+                "ORDER BY ad_id LIMIT ?")
+    plan = budget.run("EXPLAIN QUERY PLAN " + page_sql, ("", 1))["results"]
+    if not any("SEARCH" in row["detail"] and "ad_id>?" in row["detail"] for row in plan):
+        raise RuntimeError("Indexed ad_id range required")
+    if any("TEMP B-TREE" in row["detail"] for row in plan):
+        raise RuntimeError("Unbounded sort")
+    budget.run("CREATE TABLE IF NOT EXISTS bir_lossless_position "
+               "(id INTEGER PRIMARY KEY CHECK(id=1), last_ad_id TEXT NOT NULL)")
+    budget.run("INSERT OR IGNORE INTO bir_lossless_position VALUES (1,'')")
+    cursor = budget.run("SELECT last_ad_id FROM bir_lossless_position WHERE id=1")["results"][0]["last_ad_id"]
+    checked = changed = saved = concurrent = 0
     while checked < limit:
-        candidates = select(
-            "SELECT ad_id,raw_json,observed_at FROM kufar_ads_live "
-            "WHERE ad_id>? AND length(raw_json)>1024 AND instr(raw_json,?)=0 "
-            "ORDER BY ad_id LIMIT ?", [cursor, MARKER, min(50, limit-checked)])
-        if not candidates:
+        n = min(25, limit - checked, (budget.read_limit-budget.read-64)//8,
+                (budget.write_limit-budget.written-16)//8)
+        if n < 1:
             break
-        cursor = candidates[-1]["ad_id"]
-        checked += len(candidates)
-        prepared = []
-        for r in candidates:
-            value = pack(r["raw_json"])
-            if value == r["raw_json"]:
-                skipped += 1
+        rows = budget.run(page_sql, (cursor, n))["results"]
+        if not rows:
+            break
+        for row in rows:
+            original = row["raw_json"]
+            if original is None or len(original) <= 1024:
                 continue
-            assert unpack_bytes(value) == r["raw_json"].encode("utf-8")
-            prepared.append((r, value))
-        for start in range(0, len(prepared), 10):
-            batch = prepared[start:start+10]
-            statements = [
-                {"sql": "UPDATE kufar_ads_live SET raw_json=? WHERE ad_id=? AND raw_json=?",
-                 "params": [v, r["ad_id"], r["raw_json"]]}
-                for r, v in batch
-            ]
-            response = query({"batch": statements})
-            assert len(response) == len(batch)
-            updated = {}
-            for (r, v), res in zip(batch, response):
-                m = res.get("meta") or {}
-                n = m.get("changes")
-                assert n in (0, 1)
-                if n == 1:
-                    updated[r["ad_id"]] = (r, v)
-                    changed += 1
-                    saved += len(r["raw_json"].encode()) - len(v.encode())
-                    meta_size = m.get("size_after", meta_size)
-                else:
-                    concurrent += 1
-            if updated:
-                ids = list(updated)
-                current = select(
-                    "SELECT ad_id,raw_json,observed_at FROM kufar_ads_live WHERE ad_id IN (" +
-                    ",".join("?" for _ in ids) + ")", ids)
-                assert len(current) == len(ids), "An updated record is missing"
-                for r in current:
-                    old, expected = updated[r["ad_id"]]
-                    if r["raw_json"] == expected:
-                        assert unpack_bytes(r["raw_json"]) == old["raw_json"].encode()
-                    else:
-                        # A normal collector may update a card after our compare-and-swap.
-                        # Preserve that newer value; verify its envelope if compressed.
-                        if r["observed_at"] == old["observed_at"]:
-                            raise RuntimeError("Unexpected payload change during readback")
-                        unpack_bytes(r["raw_json"])
-                        concurrent += 1
-    after = select("SELECT COUNT(*) AS n FROM kufar_ads_live")[0]["n"]
-    assert after >= before, "Record count decreased"
-    print(json.dumps({"verified": True, "before_rows": before, "after_rows": after,
-        "examined": checked, "compressed": changed, "skipped_small_saving": skipped,
-        "concurrent_updates": concurrent, "raw_bytes_saved": saved,
-        "reported_database_bytes": meta_size, "deleted_rows": 0}))
+            value = pack(original)
+            if value == original:
+                continue
+            source = original.encode()
+            if unpack_bytes(value) != source:
+                raise ValueError("Pre-write verification failed")
+            if not budget.fits(64, 16):
+                raise RuntimeError("Insufficient verification budget")
+            ad_id = row["ad_id"]
+            result = budget.run("UPDATE kufar_ads_live SET raw_json=? WHERE ad_id=? AND raw_json=?",
+                                (value, ad_id, original))
+            count = result["meta"]["changes"]
+            if count == 0:
+                concurrent += 1
+                continue
+            if count != 1:
+                raise RuntimeError("Unexpected update count")
+            current, = budget.run("SELECT raw_json FROM kufar_ads_live WHERE ad_id=?", (ad_id,))["results"]
+            if current["raw_json"] != value or unpack_bytes(current["raw_json"]) != source:
+                raise ValueError("Readback mismatch")
+            changed += 1
+            saved += len(source) - len(value.encode())
+        last = rows[-1]["ad_id"]
+        result = budget.run("UPDATE bir_lossless_position SET last_ad_id=? WHERE id=1 AND last_ad_id=?",
+                            (last, cursor))
+        if result["meta"]["changes"] != 1:
+            raise RuntimeError("Checkpoint changed concurrently")
+        cursor = last
+        checked += len(rows)
+        print(json.dumps(dict(verified=True, examined=checked, compressed=changed, raw_bytes_saved=saved,
+                              concurrent_updates=concurrent, cursor=cursor, rows_read=budget.read,
+                              rows_written=budget.written, size_after=budget.size)), flush=True)
+    return cursor, changed, saved
+
 
 if __name__ == "__main__":
-    migrate(int(os.environ.get("MIGRATION_LIMIT", "250")))
+    migrate(int(os.environ["MIGRATION_LIMIT"]),
+            Budget(int(os.environ["READ_BUDGET"]), int(os.environ["WRITE_BUDGET"])))
