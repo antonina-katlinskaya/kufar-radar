@@ -1,0 +1,19 @@
+name: Archive-first isolated rehearsal
+on:
+  push:
+    branches: ['rehearsal/live-archive-20261216']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Synthetic SQLite archive tests and existing bridge regressions
+        run: node --test rehearsal/live-archive-20261216/archive-first.test.mjs cloudflare-bridge/raw-payload.test.mjs cloudflare-bridge/attribution.test.mjs
