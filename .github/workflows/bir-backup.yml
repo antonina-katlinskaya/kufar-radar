@@ -1,6 +1,11 @@
 name: bir-encrypted-backup
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force a new full export even if today already has a backup'
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths: [".github/workflows/bir-backup.yml"]
@@ -9,6 +14,7 @@ on:
     - cron: '5 0 * * *'
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: bir-encrypted-backup
   cancel-in-progress: false
@@ -18,10 +24,48 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - name: Check for a verified backup in this UTC day
+        id: daily
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          python - <<'PY'
+          import os,json,subprocess
+          from datetime import datetime,timezone
+          def api(path):
+              return json.loads(subprocess.check_output(["gh","api",path],text=True))
+          repo=os.environ["GITHUB_REPOSITORY"]
+          today=datetime.now(timezone.utc).date().isoformat()
+          current=int(os.environ["GITHUB_RUN_ID"])
+          source=None
+          if os.environ.get("FORCE")!="true":
+              runs=api(f"repos/{repo}/actions/workflows/bir-backup.yml/runs?branch=main&status=success&created={today}&per_page=100")
+              assert runs["total_count"]<=100, "Incomplete backup history"
+              for run in runs["workflow_runs"]:
+                  if run["id"]==current: continue
+                  artifacts=api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100")
+                  assert artifacts["total_count"]<=100
+                  if any(a["name"]=="bir-encrypted-backup" and not a["expired"] and a["size_in_bytes"]>0 for a in artifacts["artifacts"]):
+                      source=run["id"]
+                      print("DAILY_BACKUP_REUSED",source)
+                      break
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              f.write("skip="+str(source is not None).lower()+"\n")
+              if source is not None: f.write("source_run="+str(source)+"\n")
+          PY
+      - name: Reuse existing encrypted artifact for downstream verification
+        if: steps.daily.outputs.skip == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ steps.daily.outputs.source_run }}
+        run: gh run download "$SOURCE_RUN" -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup
       - uses: actions/setup-python@v6
+        if: steps.daily.outputs.skip == 'false'
         with:
           python-version: "3.12"
       - name: Install encryption and current SQLite restoration engine
+        if: steps.daily.outputs.skip == 'false'
         run: |
           python -m pip install cryptography pysqlite3==0.6.0
           python - <<'PY'
@@ -31,6 +75,7 @@ jobs:
           print("SQLite restore engine:",sqlite3.sqlite_version)
           PY
       - name: Export and verify encrypted backup
+        if: steps.daily.outputs.skip == 'false'
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
@@ -78,3 +123,4 @@ jobs:
           name: bir-encrypted-backup
           path: bir-backup.enc
           retention-days: 7
+          if-no-files-found: error
