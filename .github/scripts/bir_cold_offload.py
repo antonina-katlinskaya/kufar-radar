@@ -200,4 +200,61 @@ def main():
     save_cursor()
     print(json.dumps({"main_before":main_bytes,"main_after":int(api("/"+MAIN)["file_size"]),"archive_before":archive_before,"archive_after":int(api("/"+ARCHIVE)["file_size"]),"actual_usage":USAGE}))
     print(json.dumps({"verified":True,"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"changed_identities_verified":len(changed),"global_count_check":"independent_backup_audit","archive_db":ARCHIVE_NAME,"archive_created":created,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
-if __name__=="__main__":main()
+def repack():
+    # Manual pilot only. All mutations in one D1 transaction per batch.
+    assert REPO=="antonina-katlinskaya/kufar-radar"
+    assert os.environ.get("REPACK_CONFIRM")=="pilot-100"
+    from notifications.storage_maintenance import request, iso
+    now=datetime.now(timezone.utc)
+    start=now.replace(hour=0,minute=0,second=0,microsecond=0)
+    q="""query($accountTag: string!, $start: Time!, $end: Time!) { viewer { accounts(filter:{accountTag:$accountTag}) { d1AnalyticsAdaptiveGroups(limit:1000,filter:{datetime_geq:$start,datetime_lt:$end}) { dimensions { datetimeHour } sum { rowsRead rowsWritten } } } } }"""
+    d=request("https://api.cloudflare.com/client/v4/graphql",os.environ["CF_D1_ANALYTICS_TOKEN"],{"query":q,"variables":{"accountTag":os.environ["CF_ACCOUNT_ID"],"start":iso(start),"end":iso(now)}})
+    assert not d.get("errors")
+    groups=d["data"]["viewer"]["accounts"][0]["d1AnalyticsAdaptiveGroups"]
+    assert 0<len(groups)<1000
+    # Conservative pilot: reserve 1M reads and 30k writes for normal activity.
+    assert sum(g["sum"]["rowsRead"] for g in groups)+1005000<=5000000
+    assert sum(g["sum"]["rowsWritten"] for g in groups)+32000<=100000
+    before=int(api("/"+MAIN)["file_size"])
+    assert before<495000000
+    schema=rows(MAIN,"SELECT type,name,sql FROM sqlite_schema WHERE tbl_name='kufar_ads_live' OR (type='table' AND upper(sql) LIKE '%REFERENCES%') OR name LIKE 'bir_repack_%'")
+    assert not any(x["name"].startswith("bir_repack_") or (x["type"]=="table" and "REFERENCES" in (x["sql"] or "").upper()) for x in schema)
+    assert [x["name"] for x in schema if x["type"]=="trigger"]==["opt_kufar_skip_fx_only_update"]
+    cols="ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present"
+    key="bir_repack_cursor_v1"
+    state=rows(MAIN,"SELECT value FROM service_state WHERE key=?",[key])
+    cursor=int(state[0]["value"]) if state else 0
+    # Bounded rowid range, no full-table scan.
+    page=query(MAIN,"SELECT rowid AS rid,present,raw_json FROM kufar_ads_live WHERE rowid>? ORDER BY rowid LIMIT 500",[cursor])
+    assert page["meta"]["rows_read"]<=510
+    selected=[]
+    for row in page["results"]:
+        cursor=row["rid"]
+        if row["present"]==0 and json.loads(row["raw_json"]).get("_radar_raw_ref"):
+            selected.append(row)
+        if len(selected)==100:break
+    for i in range(0,len(selected),20):
+        group=selected[i:i+20]
+        ids=",".join(str(int(x["rid"])) for x in group)
+        # Recheck eligibility inside transaction; abort if any row changed status.
+        sql=";".join([
+            "CREATE TABLE bir_repack_buffer AS SELECT rowid AS original_rowid,* FROM kufar_ads_live WHERE rowid IN ("+ids+") AND present=0 AND json_type(raw_json,'$._radar_raw_ref')='object'",
+            "CREATE TABLE bir_repack_guard(ok INTEGER NOT NULL CHECK(ok=1))",
+            "INSERT INTO bir_repack_guard SELECT CASE WHEN COUNT(*)="+str(len(group))+" THEN 1 ELSE 0 END FROM bir_repack_buffer",
+            "DELETE FROM kufar_ads_live WHERE rowid IN (SELECT original_rowid FROM bir_repack_buffer)",
+            "INSERT INTO kufar_ads_live(rowid,"+cols+") SELECT original_rowid,"+cols+" FROM bir_repack_buffer",
+            "INSERT INTO bir_repack_guard SELECT CASE WHEN NOT EXISTS(SELECT original_rowid,"+cols+" FROM bir_repack_buffer EXCEPT SELECT rowid,"+cols+" FROM kufar_ads_live WHERE rowid IN (SELECT original_rowid FROM bir_repack_buffer)) THEN 1 ELSE 0 END",
+            "DROP TABLE bir_repack_buffer","DROP TABLE bir_repack_guard",
+            "INSERT INTO service_state(key,value,updated_at) VALUES('"+key+"','"+str(group[-1]["rid"])+"',CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at"
+        ])
+        result=api("/"+MAIN+"/query",{"sql":sql,"params":[]})
+        assert len(result)==9 and all(x["success"] for x in result)
+        for x in result:meter(MAIN,x)
+        assert USAGE[MAIN]["reads"]<=5000 and USAGE[MAIN]["writes"]<=2000
+    query(MAIN,"INSERT INTO service_state(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[key,str(cursor)])
+    print(json.dumps({"mode":"repack","verified":True,"processed":len(selected),"before":before,"after":int(api("/"+MAIN)["file_size"]),"usage":USAGE,"cursor":cursor}))
+
+if __name__=="__main__":
+    if os.environ.get("REPACK_CONFIRM"):repack()
+    else:main()
+
