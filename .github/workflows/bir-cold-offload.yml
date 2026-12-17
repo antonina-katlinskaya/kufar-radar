@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: 'Type pilot-100 to run physical repack only'
+        description: 'Type pilot-100 or pilot-1000 to run physical repack only'
         required: true
         type: string
   push:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   offload:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm == 'pilot-100' }} # Manual pilot only; automatic runs remain paused
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.confirm == 'pilot-100' || inputs.confirm == 'pilot-1000') }} # Manual pilot only; automatic runs remain paused
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
