@@ -203,7 +203,10 @@ def main():
 def repack():
     # Manual pilot only. All mutations in one D1 transaction per batch.
     assert REPO=="antonina-katlinskaya/kufar-radar"
-    assert os.environ.get("REPACK_CONFIRM")=="pilot-100"
+    assert os.environ.get("REPACK_CONFIRM") in ("pilot-100","pilot-1000")
+    limit=int(os.environ["REPACK_CONFIRM"].split("-")[1])
+    read_budget=5000 if limit==100 else 50000
+    write_budget=2000 if limit==100 else 8000
     from notifications.storage_maintenance import request, iso
     now=datetime.now(timezone.utc)
     start=now.replace(hour=0,minute=0,second=0,microsecond=0)
@@ -213,8 +216,8 @@ def repack():
     groups=d["data"]["viewer"]["accounts"][0]["d1AnalyticsAdaptiveGroups"]
     assert 0<len(groups)<1000
     # Conservative pilot: reserve 1M reads and 30k writes for normal activity.
-    assert sum(g["sum"]["rowsRead"] for g in groups)+1005000<=5000000
-    assert sum(g["sum"]["rowsWritten"] for g in groups)+32000<=100000
+    assert sum(g["sum"]["rowsRead"] for g in groups)+1000000+read_budget<=5000000
+    assert sum(g["sum"]["rowsWritten"] for g in groups)+30000+write_budget<=100000
     before=int(api("/"+MAIN)["file_size"])
     assert before<495000000
     schema=rows(MAIN,"SELECT type,name,sql FROM sqlite_schema WHERE tbl_name='kufar_ads_live' OR (type='table' AND upper(sql) LIKE '%REFERENCES%') OR name LIKE 'bir_repack_%'")
@@ -225,20 +228,22 @@ def repack():
     state=rows(MAIN,"SELECT value FROM service_state WHERE key=?",[key])
     cursor=int(state[0]["value"]) if state else 0
     # Bounded rowid range, no full-table scan.
-    page=query(MAIN,"SELECT rowid AS rid,present,raw_json FROM kufar_ads_live WHERE rowid>? ORDER BY rowid LIMIT 500",[cursor])
-    assert page["meta"]["rows_read"]<=510
     selected=[]
-    for row in page["results"]:
-        cursor=row["rid"]
-        if row["present"]==0 and json.loads(row["raw_json"]).get("_radar_raw_ref"):
-            selected.append(row)
-        if len(selected)==100:break
+    for _ in range(1 if limit==100 else 20):
+        page=query(MAIN,"SELECT rowid AS rid,present,raw_json FROM kufar_ads_live WHERE rowid>? ORDER BY rowid LIMIT 500",[cursor])
+        assert page["meta"]["rows_read"]<=510
+        for row in page["results"]:
+            cursor=row["rid"]
+            if row["present"]==0 and json.loads(row["raw_json"]).get("_radar_raw_ref"):
+                selected.append(row)
+            if len(selected)==limit:break
+        if len(selected)==limit or len(page["results"])<500:break
     for i in range(0,len(selected),20):
         group=selected[i:i+20]
         ids=",".join(str(int(x["rid"])) for x in group)
         probe=query(MAIN,"SELECT rowid FROM kufar_ads_live NOT INDEXED WHERE rowid IN ("+ids+") AND present=0 AND json_type(raw_json,\'$._radar_raw_ref\')=\'object\'")
         assert len(probe["results"])==len(group) and probe["meta"]["rows_read"]<=100
-        assert USAGE[MAIN]["reads"]+1000<=5000 and USAGE[MAIN]["writes"]+250<=2000
+        assert USAGE[MAIN]["reads"]+1000<=read_budget and USAGE[MAIN]["writes"]+250<=write_budget
         # Recheck eligibility inside transaction; abort if any row changed status.
         sql=";".join([
             "CREATE TABLE bir_repack_buffer AS SELECT rowid AS original_rowid,* FROM kufar_ads_live NOT INDEXED WHERE rowid IN ("+ids+") AND present=0 AND json_type(raw_json,'$._radar_raw_ref')='object'",
@@ -253,7 +258,7 @@ def repack():
         result=api("/"+MAIN+"/query",{"sql":sql,"params":[]})
         assert len(result)==9 and all(x["success"] for x in result)
         for x in result:meter(MAIN,x)
-        assert USAGE[MAIN]["reads"]<=5000 and USAGE[MAIN]["writes"]<=2000
+        assert USAGE[MAIN]["reads"]<=read_budget and USAGE[MAIN]["writes"]<=write_budget
     query(MAIN,"INSERT INTO service_state(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[key,str(cursor)])
     print(json.dumps({"mode":"repack","verified":True,"processed":len(selected),"before":before,"after":int(api("/"+MAIN)["file_size"]),"usage":USAGE,"cursor":cursor}))
 
