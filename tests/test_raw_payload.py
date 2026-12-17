@@ -1,6 +1,6 @@
 import unittest
 import json, gzip, base64, hashlib
-from radar.raw_payload import decode_raw
+from radar.raw_payload import decode_raw, read_archive_records
 from notifications.price_alerts import contact, listing_date
 from radar.years import kufar_year
 
