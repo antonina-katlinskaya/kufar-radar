@@ -29,3 +29,26 @@ class RawPayloadTests(unittest.TestCase):
         with self.assertRaises(ValueError):decode_raw(ref,lambda _:raw+' ')
         bad=json.loads(ref);bad['_radar_raw_ref']['archive']='unknown'
         with self.assertRaises(ValueError):decode_raw(json.dumps(bad),lambda _:raw)
+
+
+class PackedArchiveTests(unittest.TestCase):
+    def test_mixed_archive_and_corruption(self):
+        import sqlite3
+        from radar.raw_payload import read_archive_records
+        db=sqlite3.connect(":memory:")
+        db.row_factory=sqlite3.Row
+        db.executescript("CREATE TABLE raw_payloads(sha256 TEXT PRIMARY KEY,payload TEXT,payload_bytes INTEGER); CREATE TABLE raw_payload_blocks(id INTEGER PRIMARY KEY,payload BLOB); CREATE TABLE raw_payload_lookup(sha256 TEXT PRIMARY KEY,block_id INTEGER,position INTEGER);")
+        def query(sql,params):
+            return [dict(r) for r in db.execute(sql,params)]
+        def record(value):
+            return dict(sha256=hashlib.sha256(value.encode()).hexdigest(),payload=value,payload_bytes=len(value.encode()))
+        a,b,c=map(record,('{"a":1}','{"b":2}','{"c":3}'))
+        db.execute("INSERT INTO raw_payloads VALUES (?,?,?)",tuple(a.values()))
+        db.execute("INSERT INTO raw_payload_blocks VALUES (1,?)",(gzip.compress(json.dumps([b,c]).encode()),))
+        db.executemany("INSERT INTO raw_payload_lookup VALUES (?,1,?)",[(b["sha256"],0),(c["sha256"],1)])
+        self.assertEqual(read_archive_records(query,[a["sha256"],b["sha256"],c["sha256"]]),[a,b,c])
+        with self.assertRaises(ValueError):
+            read_archive_records(query,["0"*64])
+        db.execute("UPDATE raw_payload_lookup SET position=1 WHERE sha256=?",(b["sha256"],))
+        with self.assertRaises(ValueError):
+            read_archive_records(query,[b["sha256"]])
