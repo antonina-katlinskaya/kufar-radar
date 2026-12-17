@@ -94,3 +94,36 @@ jobs:
               after=db_size(db)
               print(json.dumps({"rows":len(hashes),"changed":changed,"raw_before_bytes":original_bytes,"raw_after_bytes":new_bytes,"raw_saved_bytes":original_bytes-new_bytes,"local_db_before_bytes":before,"local_db_after_update_bytes":after_update,"local_db_free_pages_after_update":free_after,"local_db_after_vacuum_bytes":after,"groups":summary,"exact_recovery":True,"year_and_category_preserved":True,"all_table_counts_preserved":True,"production_writes":0}))
           PY
+      - name: Bounded native D1 import probe (isolated database only)
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os,json,hashlib,urllib.request,time
+          account="25c0a116485e5071b744b0c84ec068a5"
+          target="78808ef4-bf16-463a-8375-bd89a27ade4d"
+          base=f"https://api.cloudflare.com/client/v4/accounts/{account}/d1/database/{target}"
+          def api(suffix="",body=None):
+              req=urllib.request.Request(base+suffix,data=None if body is None else json.dumps(body).encode(),headers={"Authorization":"Bearer "+os.environ["CF_D1_API_TOKEN"],"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=60) as r: out=json.load(r)
+              assert out["success"],out.get("errors")
+              return out["result"]
+          info=api()
+          assert info["name"]=="bir-compaction-rehearsal-20261217" and info["num_tables"]==0
+          sql=("CREATE TABLE import_probe(id INTEGER PRIMARY KEY, label TEXT NOT NULL, payload TEXT NOT NULL);\n"+"CREATE INDEX import_probe_label ON import_probe(label);\n"+"".join(f"INSERT INTO import_probe VALUES({i},'group{i%10}','{'x'*200}');\n" for i in range(1,101))).encode()
+          etag=hashlib.md5(sql).hexdigest()
+          init=api("/import",{"action":"init","etag":etag})
+          with urllib.request.urlopen(urllib.request.Request(init["upload_url"],data=sql,method="PUT"),timeout=60) as r:
+              assert 200<=r.status<300
+          result=api("/import",{"action":"ingest","etag":etag,"filename":init["filename"]})
+          for _ in range(60):
+              if result.get("status")!="active":break
+              time.sleep(2)
+              result=api("/import",{"action":"poll","current_bookmark":result["at_bookmark"]})
+          assert result.get("status")=="complete" and result.get("success"),result.get("status")
+          check=api("/query",{"sql":"SELECT COUNT(*) AS n, SUM(id) AS total, SUM(length(payload)) AS bytes FROM import_probe","params":[]})
+          assert check[0]["results"]==[{"n":100,"total":5050,"bytes":20000}]
+          report={"import_meta":result["result"]["meta"],"verification":check[0]["results"],"verification_meta":check[0]["meta"],"target":target,"production_writes":0}
+          print(json.dumps(report))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("## Native import probe\n\n"+json.dumps(report,indent=2)+"\n")
+          PY
