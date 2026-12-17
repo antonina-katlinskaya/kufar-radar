@@ -236,9 +236,12 @@ def repack():
     for i in range(0,len(selected),20):
         group=selected[i:i+20]
         ids=",".join(str(int(x["rid"])) for x in group)
+        probe=query(MAIN,"SELECT rowid FROM kufar_ads_live NOT INDEXED WHERE rowid IN ("+ids+") AND present=0 AND json_type(raw_json,\'$._radar_raw_ref\')=\'object\'")
+        assert len(probe["results"])==len(group) and probe["meta"]["rows_read"]<=100
+        assert USAGE[MAIN]["reads"]+1000<=5000 and USAGE[MAIN]["writes"]+250<=2000
         # Recheck eligibility inside transaction; abort if any row changed status.
         sql=";".join([
-            "CREATE TABLE bir_repack_buffer AS SELECT rowid AS original_rowid,* FROM kufar_ads_live WHERE rowid IN ("+ids+") AND present=0 AND json_type(raw_json,'$._radar_raw_ref')='object'",
+            "CREATE TABLE bir_repack_buffer AS SELECT rowid AS original_rowid,* FROM kufar_ads_live NOT INDEXED WHERE rowid IN ("+ids+") AND present=0 AND json_type(raw_json,'$._radar_raw_ref')='object'",
             "CREATE TABLE bir_repack_guard(ok INTEGER NOT NULL CHECK(ok=1))",
             "INSERT INTO bir_repack_guard SELECT CASE WHEN COUNT(*)="+str(len(group))+" THEN 1 ELSE 0 END FROM bir_repack_buffer",
             "DELETE FROM kufar_ads_live WHERE rowid IN (SELECT original_rowid FROM bir_repack_buffer)",
