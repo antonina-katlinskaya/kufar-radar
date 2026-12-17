@@ -120,13 +120,16 @@ jobs:
                   for i in range(0,len(hashes),40):
                       group=hashes[i:i+40]
                       url="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database/"+dbid+"/query"
-                      body={"sql":"SELECT sha256,payload,payload_bytes FROM raw_payloads WHERE sha256 IN ("+",".join("?" for _ in group)+")","params":group}
-                      req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["CF_D1_API_TOKEN"]})
-                      try:
-                          with urllib.request.urlopen(req,timeout=60) as response:result=json.load(response)
-                      except urllib.error.HTTPError as e:raise RuntimeError("Archive read HTTP "+str(e.code)) from None
-                      assert result["success"] and result["result"][0]["success"]
-                      records=result["result"][0]["results"]
+                      from radar.raw_payload import read_archive_records
+                      def archive_query(sql, params):
+                          body={"sql":sql,"params":params}
+                          req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["CF_D1_API_TOKEN"]})
+                          try:
+                              with urllib.request.urlopen(req,timeout=60) as response:result=json.load(response)
+                          except urllib.error.HTTPError as e:raise RuntimeError("Archive read HTTP "+str(e.code)) from None
+                          assert result["success"] and result["result"][0]["success"]
+                          return result["result"][0]["results"]
+                      records=read_archive_records(archive_query,group)
                       assert len(records)==len(group)
                       for row in records:
                           payload=row["payload"].encode()
