@@ -82,7 +82,12 @@ def main():
     reads=sum(g["sum"]["rowsRead"] for g in today);writes=sum(g["sum"]["rowsWritten"] for g in today)
     rr=max(d[0] for d in days.values())+500000;wr=max(d[1] for d in days.values())+15000
     print(json.dumps({"daily_reads":reads,"daily_writes":writes,"reserve_reads":rr,"reserve_writes":wr,"pilot_reads":5000,"pilot_writes":2000}))
-    assert reads+rr+5000<=5000000 and writes+wr+2000<=100000,"Insufficient daily quota reserve"
+    if reads+rr+5000>5000000 or writes+wr+2000>100000:
+        print(json.dumps({"status":"skipped_quota","verified":False,"offloaded":0,"deleted_rows":0}))
+        print("::notice::Archive skipped safely: insufficient daily quota reserve")
+        if os.getenv("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("### Archive skipped safely: insufficient daily quota reserve\nNo payloads changed.\n")
+        return
     main_bytes=int(api("/"+MAIN)["file_size"])
     print(json.dumps({"main_bytes_before":main_bytes,"effective_offload_limit":limit}))
     # Bound physical reads using the existing inactive/observed index, even when no candidates remain.
