@@ -2,6 +2,36 @@ import httpx
 from datetime import datetime, timezone
 from .config import settings
 
+import atexit
+import json
+import re
+
+_usage = {}
+
+def _report_usage():
+    if _usage:
+        print(json.dumps({"radarD1Usage": _usage}, ensure_ascii=False), flush=True)
+
+atexit.register(_report_usage)
+
+def _record_usage(database_id, body, results):
+    total = _usage.setdefault(database_id, {"rowsRead": 0, "rowsWritten": 0, "missingMeta": 0, "operations": {}})
+    for i, statement in enumerate(body.get("batch", [body])):
+        sql = statement.get("sql", "")
+        verb = re.match(r"\s*(\w+)", sql)
+        table = re.search(r"\b(?:FROM|INTO|UPDATE|TABLE(?:\s+IF\s+NOT\s+EXISTS)?)\s+(\w+)", sql, re.I)
+        key = (verb.group(1).upper() if verb else "OTHER") + " " + (table.group(1) if table else "other")
+        op = total["operations"].setdefault(key, {"queries": 0, "rowsRead": 0, "rowsWritten": 0, "missingMeta": 0})
+        op["queries"] += 1
+        meta = results[i].get("meta", {}) if i < len(results) and isinstance(results[i], dict) else {}
+        if not isinstance(meta, dict) or not all(isinstance(meta.get(k), (int, float)) for k in ("rows_read", "rows_written")):
+            total["missingMeta"] += 1
+            op["missingMeta"] += 1
+            continue
+        for source, dest in (("rows_read", "rowsRead"), ("rows_written", "rowsWritten")):
+            total[dest] += meta[source]
+            op[dest] += meta[source]
+
 class D1:
     def __init__(self, database_id=None):
         missing = [k for k,v in {
@@ -19,8 +49,10 @@ class D1:
         with httpx.Client(timeout=60) as c:
             r = c.post(self.url, headers=self.headers, json=body)
             if r.status_code >= 400:
+                _record_usage(self.database_id, body, [])
                 raise RuntimeError(f'D1 API error {r.status_code}: {r.text[:1500]}')
             data = r.json()
+        _record_usage(self.database_id, body, data.get('result') or [])
         if not data.get('success'):
             raise RuntimeError(f'D1 error: {data.get("errors")}')
         return data.get('result') or []
