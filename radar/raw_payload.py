@@ -7,16 +7,48 @@ import json
 from .archive_shards import FIRST_ID as ARCHIVE_DB_ID, valid_name, resolve_archive
 ARCHIVE_NAME = "bir-raw-history-01"
 
+def read_archive_records(query, hashes):
+    """Read legacy or packed records, preserving original payload bytes."""
+    hashes = list(dict.fromkeys(hashes))
+    if not hashes:
+        return []
+    marks = ",".join("?" for _ in hashes)
+    records = query("SELECT sha256,payload,payload_bytes FROM raw_payloads WHERE sha256 IN ("+marks+")", hashes)
+    found = {r["sha256"]: r for r in records}
+    missing = [h for h in hashes if h not in found]
+    if missing:
+        schema = query("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('raw_payload_blocks','raw_payload_lookup')", [])
+        if {r["name"] for r in schema} != {"raw_payload_blocks","raw_payload_lookup"}:
+            raise ValueError("Archived raw payload missing")
+        marks = ",".join("?" for _ in missing)
+        links = query("SELECT sha256,block_id,position FROM raw_payload_lookup WHERE sha256 IN ("+marks+")", missing)
+        blocks = {}
+        for link in links:
+            bid = link["block_id"]
+            if bid not in blocks:
+                rows = query("SELECT hex(payload) AS h FROM raw_payload_blocks WHERE id=?", [bid])
+                if len(rows) != 1:
+                    raise ValueError("Archive block missing")
+                blocks[bid] = json.loads(gzip.decompress(bytes.fromhex(rows[0]["h"])))
+            pos = link["position"]
+            entries = blocks[bid]
+            if not isinstance(entries,list) or not isinstance(pos,int) or not 0 <= pos < len(entries):
+                raise ValueError("Invalid archive block position")
+            row = entries[pos]
+            if row["sha256"] != link["sha256"]:
+                raise ValueError("Archive block identity mismatch")
+            found[row["sha256"]] = row
+    if set(found) != set(hashes):
+        raise ValueError("Archived raw payload missing")
+    for row in found.values():
+        payload = row["payload"].encode("utf-8")
+        if len(payload) != row["payload_bytes"] or hashlib.sha256(payload).hexdigest() != row["sha256"]:
+            raise ValueError("Archived payload integrity mismatch")
+    return [found[h] for h in hashes]
+
 def read_archived_payload(sha256, archive=ARCHIVE_NAME):
     from .d1 import D1
-    rows = D1(database_id=resolve_archive(archive)).query(
-        "SELECT payload,payload_bytes FROM raw_payloads WHERE sha256=?", [sha256])
-    if len(rows) != 1:
-        raise ValueError("Archived raw payload missing")
-    payload = rows[0]["payload"]
-    if len(payload.encode("utf-8")) != rows[0]["payload_bytes"]:
-        raise ValueError("Archived payload length mismatch")
-    return payload
+    return read_archive_records(D1(database_id=resolve_archive(archive)).query, [sha256])[0]["payload"]
 
 def decode_raw(value, archive_reader=None, *, return_reader=None):
     obj = json.loads(value or '{}')
