@@ -58,8 +58,8 @@ def unpack(blob):
     return json.loads(gzip.decompress(AESGCM(derive(blob[4:20])).decrypt(blob[20:32],blob[32:],b"bir-payload-packet-v1")))
 def main():
     assert REPO=="antonina-katlinskaya/kufar-radar" and len(TOKEN)>=24
-    limit=int(os.environ.get("OFFLOAD_LIMIT","200"));assert 1<=limit<=200
-    # Increase only within the existing bounded 1100-row selection budget.
+    limit=int(os.environ.get("OFFLOAD_LIMIT","200"));assert 1<=limit<=2000
+    # Bound selection and reserve quota proportionally to the requested batch.
     # No extra scheduled executions; stop on any failed readback or backup gate.
     from notifications.storage_maintenance import request, iso
     from datetime import timedelta
@@ -83,8 +83,11 @@ def main():
     # Pilot reserve: median remaining usage over seven complete days, plus fixed safety margins.
     from statistics import median
     rr=int(median(d[0] for d in days.values()))+500000;wr=int(median(d[1] for d in days.values()))+15000
-    print(json.dumps({"daily_reads":reads,"daily_writes":writes,"reserve_reads":rr,"reserve_writes":wr,"pilot_reads":5000,"pilot_writes":2000}))
-    if reads+rr+5000>5000000 or writes+wr+2000>100000:
+    pages=max(10,(limit+99)//100*3)
+    read_budget=max(5000,pages*110+limit*10+100)
+    write_budget=max(2000,limit*5+100)
+    print(json.dumps({"daily_reads":reads,"daily_writes":writes,"reserve_reads":rr,"reserve_writes":wr,"pilot_reads":read_budget,"pilot_writes":write_budget}))
+    if reads+rr+read_budget>5000000 or writes+wr+write_budget>100000:
         print(json.dumps({"status":"skipped_quota","verified":False,"offloaded":0,"deleted_rows":0}))
         print("::notice::Archive skipped safely: insufficient daily quota reserve")
         if os.getenv("GITHUB_STEP_SUMMARY"):
@@ -98,7 +101,7 @@ def main():
     state=rows(MAIN,"SELECT value FROM service_state WHERE key=?",[key])
     cursor=json.loads(state[0]["value"]) if state else ["",0]
     selected=[]; scanned=0; next_cursor=cursor
-    for _ in range(10):
+    for _ in range(pages):
         # SQLite's tuple inequality rescans equal timestamps. Seek each range separately.
         prefix="SELECT rowid AS cursor_rowid,ad_id,raw_json,observed_at,present FROM kufar_ads_live INDEXED BY kufar_live_present_observed WHERE present=0 AND "
         page=query(MAIN,prefix+"observed_at=? AND rowid>? ORDER BY rowid LIMIT ?",[*next_cursor,100])
@@ -123,7 +126,7 @@ def main():
             break
     def save_cursor():
         query(MAIN,"INSERT INTO service_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[key,json.dumps(next_cursor),datetime.now(timezone.utc).isoformat()])
-    print(json.dumps({"selection_rows_read":scanned,"selected":len(selected),"selection_read_cap":1100}))
+    print(json.dumps({"selection_rows_read":scanned,"selected":len(selected),"selection_read_cap":pages*110}))
     if not selected:
         save_cursor()
         print(json.dumps({"verified":True,"offloaded":0,"deleted_rows":0,"reason":"no eligible inactive payloads"}));return
