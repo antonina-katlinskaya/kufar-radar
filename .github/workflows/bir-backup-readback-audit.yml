@@ -143,6 +143,50 @@ jobs:
               report["archive_pointers_verified"]=pointer_count
               report["archive_unique_payloads_verified"]=len(refs)
               report["archive_shards_verified"]=archives
+              # Manual local-only compaction rehearsal; never touches D1.
+              if os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch":
+                  def size():
+                      return db.execute("PRAGMA page_count").fetchone()[0]*db.execute("PRAGMA page_size").fetchone()[0]
+                  def fingerprint():
+                      schema=list(db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"))
+                      hashes={}
+                      for name in names:
+                          h=hashlib.sha256()
+                          for row in db.execute("SELECT * FROM "+q(name)+" ORDER BY "+",".join(str(i+1) for i in range(len(db.execute("PRAGMA table_info("+q(name)+")").fetchall())))):
+                              h.update(repr(row).encode("utf-8")+b"\\n")
+                          hashes[name]=h.hexdigest()
+                      return schema,hashes
+                  before=size()
+                  baseline=fingerprint()
+                  db.execute("VACUUM")
+                  assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+                  assert fingerprint()==baseline
+                  report["local_vacuum"]={"before":before,"after":size(),"saved":before-size(),"verified":True}
+                  # Rebuild only the target table in a separate local copy.
+                  target="kufar_ads_live"
+                  ddl=db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",(target,)).fetchone()[0]
+                  deps=list(db.execute("SELECT sql FROM sqlite_schema WHERE tbl_name=? AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type,name",(target,)))
+                  clone=sqlite3.connect(str(Path(tmp)/"table-rebuild.sqlite"))
+                  db.backup(clone)
+                  db.close()
+                  db=clone
+                  db.execute("PRAGMA foreign_keys=OFF")
+                  db.execute("PRAGMA auto_vacuum=FULL")
+                  db.execute("VACUUM")
+                  start=size()
+                  baseline=fingerprint()
+                  cols=[r[1] for r in db.execute("PRAGMA table_xinfo("+q(target)+")") if r[6]==0]
+                  fields=",".join(map(q,cols))
+                  db.execute("CREATE TEMP TABLE rehearsal_rows AS SELECT "+fields+" FROM "+q(target))
+                  db.execute("DROP TABLE "+q(target))
+                  db.execute(ddl)
+                  db.execute("INSERT INTO "+q(target)+" ("+fields+") SELECT "+fields+" FROM rehearsal_rows")
+                  for (sql,) in deps:db.execute(sql)
+                  db.execute("DROP TABLE rehearsal_rows")
+                  db.commit()
+                  assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+                  assert fingerprint()==baseline
+                  report["local_table_rebuild"]={"before":start,"after":size(),"saved":start-size(),"verified":True,"note":"Already compacted baseline; not a measurement of production fragmentation"}
               db.close()
           print(json.dumps(report,ensure_ascii=False))
           with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
