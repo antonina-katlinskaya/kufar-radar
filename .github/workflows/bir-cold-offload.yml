@@ -1,6 +1,11 @@
 name: Bir verified cold payload offload
 on:
   workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type pilot-100 to run physical repack only'
+        required: true
+        type: string
   push:
     branches: [main]
     paths: [".github/workflows/bir-cold-offload.yml", ".github/scripts/bir_cold_offload.py"]
@@ -14,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   offload:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }} # Manual pilot only; automatic runs remain paused
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm == 'pilot-100' }} # Manual pilot only; automatic runs remain paused
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -38,11 +43,11 @@ jobs:
           assert runs and runs[0]["conclusion"]=="success"
           assert datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(runs[0]["updatedAt"].replace("Z","+00:00"))<datetime.timedelta(days=2)
           PY
-      - name: Archive exact inactive payloads and verify independent release before source reference updates
+      - name: Physical repack of previously archived inactive rows only
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
           CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-          OFFLOAD_LIMIT: '2000'
+          REPACK_CONFIRM: ${{ inputs.confirm }}
         run: python .github/scripts/bir_cold_offload.py
