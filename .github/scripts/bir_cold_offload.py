@@ -203,10 +203,10 @@ def main():
 def repack():
     # Manual pilot only. All mutations in one D1 transaction per batch.
     assert REPO=="antonina-katlinskaya/kufar-radar"
-    assert os.environ.get("REPACK_CONFIRM") in ("pilot-100","pilot-1000")
+    assert os.environ.get("REPACK_CONFIRM") in ("pilot-100","pilot-500","pilot-1000")
     limit=int(os.environ["REPACK_CONFIRM"].split("-")[1])
-    read_budget=5000 if limit==100 else 50000
-    write_budget=2000 if limit==100 else 8000
+    read_budget={100:5000,500:25000,1000:50000}[limit]
+    write_budget={100:2000,500:4000,1000:8000}[limit]
     from notifications.storage_maintenance import request, iso
     now=datetime.now(timezone.utc)
     start=now.replace(hour=0,minute=0,second=0,microsecond=0)
@@ -229,7 +229,7 @@ def repack():
     cursor=int(state[0]["value"]) if state else 0
     # Bounded rowid range, no full-table scan.
     selected=[]
-    for _ in range(1 if limit==100 else 20):
+    for _ in range({100:1,500:10,1000:20}[limit]):
         page=query(MAIN,"SELECT rowid AS rid,present,raw_json FROM kufar_ads_live WHERE rowid>? ORDER BY rowid LIMIT 500",[cursor])
         assert page["meta"]["rows_read"]<=510
         for row in page["results"]:
