@@ -72,7 +72,7 @@ def main():
         assert 0<len(groups)<1000 and len({g["dimensions"]["datetimeHour"] for g in groups})==len(groups),"Incomplete quota inventory"
         return groups
     today=usage(start,now); previous=usage(start-timedelta(days=7),start)
-    # Reserve the maximum historical remaining daily usage, plus safety margin.
+    # Estimate remaining daily usage from historical hourly data.
     days={}
     for g in previous:
         h=datetime.fromisoformat(g["dimensions"]["datetimeHour"].replace("Z","+00:00"))
@@ -80,7 +80,9 @@ def main():
         if h.hour>=now.hour:d[0]+=g["sum"]["rowsRead"];d[1]+=g["sum"]["rowsWritten"]
     assert len(days)==7,"Incomplete historical quota inventory"
     reads=sum(g["sum"]["rowsRead"] for g in today);writes=sum(g["sum"]["rowsWritten"] for g in today)
-    rr=max(d[0] for d in days.values())+500000;wr=max(d[1] for d in days.values())+15000
+    # Pilot reserve: median remaining usage over seven complete days, plus fixed safety margins.
+    from statistics import median
+    rr=int(median(d[0] for d in days.values()))+500000;wr=int(median(d[1] for d in days.values()))+15000
     print(json.dumps({"daily_reads":reads,"daily_writes":writes,"reserve_reads":rr,"reserve_writes":wr,"pilot_reads":5000,"pilot_writes":2000}))
     if reads+rr+5000>5000000 or writes+wr+2000>100000:
         print(json.dumps({"status":"skipped_quota","verified":False,"offloaded":0,"deleted_rows":0}))
