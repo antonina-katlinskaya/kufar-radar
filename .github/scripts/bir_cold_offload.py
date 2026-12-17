@@ -11,6 +11,11 @@ MAIN="d8dd0219-8070-4f48-980d-312eba26209e"
 TOKEN=os.environ["CF_D1_API_TOKEN"]
 ROOT="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database"
 REPO=os.environ["GITHUB_REPOSITORY"]
+USAGE={}
+def meter(db,result):
+    m=result["meta"]; u=USAGE.setdefault(db,{"reads":0,"writes":0})
+    u["reads"]+=int(m["rows_read"]);u["writes"]+=int(m["rows_written"])
+    print(json.dumps({"offload_usage":USAGE}),flush=True)
 def sha(value):return hashlib.sha256(value).hexdigest()
 def api(path,body=None,full=False):
     req=urllib.request.Request(ROOT+path,data=None if body is None else json.dumps(body,ensure_ascii=False).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+TOKEN})
@@ -22,6 +27,7 @@ def api(path,body=None,full=False):
 def query(db,sql,params=()):
     r=api("/"+db+"/query",{"sql":sql,"params":list(params)})
     assert len(r)==1 and r[0]["success"]
+    meter(db,r[0])
     return r[0]
 def rows(db,sql,params=()):return query(db,sql,params)["results"]
 def batches(db,statements):
@@ -29,6 +35,7 @@ def batches(db,statements):
         group=statements[i:i+10]
         result=api("/"+db+"/query",{"batch":group})
         assert len(result)==len(group) and all(x["success"] for x in result)
+        for item in result:meter(db,item)
         yield from result
 def gh(*args):return subprocess.check_output(["gh",*args],text=True).strip()
 def projection(value):
@@ -54,6 +61,28 @@ def main():
     limit=int(os.environ.get("OFFLOAD_LIMIT","200"));assert 1<=limit<=200
     # Increase only within the existing bounded 1100-row selection budget.
     # No extra scheduled executions; stop on any failed readback or backup gate.
+    from notifications.storage_maintenance import request, iso
+    from datetime import timedelta
+    now=datetime.now(timezone.utc); start=now.replace(hour=0,minute=0,second=0,microsecond=0)
+    q="""query($accountTag: string!, $start: Time!, $end: Time!) { viewer { accounts(filter:{accountTag:$accountTag}) { d1AnalyticsAdaptiveGroups(limit:1000,filter:{datetime_geq:$start,datetime_lt:$end}) { dimensions { datetimeHour } sum { rowsRead rowsWritten } } } } }"""
+    def usage(a,b):
+        d=request("https://api.cloudflare.com/client/v4/graphql",os.environ["CF_D1_ANALYTICS_TOKEN"],{"query":q,"variables":{"accountTag":os.environ["CF_ACCOUNT_ID"],"start":iso(a),"end":iso(b)}})
+        assert not d.get("errors"),"Quota analytics failed"
+        groups=d["data"]["viewer"]["accounts"][0]["d1AnalyticsAdaptiveGroups"]
+        assert 0<len(groups)<1000 and len({g["dimensions"]["datetimeHour"] for g in groups})==len(groups),"Incomplete quota inventory"
+        return groups
+    today=usage(start,now); previous=usage(start-timedelta(days=7),start)
+    # Reserve the maximum historical remaining daily usage, plus safety margin.
+    days={}
+    for g in previous:
+        h=datetime.fromisoformat(g["dimensions"]["datetimeHour"].replace("Z","+00:00"))
+        d=days.setdefault(h.date(),[0,0])
+        if h.hour>=now.hour:d[0]+=g["sum"]["rowsRead"];d[1]+=g["sum"]["rowsWritten"]
+    assert len(days)==7,"Incomplete historical quota inventory"
+    reads=sum(g["sum"]["rowsRead"] for g in today);writes=sum(g["sum"]["rowsWritten"] for g in today)
+    rr=max(d[0] for d in days.values())+500000;wr=max(d[1] for d in days.values())+15000
+    print(json.dumps({"daily_reads":reads,"daily_writes":writes,"reserve_reads":rr,"reserve_writes":wr,"pilot_reads":5000,"pilot_writes":2000}))
+    assert reads+rr+5000<=5000000 and writes+wr+2000<=100000,"Insufficient daily quota reserve"
     main_bytes=int(api("/"+MAIN)["file_size"])
     print(json.dumps({"main_bytes_before":main_bytes,"effective_offload_limit":limit}))
     # Bound physical reads using the existing inactive/observed index, even when no candidates remain.
@@ -104,6 +133,7 @@ def main():
         lambda dbid:api("/"+dbid),
         lambda dbid,schema:query(dbid,schema),
         sum(len(v.encode("utf-8")) for v in by_hash.values()))
+    archive_before=int(api("/"+ARCHIVE)["file_size"])
     inserts=[{"sql":"INSERT OR IGNORE INTO raw_payloads(sha256,payload,payload_bytes,created_at) VALUES(?,?,?,?)","params":[h,v,len(v.encode()),stamp]} for h,v in by_hash.items()]
     list(batches(ARCHIVE,inserts))
     hashes=list(by_hash)
@@ -158,5 +188,6 @@ def main():
     assert len(changed)<=len(entries)
     assert len(set(changed))==len(changed)
     save_cursor()
+    print(json.dumps({"main_before":main_bytes,"main_after":int(api("/"+MAIN)["file_size"]),"archive_before":archive_before,"archive_after":int(api("/"+ARCHIVE)["file_size"]),"actual_usage":USAGE}))
     print(json.dumps({"verified":True,"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"changed_identities_verified":len(changed),"global_count_check":"independent_backup_audit","archive_db":ARCHIVE_NAME,"archive_created":created,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
 if __name__=="__main__":main()
