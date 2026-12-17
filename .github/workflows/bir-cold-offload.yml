@@ -16,7 +16,7 @@ jobs:
   offload:
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }} # Manual pilot only; automatic runs remain paused
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
         with:
@@ -44,5 +44,5 @@ jobs:
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
           CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-          OFFLOAD_LIMIT: '100'
+          OFFLOAD_LIMIT: '2000'
         run: python .github/scripts/bir_cold_offload.py
