@@ -27,13 +27,16 @@ jobs:
           python-version: "3.12"
       - name: Install encryption and current SQLite restoration engine
         run: |
-          python -m pip install cryptography pysqlite3==0.6.0 httpx
+          python -m pip install cryptography pysqlite3==0.6.0 httpx pytest
           python - <<'PY'
           import pysqlite3 as sqlite3
           db=sqlite3.connect(":memory:")
           assert db.execute("SELECT unistr('\\0041')").fetchone()[0]=="A"
           print("SQLite restore engine:",sqlite3.sqlite_version)
           PY
+      - name: Run packed archive codec and idempotent writer integration tests
+        run: |
+          python -m pytest -q tests/test_raw_payload.py
       - name: Download stored encrypted backup
         env:
           GH_TOKEN: ${{ github.token }}
