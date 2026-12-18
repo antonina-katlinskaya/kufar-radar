@@ -102,7 +102,7 @@ def page_details(path, objects):
         try:
             with driver.connect("file:" + str(path) + "?mode=ro", uri=True) as stat:
                 data = list(stat.execute("SELECT name,SUM(pgsize),SUM(unused) FROM dbstat GROUP BY name"))
-                owners = {n: tbl for typ, n, tbl, ddl in objects}
+                owners = dict(stat.execute("SELECT name,tbl_name FROM sqlite_schema"))
                 totals = {}
                 for n, pg, unused in data:
                     owner = owners.get(n, n)
@@ -122,6 +122,7 @@ def replay(source_path, destination_path, parts_dir):
     dest.execute("PRAGMA page_size=" + str(source.execute("PRAGMA page_size").fetchone()[0]))
     dest.execute("PRAGMA auto_vacuum=FULL")
     dest.execute("PRAGMA foreign_keys=OFF")
+    dest.execute("PRAGMA synchronous=OFF")  # disposable local file; each part is still atomic
     assert source.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     original_schema = schema(source)
     assert not any(typ=="table" and ddl and "CREATE VIRTUAL TABLE" in ddl.upper() for typ,n,tbl,ddl in original_schema)
@@ -140,7 +141,7 @@ def replay(source_path, destination_path, parts_dir):
         n = len(parts) + 1
         path = parts_dir / ("part-%04d.sql"%n)
         path.write_bytes(sql)
-        dest.executescript(sql.decode())
+        dest.executescript("BEGIN;\n" + sql.decode() + "COMMIT;\n")
         dest.commit()
         parts.append({"part":n,"stage":stage,"table":table,"rows":rows,
                       "estimated_row_and_index_writes":estimated_writes,
@@ -170,6 +171,7 @@ def replay(source_path, destination_path, parts_dir):
         expected = digest(source,table,fingerprint_fields,keys)
         actual = digest(dest,table,fingerprint_fields,keys)
         assert expected == actual and expected[0]==count, "Table fingerprint mismatch: "+table
+        print("REPLAYED", table, count, flush=True)
         results.append({"table":table,"rows":count,"indexes_per_row_upper_model":nindexes,
                         "estimated_row_and_index_writes":count*cost,"snapshot_sha256":expected[1]})
     # Triggers are installed only after data replay: prevents synthetic history.
@@ -212,6 +214,9 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--backup",required=True)
     parser.add_argument("--report",required=True)
+    parser.add_argument("--emit-part",type=int)
+    parser.add_argument("--emit-to")
+    parser.add_argument("--expected-part-sha")
     args=parser.parse_args()
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     raw=Path(args.backup).read_bytes()
@@ -229,6 +234,12 @@ def main():
         report["encrypted_backup_sha256"]=hashlib.sha256(raw).hexdigest()
         report["backup_run_id"]=os.environ.get("BACKUP_RUN_ID")
         Path(args.report).write_text(json.dumps(report,indent=2),encoding="utf-8")
+        if args.emit_part is not None:
+            assert args.emit_to and args.expected_part_sha, "Explicit part destination and verified digest required"
+            part=next(x for x in report["parts"] if x["part"]==args.emit_part)
+            payload=(parts/("part-%04d.sql"%args.emit_part)).read_bytes()
+            assert hashlib.sha256(payload).hexdigest()==part["sha256"]==args.expected_part_sha
+            with open(args.emit_to,"xb") as out: out.write(payload)
         print(json.dumps({k:v for k,v in report.items() if k not in ("parts","tables","source_pages","candidate_pages")},ensure_ascii=False))
         print("TABLE_SUMMARY",json.dumps([{k:v for k,v in x.items() if k!="snapshot_sha256"} for x in report["tables"]]))
         if report["candidate_pages"]["available"]:
