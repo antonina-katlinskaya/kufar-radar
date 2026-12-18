@@ -1,6 +1,6 @@
 import unittest
 import json, gzip, base64, hashlib
-from radar.raw_payload import decode_raw, read_archive_records
+from radar.raw_payload import decode_raw, read_archive_records, encode_archive_block, decode_archive_block
 from notifications.price_alerts import contact, listing_date
 from radar.years import kufar_year
 
@@ -52,3 +52,24 @@ class PackedArchiveTests(unittest.TestCase):
         db.execute("UPDATE raw_payload_lookup SET position=1 WHERE sha256=?",(b["sha256"],))
         with self.assertRaises(ValueError):
             read_archive_records(query,[b["sha256"]])
+
+
+class ArchiveBlockCodecTests(unittest.TestCase):
+    def test_deterministic_lossless_block_and_corruption(self):
+        rows=[]
+        for value in ('{"title":"Квартира","price":100}','{"title":"Дом","price":200}'):
+            raw=value.encode("utf-8")
+            rows.append({"sha256":hashlib.sha256(raw).hexdigest(),"payload":value,"payload_bytes":len(raw),"created_at":"2026-12-18T00:00:00Z"})
+        packed=encode_archive_block(rows)
+        self.assertEqual(packed,encode_archive_block(rows))
+        self.assertEqual(decode_archive_block(packed),rows)
+        bad=list(rows)
+        bad[0]=dict(bad[0],payload=bad[0]["payload"]+" ")
+        with self.assertRaises(ValueError):
+            encode_archive_block(bad)
+        corrupt=bytearray(packed)
+        corrupt[-1]^=1
+        with self.assertRaises(Exception):
+            decode_archive_block(bytes(corrupt))
+        with self.assertRaises(ValueError):
+            encode_archive_block([])
