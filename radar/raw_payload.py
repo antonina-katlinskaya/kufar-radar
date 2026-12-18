@@ -41,6 +41,46 @@ def decode_archive_block(blob):
     return rows
 
 
+
+def store_packed_records(query, batches, records):
+    """Idempotently store verified payloads as gzip blocks; retain legacy rows."""
+    query("CREATE TABLE IF NOT EXISTS raw_payload_blocks(id INTEGER PRIMARY KEY,payload BLOB NOT NULL)", [])
+    query("CREATE TABLE IF NOT EXISTS raw_payload_lookup(sha256 TEXT PRIMARY KEY,block_id INTEGER NOT NULL,position INTEGER NOT NULL) WITHOUT ROWID", [])
+    hashes=list(dict.fromkeys(row["sha256"] for row in records))
+    if len(hashes)!=len(records):
+        raise ValueError("Duplicate payload hash in input batch")
+    existing=set()
+    for i in range(0,len(hashes),40):
+        group=hashes[i:i+40]
+        marks=",".join("?" for _ in group)
+        found=query("SELECT sha256 FROM raw_payloads WHERE sha256 IN ("+marks+") UNION SELECT sha256 FROM raw_payload_lookup WHERE sha256 IN ("+marks+")",group+group)
+        existing.update(x["sha256"] for x in found)
+    if existing:
+        verified=read_archive_records(query,[h for h in hashes if h in existing])
+        by_hash={x["sha256"]:x for x in verified}
+        for row in records:
+            if row["sha256"] in existing:
+                old=by_hash[row["sha256"]]
+                if old["payload"]!=row["payload"] or old["payload_bytes"]!=row["payload_bytes"]:
+                    raise ValueError("Archive hash collision or corrupt existing entry")
+    fresh=[row for row in records if row["sha256"] not in existing]
+    inserted=0
+    for offset in range(0,len(fresh),10):
+        group=fresh[offset:offset+10]
+        packed=encode_archive_block(group)
+        next_id=query("SELECT COALESCE(MAX(id),0)+1 AS id FROM raw_payload_blocks",[])[0]["id"]
+        query("INSERT INTO raw_payload_blocks(id,payload) VALUES(?,X'"+packed.hex()+"')",[next_id])
+        statements=[{"sql":"INSERT INTO raw_payload_lookup(sha256,block_id,position) VALUES(?,?,?)","params":[row["sha256"],next_id,pos]} for pos,row in enumerate(group)]
+        list(batches(statements))
+        inserted+=len(group)
+    restored=read_archive_records(query,hashes)
+    by_hash={x["sha256"]:x for x in restored}
+    for row in records:
+        item=by_hash[row["sha256"]]
+        if item["payload"]!=row["payload"] or item["payload_bytes"]!=row["payload_bytes"]:
+            raise ValueError("Packed archive readback mismatch")
+    return {"existing":len(existing),"newly_packed":inserted,"verified":len(restored)}
+
 def read_archive_records(query, hashes):
     """Read legacy or packed records, preserving original payload bytes."""
     hashes = list(dict.fromkeys(hashes))
