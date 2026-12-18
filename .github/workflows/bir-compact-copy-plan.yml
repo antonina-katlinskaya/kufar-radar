@@ -1,0 +1,63 @@
+name: Bir compact copy - staged migration plan
+on:
+  workflow_dispatch:
+    inputs:
+      backup_run:
+        description: "Successful encrypted backup run ID (default: verified Dec 18 snapshot)"
+        required: false
+        type: string
+        default: "50226566119"
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-compact-copy-plan.yml", ".github/scripts/bir_compact_copy_plan.py"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bir-compact-copy-plan
+  cancel-in-progress: false
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install local restoration engine
+        run: python -m pip install cryptography pysqlite3==0.6.0
+      - name: Fetch exact successful encrypted backup; no live export
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_RUN: ${{ inputs.backup_run }}
+        run: |
+          set -eu
+          BACKUP_RUN_ID="${REQUESTED_RUN:-50226566119}"
+          [[ "$BACKUP_RUN_ID" =~ ^[0-9]+$ ]]
+          gh run view "$BACKUP_RUN_ID" -R "$GITHUB_REPOSITORY" --json workflowName,conclusion,headBranch --jq 'select(.workflowName == "bir-encrypted-backup" and .conclusion == "success" and .headBranch == "main") | .conclusion' | grep -x success
+          gh run download "$BACKUP_RUN_ID" -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+          echo "BACKUP_RUN_ID=$BACKUP_RUN_ID" >> "$GITHUB_ENV"
+      - name: Build and replay bounded SQL parts in a new local database
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: python .github/scripts/bir_compact_copy_plan.py --backup backup/bir-backup.enc --report compact-copy-plan.json
+      - name: Save aggregate migration manifest (no plaintext records or SQL)
+        uses: actions/upload-artifact@v4
+        with:
+          name: bir-compact-copy-plan
+          path: compact-copy-plan.json
+          retention-days: 14
+          if-no-files-found: error
+      - name: Report migration size and estimated write cost
+        run: |
+          python - <<'PY'
+          import json,os
+          with open("compact-copy-plan.json") as f: r=json.load(f)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("## Staged compact-copy plan (local replay; no D1 changes)\n")
+              for k in ("backup_run_id","source_rows","source_bytes","replayed_bytes","tables_count","data_parts","part_count","estimated_row_and_index_writes","production_reads","production_writes"):
+                  f.write(f"- {k}: {r[k]}\n")
+              f.write("\nRemote native import and live catch-up remain explicit gates. The write model is not approval to spend quota.\n")
+          PY
