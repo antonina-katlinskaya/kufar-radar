@@ -1,6 +1,6 @@
 import unittest
 import json, gzip, base64, hashlib
-from radar.raw_payload import decode_raw, read_archive_records, encode_archive_block, decode_archive_block
+from radar.raw_payload import decode_raw, read_archive_records, encode_archive_block, decode_archive_block, store_packed_records
 from notifications.price_alerts import contact, listing_date
 from radar.years import kufar_year
 
@@ -73,3 +73,45 @@ class ArchiveBlockCodecTests(unittest.TestCase):
             decode_archive_block(bytes(corrupt))
         with self.assertRaises(ValueError):
             encode_archive_block([])
+
+
+class PackedArchiveWriterTests(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        self.db=sqlite3.connect(":memory:")
+        self.db.row_factory=sqlite3.Row
+        self.db.execute("CREATE TABLE raw_payloads(sha256 TEXT PRIMARY KEY,payload TEXT NOT NULL,payload_bytes INTEGER NOT NULL,created_at TEXT NOT NULL)")
+        self.query=lambda sql,params: [dict(r) for r in self.db.execute(sql,params)]
+        def batches(statements):
+            for item in statements:
+                cur=self.db.execute(item["sql"],item["params"])
+                yield {"meta":{"changes":cur.rowcount}}
+        self.batches=batches
+        self.records=[]
+        for i in range(13):
+            payload=json.dumps({"id":i,"title":"Минск квартира","details":[1,2,3]},ensure_ascii=False,separators=(",",":"))
+            raw=payload.encode("utf-8")
+            self.records.append({"sha256":hashlib.sha256(raw).hexdigest(),"payload":payload,"payload_bytes":len(raw),"created_at":"2026-12-18T00:00:00Z"})
+        legacy=self.records[0]
+        self.db.execute("INSERT INTO raw_payloads VALUES (?,?,?,?)",(legacy["sha256"],legacy["payload"],legacy["payload_bytes"],legacy["created_at"]))
+
+    def test_mixed_write_is_lossless_and_idempotent(self):
+        first=store_packed_records(self.query,self.batches,self.records)
+        self.assertEqual(first,{"existing":1,"newly_packed":12,"verified":13})
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM raw_payloads").fetchone()[0],1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM raw_payload_blocks").fetchone()[0],2)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM raw_payload_lookup").fetchone()[0],12)
+        restored=read_archive_records(self.query,[r["sha256"] for r in self.records])
+        self.assertEqual([x["payload"] for x in restored],[x["payload"] for x in self.records])
+        second=store_packed_records(self.query,self.batches,self.records)
+        self.assertEqual(second,{"existing":13,"newly_packed":0,"verified":13})
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM raw_payload_blocks").fetchone()[0],2)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM raw_payload_lookup").fetchone()[0],12)
+
+    def test_rejects_duplicate_input_and_existing_hash_mismatch(self):
+        with self.assertRaises(ValueError):
+            store_packed_records(self.query,self.batches,[self.records[1],self.records[1]])
+        store_packed_records(self.query,self.batches,self.records[:2])
+        changed=dict(self.records[1],payload=self.records[1]["payload"]+" ")
+        with self.assertRaises(ValueError):
+            store_packed_records(self.query,self.batches,[changed])
