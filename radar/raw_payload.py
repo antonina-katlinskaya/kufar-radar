@@ -7,6 +7,40 @@ import json
 from .archive_shards import FIRST_ID as ARCHIVE_DB_ID, valid_name, resolve_archive
 ARCHIVE_NAME = "bir-raw-history-01"
 
+def encode_archive_block(records):
+    """Encode verified immutable archive rows as one deterministic gzip block."""
+    normalized=[]
+    seen=set()
+    for row in records:
+        payload=row["payload"]
+        raw=payload.encode("utf-8")
+        digest=hashlib.sha256(raw).hexdigest()
+        if digest != row["sha256"] or len(raw) != row["payload_bytes"]:
+            raise ValueError("Archive block input integrity mismatch")
+        if digest in seen:
+            raise ValueError("Duplicate payload in archive block")
+        seen.add(digest)
+        normalized.append({"sha256":digest,"payload":payload,"payload_bytes":len(raw),"created_at":row["created_at"]})
+    if not normalized:
+        raise ValueError("Empty archive block")
+    body=json.dumps(normalized,ensure_ascii=False,separators=(",",":")).encode("utf-8")
+    return gzip.compress(body,compresslevel=9,mtime=0)
+
+
+def decode_archive_block(blob):
+    """Decode a packed block and verify every original payload."""
+    rows=json.loads(gzip.decompress(blob))
+    if not isinstance(rows,list) or not rows:
+        raise ValueError("Invalid archive block")
+    seen=set()
+    for row in rows:
+        raw=row["payload"].encode("utf-8")
+        if len(raw)!=row["payload_bytes"] or hashlib.sha256(raw).hexdigest()!=row["sha256"] or row["sha256"] in seen:
+            raise ValueError("Archive block integrity mismatch")
+        seen.add(row["sha256"])
+    return rows
+
+
 def read_archive_records(query, hashes):
     """Read legacy or packed records, preserving original payload bytes."""
     hashes = list(dict.fromkeys(hashes))
