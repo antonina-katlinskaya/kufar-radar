@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from radar.archive_shards import provision
+from radar.raw_payload import encode_archive_block, read_archive_records
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MAIN="d8dd0219-8070-4f48-980d-312eba26209e"
@@ -38,6 +39,46 @@ def batches(db,statements):
         for item in result:meter(db,item)
         yield from result
 def gh(*args):return subprocess.check_output(["gh",*args],text=True).strip()
+
+def store_packed_records(db, records):
+    """Idempotently store new payloads in gzip blocks; retain legacy rows untouched."""
+    query(db,"CREATE TABLE IF NOT EXISTS raw_payload_blocks(id INTEGER PRIMARY KEY,payload BLOB NOT NULL)")
+    query(db,"CREATE TABLE IF NOT EXISTS raw_payload_lookup(sha256 TEXT PRIMARY KEY,block_id INTEGER NOT NULL,position INTEGER NOT NULL) WITHOUT ROWID")
+    hashes=list(dict.fromkeys(row["sha256"] for row in records))
+    existing=set()
+    for i in range(0,len(hashes),40):
+        group=hashes[i:i+40]
+        marks=",".join("?" for _ in group)
+        found=rows(db,"SELECT sha256 FROM raw_payloads WHERE sha256 IN ("+marks+") UNION SELECT sha256 FROM raw_payload_lookup WHERE sha256 IN ("+marks+")",group+group)
+        existing.update(x["sha256"] for x in found)
+    # Existing legacy or packed entries must be readable and byte-identical.
+    def archive_query(sql,params):
+        return rows(db,sql,params)
+    if existing:
+        verified=read_archive_records(archive_query,[h for h in hashes if h in existing])
+        by_hash={x["sha256"]:x for x in verified}
+        for row in records:
+            if row["sha256"] in existing:
+                old=by_hash[row["sha256"]]
+                assert old["payload"]==row["payload"] and old["payload_bytes"]==row["payload_bytes"],"Archive hash collision or corrupt existing entry"
+    fresh=[row for row in records if row["sha256"] not in existing]
+    inserted=0
+    for offset in range(0,len(fresh),10):
+        group=fresh[offset:offset+10]
+        packed=encode_archive_block(group)
+        next_id=rows(db,"SELECT COALESCE(MAX(id),0)+1 AS id FROM raw_payload_blocks")[0]["id"]
+        hex_blob=packed.hex()
+        query(db,"INSERT INTO raw_payload_blocks(id,payload) VALUES(?,X'"+hex_blob+"')",[next_id])
+        statements=[{"sql":"INSERT INTO raw_payload_lookup(sha256,block_id,position) VALUES(?,?,?)","params":[row["sha256"],next_id,pos]} for pos,row in enumerate(group)]
+        list(batches(db,statements))
+        inserted+=len(group)
+    all_rows=read_archive_records(archive_query,hashes)
+    by_hash={x["sha256"]:x for x in all_rows}
+    for row in records:
+        restored=by_hash[row["sha256"]]
+        assert restored["payload"]==row["payload"] and restored["payload_bytes"]==row["payload_bytes"]
+    return {"existing":len(existing),"newly_packed":inserted,"verified":len(all_rows)}
+
 def projection(value):
     obj=json.loads(value)
     assert isinstance(obj,dict) and "_radar_raw_ref" not in obj
@@ -144,16 +185,8 @@ def main():
         lambda dbid,schema:query(dbid,schema),
         sum(len(v.encode("utf-8")) for v in by_hash.values()))
     archive_before=int(api("/"+ARCHIVE)["file_size"])
-    inserts=[{"sql":"INSERT OR IGNORE INTO raw_payloads(sha256,payload,payload_bytes,created_at) VALUES(?,?,?,?)","params":[h,v,len(v.encode()),stamp]} for h,v in by_hash.items()]
-    list(batches(ARCHIVE,inserts))
-    hashes=list(by_hash)
-    for i in range(0,len(hashes),40):
-        group=hashes[i:i+40]
-        read=rows(ARCHIVE,"SELECT sha256,payload,payload_bytes FROM raw_payloads WHERE sha256 IN ("+",".join("?" for _ in group)+")",group)
-        assert len(read)==len(group)
-        for r in read:
-            assert r["payload"]==by_hash[r["sha256"]] and len(r["payload"].encode())==r["payload_bytes"]
-            assert sha(r["payload"].encode())==r["sha256"]
+    archive_records=[{"sha256":h,"payload":v,"payload_bytes":len(v.encode()),"created_at":stamp} for h,v in by_hash.items()]
+    archive_write=store_packed_records(ARCHIVE,archive_records)
     # Independent permanent encrypted packet MUST be downloaded and verified
     # before any source reference is changed.
     package={"v":1,"archive":ARCHIVE_NAME,"created":stamp,"entries":entries}
@@ -199,7 +232,7 @@ def main():
     assert len(set(changed))==len(changed)
     save_cursor()
     print(json.dumps({"main_before":main_bytes,"main_after":int(api("/"+MAIN)["file_size"]),"archive_before":archive_before,"archive_after":int(api("/"+ARCHIVE)["file_size"]),"actual_usage":USAGE}))
-    print(json.dumps({"verified":True,"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"changed_identities_verified":len(changed),"global_count_check":"independent_backup_audit","archive_db":ARCHIVE_NAME,"archive_created":created,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
+    print(json.dumps({"verified":True,"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"changed_identities_verified":len(changed),"global_count_check":"independent_backup_audit","archive_db":ARCHIVE_NAME,"archive_created":created,"archive_write":archive_write,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
 def repack():
     # Manual pilot only. All mutations in one D1 transaction per batch.
     assert REPO=="antonina-katlinskaya/kufar-radar"
