@@ -115,3 +115,33 @@ class PackedArchiveWriterTests(unittest.TestCase):
         changed=dict(self.records[1],payload=self.records[1]["payload"]+" ")
         with self.assertRaises(ValueError):
             store_packed_records(self.query,self.batches,[changed])
+
+
+class PackedArchiveSizeTests(unittest.TestCase):
+    def test_packed_storage_reduces_sqlite_pages_for_representative_history(self):
+        import sqlite3
+        records=[]
+        for i in range(100):
+            payload=json.dumps({"ad_id":100000+i,"category":1010,"title":"Квартира в Минске","description":"Просторная квартира рядом с метро. "*12,"ad_parameters":[{"p":"size","v":"48.6"},{"p":"rooms","v":2}],"update_time":"2026-12-18T00:00:00Z","features":["лифт","балкон","ремонт"]},ensure_ascii=False,separators=(",",":"))
+            raw=payload.encode("utf-8")
+            records.append({"sha256":hashlib.sha256(raw).hexdigest(),"payload":payload,"payload_bytes":len(raw),"created_at":"2026-12-18T00:00:00Z"})
+        legacy=sqlite3.connect(":memory:")
+        packed=sqlite3.connect(":memory:")
+        for db in (legacy,packed):
+            db.execute("PRAGMA page_size=4096")
+        legacy.execute("CREATE TABLE raw_payloads(sha256 TEXT PRIMARY KEY,payload TEXT NOT NULL,payload_bytes INTEGER NOT NULL,created_at TEXT NOT NULL) WITHOUT ROWID")
+        legacy.executemany("INSERT INTO raw_payloads VALUES(?,?,?,?)",[(r["sha256"],r["payload"],r["payload_bytes"],r["created_at"]) for r in records])
+        packed.executescript("CREATE TABLE raw_payload_blocks(id INTEGER PRIMARY KEY,payload BLOB NOT NULL); CREATE TABLE raw_payload_lookup(sha256 TEXT PRIMARY KEY,block_id INTEGER NOT NULL,position INTEGER NOT NULL) WITHOUT ROWID;")
+        for offset in range(0,len(records),10):
+            group=records[offset:offset+10]
+            block_id=offset//10+1
+            packed.execute("INSERT INTO raw_payload_blocks VALUES(?,?)",(block_id,encode_archive_block(group)))
+            packed.executemany("INSERT INTO raw_payload_lookup VALUES(?,?,?)",[(r["sha256"],block_id,pos) for pos,r in enumerate(group)])
+        for db in (legacy,packed):
+            db.commit()
+            db.execute("VACUUM")
+        legacy_bytes=legacy.execute("PRAGMA page_count").fetchone()[0]*legacy.execute("PRAGMA page_size").fetchone()[0]
+        packed_bytes=packed.execute("PRAGMA page_count").fetchone()[0]*packed.execute("PRAGMA page_size").fetchone()[0]
+        self.assertLess(packed_bytes,legacy_bytes)
+        self.assertEqual(packed.execute("SELECT COUNT(*) FROM raw_payload_lookup").fetchone()[0],100)
+        self.assertEqual(len(decode_archive_block(packed.execute("SELECT payload FROM raw_payload_blocks WHERE id=1").fetchone()[0])),10)
