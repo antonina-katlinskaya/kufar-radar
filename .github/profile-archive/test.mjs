@@ -79,3 +79,45 @@ if(process.env.PROFILE_FIXTURE){
  if(count(d,'compact_profile_lookup')!==118||count(d,'compact_profile_blocks')!==1||count(d,'kufar_profiles')!==10)throw Error('Actual sample cardinality mismatch');
  console.log('ACTUAL_SNAPSHOT_SHADOW_OK: 128 exact lookups, 10 transactional restores, 118 retained lookups; no D1 requests');
 }
+// Grouped lookup coexists with previously imported direct archive blocks.
+function createBuckets(db){
+ db.raw.exec("CREATE TABLE compact_profile_buckets(bucket_id INTEGER NOT NULL,block_number INTEGER NOT NULL,membership BLOB NOT NULL,membership_sha256 TEXT NOT NULL,payload BLOB NOT NULL,sha256 TEXT NOT NULL,row_count INTEGER NOT NULL,PRIMARY KEY(bucket_id,block_number)) WITHOUT ROWID");
+}
+const sha=x=>createHash('sha256').update(x).digest('hex');
+function tag(account){const h=createHash('sha256').update(account).digest();return {bucket:(h[0]<<4)|(h[1]>>4),bytes:h.subarray(0,8)}}
+function putBuckets(db,rows){
+ const groups=new Map();
+ for(const r of rows){const {bucket}=tag(r[2]);if(!groups.has(bucket))groups.set(bucket,[]);groups.get(bucket).push(r);}
+ for(const [bucket,group] of groups){
+   for(let i=0;i<group.length;i+=128){
+     const part=group.slice(i,i+128),raw=Buffer.from(JSON.stringify(part));
+     const membership=Buffer.concat(part.map(r=>tag(r[2]).bytes).sort(Buffer.compare));
+     db.raw.prepare("INSERT INTO compact_profile_buckets VALUES(?,?,?,?,?,?,?)").run(bucket,i/128,membership,sha(membership),gzipSync(raw),sha(raw),part.length);
+   }
+ }
+}
+const mixed=dbAdapter();createBuckets(mixed);put(mixed,1,[makeRow(11,'direct')]);putBuckets(mixed,[makeRow(12,'grouped'),makeRow(13,'grouped2')]);hot(mixed,'hot-mixed');
+const mixedAccounts=await marketAccounts(mixed,new Map([['1',{account_id:'direct'}],['2',{account_id:'grouped'}],['3',{account_id:'hot-mixed'}],['4',{account_id:'no-such'}]]));
+assert.deepEqual([...mixedAccounts.known],['account:hot-mixed']);assert.equal(mixedAccounts.archive.size,2);
+assert.equal(mixedAccounts.archive.get('account:grouped').kind,'bucket');
+await mixed.batch([ad(mixed,'g-ad','account:grouped'),...linkedArchivedProfile(mixed,mixedAccounts.archive.get('account:grouped'),'g-ad','account:grouped')]);
+assert.equal(count(mixed,'compact_profile_buckets'),2);assert.equal(count(mixed,'kufar_profiles'),2);
+const afterMixed=await marketAccounts(mixed,new Map([['1',{account_id:'grouped'}]]));assert.equal(afterMixed.archive.size,0);assert.equal(afterMixed.known.size,1);
+const groupedStale=await archivedProfiles(mixed,['account:grouped2']);mixed.raw.prepare('DELETE FROM compact_profile_buckets WHERE bucket_id=?').run(tag('grouped2').bucket);
+await assert.rejects(mixed.batch([ad(mixed,'g-stale','account:grouped2'),...linkedArchivedProfile(mixed,groupedStale.get('account:grouped2'),'g-stale','account:grouped2')]));
+assert.equal(mixed.raw.prepare("SELECT COUNT(*) n FROM kufar_ads_live WHERE ad_id='g-stale'").get().n,0);
+const corrupt=dbAdapter();createBuckets(corrupt);putBuckets(corrupt,[makeRow(14,'broken-member')]);corrupt.raw.exec("UPDATE compact_profile_buckets SET membership_sha256='broken'");
+await assert.rejects(archivedProfiles(corrupt,['account:broken-member']),/membership checksum/);
+console.log('BUCKET_SHADOW_OK: mixed direct/grouped archive, exact lookup, hot precedence, stale rollback, corrupted membership rejected');
+if(process.env.PROFILE_FIXTURE){
+ const {readFileSync}=await import('node:fs');const f=JSON.parse(readFileSync(process.env.PROFILE_FIXTURE,'utf8'));
+ const d=dbAdapter();createBuckets(d);put(d,1,f.rows.slice(0,32));putBuckets(d,f.rows.slice(32));
+ const all=await archivedProfiles(d,f.rows.map(r=>r[1]));
+ if(all.size!==128||!f.rows.every(r=>JSON.stringify(all.get(r[1])?.row)===JSON.stringify(r)))throw Error('Real mixed archive exact lookup mismatch');
+ for(const [i,r] of f.rows.slice(32,42).entries()){
+   const id='g-real-'+i;await d.batch([ad(d,id,r[1]),...linkedArchivedProfile(d,all.get(r[1]),id,r[1])]);
+   const actual=d.raw.prepare('SELECT profile_id,account_id,company,contact_names,profile_url,source,enabled,first_seen,last_seen FROM kufar_profiles WHERE profile_id=?').get(r[1]);
+   if(JSON.stringify(Object.values(actual))!==JSON.stringify(r.slice(1)))throw Error('Real grouped profile restored value mismatch');
+ }
+ console.log('ACTUAL_MIXED_ARCHIVE_OK: 32 direct plus 96 grouped exact lookups; 10 grouped transactional restores');
+}
