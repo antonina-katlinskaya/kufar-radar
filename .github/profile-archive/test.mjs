@@ -50,6 +50,18 @@ assert.equal(db.raw.prepare("SELECT COUNT(*) n FROM kufar_ads_live WHERE ad_id='
 // Corruption and wrong lookup fail closed, never silently treat as unfound.
 put(db,2,[makeRow(3,'broken')],true);await assert.rejects(archivedProfiles(db,['account:broken']),/checksum/);
 db.raw.prepare('INSERT INTO compact_profile_lookup VALUES(?,?,?)').run('wrong',1,1);await assert.rejects(archivedProfiles(db,['account:wrong']),/identity/);
+// A stale lookup removed before the batch without materializing the profile must abort.
+const stale=dbAdapter();put(stale,1,[makeRow(5,'stale')]);
+const staleEntry=(await archivedProfiles(stale,['account:stale'])).get('account:stale');
+stale.raw.exec("DELETE FROM compact_profile_lookup");
+await assert.rejects(stale.batch([ad(stale,'stale-ad','account:stale'),...linkedArchivedProfile(stale,staleEntry,'stale-ad','account:stale')]));
+assert.equal(count(stale,'kufar_ads_live'),0);
+// A concurrent hot profile with mismatched account is also rejected.
+const wrongOwner=dbAdapter();put(wrongOwner,1,[makeRow(5,'owner')]);
+const ownerEntry=(await archivedProfiles(wrongOwner,['account:owner'])).get('account:owner');
+hot(wrongOwner,'owner','different-owner');
+await assert.rejects(wrongOwner.batch([ad(wrongOwner,'owner-ad','account:owner'),...linkedArchivedProfile(wrongOwner,ownerEntry,'owner-ad','account:owner')]));
+assert.equal(count(wrongOwner,'kufar_ads_live'),0);
 console.log('SHADOW_TEST_OK: hot, cold, fresh, old-owner, idempotence, missing ad, atomic rollback, checksum, lookup validation');
 if(process.env.PROFILE_FIXTURE){
  const {readFileSync}=await import('node:fs');const f=JSON.parse(readFileSync(process.env.PROFILE_FIXTURE,'utf8'));

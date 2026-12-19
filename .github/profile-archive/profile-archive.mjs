@@ -51,8 +51,10 @@ export function linkedArchivedProfile(db,entry,adId,profile){
   const row=entry.row;
   check(row[1]===profile&&profile===prefix+row[2],'wrong requested profile');
   const values=row.slice(1);
-  const insert=db.prepare('INSERT INTO kufar_profiles('+fields.join(',')+') SELECT '+placeholders(fields.length)+' WHERE EXISTS(SELECT 1 FROM kufar_ads_live WHERE ad_id=? AND profile_id=?) AND EXISTS(SELECT 1 FROM compact_profile_lookup WHERE account_id=? AND block_id=? AND slot=?) ON CONFLICT(profile_id) DO NOTHING')
-    .bind(...values,adId,profile,row[2],entry.blockId,entry.slot);
+  // Invalidated lookup / mismatched hot owner must abort rather than silently
+  // commit an ad with no materialized profile. source is NOT NULL in the real schema.
+  const insert=db.prepare('INSERT INTO kufar_profiles('+fields.join(',')+') SELECT '+placeholders(5)+',CASE WHEN EXISTS(SELECT 1 FROM kufar_profiles WHERE profile_id=? AND account_id IS NOT ?) OR (NOT EXISTS(SELECT 1 FROM kufar_profiles WHERE profile_id=? AND account_id IS ?) AND NOT EXISTS(SELECT 1 FROM compact_profile_lookup WHERE account_id=? AND block_id=? AND slot=?)) THEN NULL ELSE ? END,?,?,? WHERE EXISTS(SELECT 1 FROM kufar_ads_live WHERE ad_id=? AND profile_id=?) ON CONFLICT(profile_id) DO NOTHING')
+    .bind(...values.slice(0,5),profile,row[2],profile,row[2],row[2],entry.blockId,entry.slot,...values.slice(5),adId,profile);
   // Only retire lookup when the original fields were restored exactly. The
   // immutable block is never deleted. A conflicting account aborts the batch.
   const retire=db.prepare('DELETE FROM compact_profile_lookup WHERE account_id=? AND block_id=? AND slot=? AND EXISTS(SELECT 1 FROM kufar_ads_live WHERE ad_id=? AND profile_id=?) AND EXISTS(SELECT 1 FROM kufar_profiles WHERE '+fields.map(f=>f+' IS ?').join(' AND ')+')')

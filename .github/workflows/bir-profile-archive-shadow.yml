@@ -29,6 +29,8 @@ jobs:
           python .github/profile-archive/overlay.py cloudflare-bridge/worker.mjs .github/profile-archive/worker-shadow.mjs
           node --check .github/profile-archive/worker-shadow.mjs
           node .github/profile-archive/test.mjs
+          python .github/profile-archive/retention_overlay.py notifications/storage_maintenance.py .github/profile-archive/retention-shadow.py
+          python .github/profile-archive/test_retention.py .github/profile-archive/retention-shadow.py
       - name: Install offline restore engine
         run: python -m pip install pysqlite3==0.6.0 cryptography
       - name: Download verified encrypted backup
