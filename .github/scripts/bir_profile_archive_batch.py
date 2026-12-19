@@ -78,6 +78,8 @@ def main():
     target=b.api();assert target["uuid"]==b.TARGET and target["name"]==b.TARGET_NAME
     assert target["file_size"]<450_000_000
     if not b.quota():report({"status":"quota_stop","production_writes":0});return
+    if b.query("SELECT name FROM sqlite_schema WHERE name IN ('compact_profile_buckets','bir_compact_bucket_progress')")["results"]:
+        report({"status":"grouped_archive_active","production_writes":0});return
     old=read_marks();assert len(old)>=1, "Pilot required"
     old_count=sum(r["row_count"] for r in old)
     b.READ_BUDGET=max(100000,3*old_count+40000)

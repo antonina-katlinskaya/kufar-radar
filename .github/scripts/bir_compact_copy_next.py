@@ -8,6 +8,7 @@ from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import bir_compact_copy_bootstrap as b
 from bir_profile_archive_pilot import ARCHIVE_OBJECTS,verify_archive_inventory
+from bir_profile_bucket_batch import BUCKET_OBJECTS,verify_bucket_inventory
 
 b.WRITE_BUDGET=18000
 b.READ_BUDGET=40000
@@ -123,8 +124,9 @@ def main():
         prepared=prepare_parts(source,parts,requested,TABLE)
         source.close()
     actual={(r["type"],r["name"],r["tbl_name"]) for r in b.query("SELECT type,name,tbl_name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name!='_cf_KV'")["results"]}
-    assert actual in (objects,objects|ARCHIVE_OBJECTS)
+    assert actual in (objects,objects|ARCHIVE_OBJECTS,objects|ARCHIVE_OBJECTS|BUCKET_OBJECTS)
     if actual!=objects:verify_archive_inventory()
+    if BUCKET_OBJECTS<=actual:verify_bucket_inventory()
     check_counts(sums)
     verified_reads=verify_part(prepared[check_id]) if check_id is not None else 0
     model=sum(p["estimated_row_and_index_writes"]+2 for p in selection)
