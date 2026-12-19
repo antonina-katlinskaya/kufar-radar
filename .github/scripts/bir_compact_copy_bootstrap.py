@@ -56,7 +56,7 @@ def utcstamp(t):
 def quota():
     now=datetime.now(timezone.utc)
     start=now.replace(hour=0,minute=0,second=0,microsecond=0)
-    q="""query($accountTag: string!, $start: Time!, $end: Time!) { viewer { accounts(filter:{accountTag:$accountTag}) { d1AnalyticsAdaptiveGroups(limit:1000,filter:{datetime_geq:$start,datetime_lt:$end}) { dimensions { datetimeHour } sum { rowsRead rowsWritten } } } }"""
+    q="""query($accountTag: string!, $start: Time!, $end: Time!) { viewer { accounts(filter:{accountTag:$accountTag}) { d1AnalyticsAdaptiveGroups(limit:1000,filter:{datetime_geq:$start,datetime_lt:$end}) { dimensions { datetimeHour } sum { rowsRead rowsWritten } } } } }"""
     def usage(a,b):
         for token_name in ("CF_D1_ANALYTICS_TOKEN","CF_D1_API_TOKEN"):
             try:
