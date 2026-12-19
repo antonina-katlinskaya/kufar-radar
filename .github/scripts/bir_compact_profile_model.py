@@ -80,16 +80,21 @@ def decode_identity(value):
     if tag==b"t":return data.decode("utf-8")
     raise ValueError("invalid identity tag")
 
-def model(db,path,ddl,indexes,page_size,old_only,compact_keys=False):
+def model(db,path,ddl,indexes,page_size,old_only,compact_keys=False,derived_key=False):
+    assert not (compact_keys and derived_key)
     fields,keys,fingerprints,_=p.shape(db,TABLE)
     assert fields==fingerprints and keys==["rowid"], "Profile layout unexpectedly changed"
     idx_profile=fields.index("profile_id");idx_account=fields.index("account_id")
     cols=",".join("p."+p.q(x) for x in fields)
     insert="INSERT INTO "+p.q(TABLE)+"("+",".join(map(p.q,fields))+") VALUES("+",".join("?" for _ in fields)+")"
     cold=cold_predicate(old_only)
+    if derived_key:
+        cold+=" AND account_id IS NOT NULL AND COALESCE(profile_id=('account:'||account_id),0)"
     target=setup(path,ddl,indexes,page_size)
     target.execute("CREATE TABLE compact_profile_blocks(block_id INTEGER PRIMARY KEY, payload BLOB NOT NULL, sha256 TEXT NOT NULL, row_count INTEGER NOT NULL)")
-    if compact_keys:
+    if derived_key:
+        target.execute("CREATE TABLE compact_profile_lookup(account_id TEXT PRIMARY KEY NOT NULL, block_id INTEGER NOT NULL, slot INTEGER NOT NULL) WITHOUT ROWID")
+    elif compact_keys:
         target.execute("CREATE TABLE compact_profile_lookup(profile_id BLOB PRIMARY KEY NOT NULL, account_id BLOB, block_id INTEGER NOT NULL, slot INTEGER NOT NULL) WITHOUT ROWID")
         target.execute("CREATE UNIQUE INDEX compact_profile_account ON compact_profile_lookup(account_id) WHERE account_id IS NOT NULL")
     else:
@@ -115,7 +120,11 @@ def model(db,path,ddl,indexes,page_size,old_only,compact_keys=False):
                     assert decode_identity(entry[k])==r[j]
                     typ=entry[k][:1].decode() if entry[k] is not None else "null"
                     key_stats[label][typ]=key_stats[label].get(typ,0)+1
-        target.executemany("INSERT INTO compact_profile_lookup VALUES(?,?,?,?)",lookup)
+        if derived_key:
+            assert all(pid=="account:"+aid for pid,aid,_,_ in lookup)
+            target.executemany("INSERT INTO compact_profile_lookup VALUES(?,?,?)",[(aid,bi,slot) for pid,aid,bi,slot in lookup])
+        else:
+            target.executemany("INSERT INTO compact_profile_lookup VALUES(?,?,?,?)",lookup)
         original.update(bytes.fromhex(digest))
         cold_count+=len(rows);compressed_bytes+=len(payload);max_block=max(max_block,len(payload))
     target.commit()
@@ -133,9 +142,14 @@ def model(db,path,ddl,indexes,page_size,old_only,compact_keys=False):
         expected=[(r[idx_profile],r[idx_account],bid,i) for i,r in enumerate(decoded)]
         # Point queries use both uniqueness indexes, no unindexed per-block scans.
         for pid,aid,bi,slot in expected:
-            assert target.execute("SELECT profile_id,account_id,block_id,slot FROM compact_profile_lookup WHERE profile_id=?",(encode(pid),)).fetchone()==(encode(pid),encode(aid),bi,slot)
-            if aid is not None:
-                assert target.execute("SELECT profile_id,block_id,slot FROM compact_profile_lookup WHERE account_id=?",(encode(aid),)).fetchone()==(encode(pid),bi,slot)
+            if derived_key:
+                assert pid=="account:"+aid
+                assert target.execute("SELECT account_id,block_id,slot FROM compact_profile_lookup WHERE account_id=?",(pid[len("account:"):],)).fetchone()==(aid,bi,slot)
+                assert target.execute("SELECT account_id,block_id,slot FROM compact_profile_lookup WHERE account_id=?",(aid,)).fetchone()==(aid,bi,slot)
+            else:
+                assert target.execute("SELECT profile_id,account_id,block_id,slot FROM compact_profile_lookup WHERE profile_id=?",(encode(pid),)).fetchone()==(encode(pid),encode(aid),bi,slot)
+                if aid is not None:
+                    assert target.execute("SELECT profile_id,block_id,slot FROM compact_profile_lookup WHERE account_id=?",(encode(aid),)).fetchone()==(encode(pid),bi,slot)
         restored.update(bytes.fromhex(digest));restored_rows+=n
     assert next(source_rows,None) is None
     assert restored.digest()==original.digest() and restored_rows==cold_count
@@ -143,6 +157,8 @@ def model(db,path,ddl,indexes,page_size,old_only,compact_keys=False):
     total=db.execute("SELECT COUNT(*) FROM "+p.q(TABLE)).fetchone()[0]
     assert len(hot)+cold_count==total,"Profile missing from split"
     result={"retained_profiles":len(hot),"archived_profiles":cold_count,"blocks":block_id,"compressed_payload_bytes":compressed_bytes,"max_block_bytes":max_block,"database_bytes_including_lookup_and_hot_indexes":p.size(target),"lossless_readback":True,"all_profile_and_account_lookups_verified":True}
+    if derived_key:
+        result["profile_identity_rule_verified"]="profile_id=account:+account_id; exceptions retained in original table"
     if compact_keys:
         result["key_encodings"]=key_stats
         result["account_query_plan"]=[x[3] for x in target.execute("EXPLAIN QUERY PLAN SELECT profile_id FROM compact_profile_lookup WHERE account_id=?",(b"t",))]
@@ -173,11 +189,13 @@ def main():
         assert p.digest(baseline,TABLE,fp,keys)==p.digest(db,TABLE,fp,keys)
         baseline_bytes=p.size(baseline);baseline.close()
         result={"source_sha256":b.SOURCE_HASH,"snapshot_date":SNAPSHOT_DATE,"reference_columns":ref_cols,"profile_groups":groups,"original_rebuilt_profile_db_bytes":baseline_bytes,"production_writes":0,"production_reads":0,"models":{}}
-        variants=(("unreferenced_older_than_30_days",True,False),("all_unreferenced_market_profiles",False,False))
+        variants=(("unreferenced_older_than_30_days",True,False,False),("all_unreferenced_market_profiles",False,False,False))
         if os.environ.get("PROFILE_MODEL_VARIANT")=="compact_keys":
-            variants=(("unreferenced_older_than_30_days_compact_keys",True,True),("all_unreferenced_market_profiles_compact_keys",False,True))
-        for label,old_only,compact_keys in variants:
-            value=model(db,root/(label+".sqlite"),ddl,indexes,page_size,old_only,compact_keys)
+            variants=(("unreferenced_older_than_30_days_compact_keys",True,True,False),("all_unreferenced_market_profiles_compact_keys",False,True,False))
+        elif os.environ.get("PROFILE_MODEL_VARIANT")=="derived_key":
+            variants=(("unreferenced_older_than_30_days_derived_key",True,False,True),("all_unreferenced_market_profiles_derived_key",False,False,True))
+        for label,old_only,compact_keys,derived_key in variants:
+            value=model(db,root/(label+".sqlite"),ddl,indexes,page_size,old_only,compact_keys,derived_key)
             value["saved_bytes_vs_same_schema_baseline"]=baseline_bytes-value["database_bytes_including_lookup_and_hot_indexes"]
             result["models"][label]=value
             print("PROFILE_MODEL",label,json.dumps(value),flush=True)
