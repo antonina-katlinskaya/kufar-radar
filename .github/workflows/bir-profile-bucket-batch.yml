@@ -68,3 +68,4 @@ jobs:
           path: grouped-batch-reports/*.json
           retention-days: 14
           if-no-files-found: error
+# Approved additional single batch: 2026-12-19 23:49 Minsk.
