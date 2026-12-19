@@ -1,0 +1,61 @@
+// Shadow integration only: do not bind to production before repository-wide audit.
+// Immutable gzip blocks contain [original_rowid, profile_id, account_id, company,
+// contact_names, profile_url, source, enabled, first_seen, last_seen].
+const fields=['profile_id','account_id','company','contact_names','profile_url','source','enabled','first_seen','last_seen'];
+const prefix='account:';
+const maxCompressed=40000,maxRaw=2_000_000,maxRows=128;
+const placeholders=n=>Array(n).fill('?').join(',');
+const hex=bytes=>Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('');
+function check(ok,message){if(!ok)throw Error('Profile archive: '+message);}
+async function decodeBlock(block){
+  const packed=new Uint8Array(block.payload);
+  check(packed.length>0&&packed.length<=maxCompressed,'invalid compressed size');
+  check(Number.isInteger(block.row_count)&&block.row_count>0&&block.row_count<=maxRows,'invalid block count');
+  const reader=new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+  const chunks=[];let length=0;
+  for(;;){const {done,value}=await reader.read();if(done)break;length+=value.length;if(length>maxRaw){await reader.cancel();throw Error('Profile archive: inflated payload limit');}chunks.push(value);}
+  const raw=new Uint8Array(length);let offset=0;for(const c of chunks){raw.set(c,offset);offset+=c.length;}
+  check(hex(new Uint8Array(await crypto.subtle.digest('SHA-256',raw)))===block.sha256,'checksum mismatch');
+  const rows=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
+  check(Array.isArray(rows)&&rows.length===block.row_count,'row count mismatch');
+  for(const r of rows)check(Array.isArray(r)&&r.length===10&&Number.isSafeInteger(r[0])&&typeof r[1]==='string'&&typeof r[2]==='string'&&r[1]===prefix+r[2]&&r[6]==='market_discovery'&&Number.isInteger(r[7])&&typeof r[8]==='string'&&[r[3],r[4],r[5],r[9]].every(x=>x===null||typeof x==='string'),'invalid profile row');
+  return rows;
+}
+// Request-local block cache; no writes on lookup, no unbounded SQL variables.
+export async function archivedProfiles(db,ids){
+  const accounts=[...new Set(ids.filter(x=>typeof x==='string'&&x.startsWith(prefix)).map(x=>x.slice(prefix.length)))];
+  const lookup=[];
+  for(let i=0;i<accounts.length;i+=90){
+    const page=accounts.slice(i,i+90);
+    const result=await db.prepare('SELECT account_id,block_id,slot FROM compact_profile_lookup WHERE account_id IN ('+placeholders(page.length)+')').bind(...page).all();
+    lookup.push(...result.results);
+  }
+  const cache=new Map(),out=new Map();
+  for(const item of lookup){
+    check(accounts.includes(item.account_id)&&Number.isSafeInteger(item.block_id)&&Number.isInteger(item.slot)&&item.slot>=0,'invalid lookup');
+    if(!cache.has(item.block_id)){
+      const block=await db.prepare('SELECT payload,sha256,row_count FROM compact_profile_blocks WHERE block_id=?').bind(item.block_id).first();
+      check(block,'missing block');cache.set(item.block_id,await decodeBlock(block));
+    }
+    const row=cache.get(item.block_id)[item.slot];
+    check(row&&row[2]===item.account_id&&row[1]===prefix+item.account_id,'lookup identity mismatch');
+    check(!out.has(row[1]),'duplicate lookup');
+    out.set(row[1],{row,blockId:item.block_id,slot:item.slot});
+  }
+  return out;
+}
+// Exactly two statements. Must run in the same db.batch as the linked ad.
+// Omit original SQLite rowid on live insert: it is retained in immutable block,
+// while logical IDs and all nine original fields are preserved without collision.
+export function linkedArchivedProfile(db,entry,adId,profile){
+  const row=entry.row;
+  check(row[1]===profile&&profile===prefix+row[2],'wrong requested profile');
+  const values=row.slice(1);
+  const insert=db.prepare('INSERT INTO kufar_profiles('+fields.join(',')+') SELECT '+placeholders(fields.length)+' WHERE EXISTS(SELECT 1 FROM kufar_ads_live WHERE ad_id=? AND profile_id=?) AND EXISTS(SELECT 1 FROM compact_profile_lookup WHERE account_id=? AND block_id=? AND slot=?) ON CONFLICT(profile_id) DO NOTHING')
+    .bind(...values,adId,profile,row[2],entry.blockId,entry.slot);
+  // Only retire lookup when the original fields were restored exactly. The
+  // immutable block is never deleted. A conflicting account aborts the batch.
+  const retire=db.prepare('DELETE FROM compact_profile_lookup WHERE account_id=? AND block_id=? AND slot=? AND EXISTS(SELECT 1 FROM kufar_ads_live WHERE ad_id=? AND profile_id=?) AND EXISTS(SELECT 1 FROM kufar_profiles WHERE '+fields.map(f=>f+' IS ?').join(' AND ')+')')
+    .bind(row[2],entry.blockId,entry.slot,adId,profile,...values);
+  return [insert,retire];
+}
