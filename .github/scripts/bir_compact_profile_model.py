@@ -1,7 +1,7 @@
 """Offline, lossless profile packing experiment. No Cloudflare D1 calls.
 Only a numeric aggregate report leaves the temporary restore directory.
 """
-import gzip, hashlib, json, os, tempfile, itertools
+import gzip, hashlib, json, os, tempfile, itertools, re
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import bir_compact_copy_bootstrap as b
@@ -56,7 +56,31 @@ def cold_predicate(old_only):
         cond+=" AND julianday(first_seen)<julianday('"+SNAPSHOT_DATE+"','-30 days') AND (last_seen IS NULL OR julianday(last_seen)<julianday('"+SNAPSHOT_DATE+"','-30 days'))"
     return "COALESCE(("+cond+"),0)"
 
-def model(db,path,ddl,indexes,page_size,old_only):
+def encode_identity(value):
+    """Injective representation; do not normalize arbitrary or case-sensitive IDs."""
+    if value is None:return None
+    assert isinstance(value,str)
+    if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",value):
+        return b"u"+bytes.fromhex(value.replace("-",""))
+    if re.fullmatch(r"[0-9a-f]{32}",value):
+        return b"h"+bytes.fromhex(value)
+    if re.fullmatch(r"0|[1-9][0-9]{0,17}",value):
+        number=int(value)
+        return b"n"+number.to_bytes(max(1,(number.bit_length()+7)//8),"big")
+    return b"t"+value.encode("utf-8")
+
+def decode_identity(value):
+    if value is None:return None
+    tag,data=value[:1],value[1:]
+    if tag==b"u":
+        h=data.hex()
+        return "-".join((h[:8],h[8:12],h[12:16],h[16:20],h[20:]))
+    if tag==b"h":return data.hex()
+    if tag==b"n":return str(int.from_bytes(data,"big"))
+    if tag==b"t":return data.decode("utf-8")
+    raise ValueError("invalid identity tag")
+
+def model(db,path,ddl,indexes,page_size,old_only,compact_keys=False):
     fields,keys,fingerprints,_=p.shape(db,TABLE)
     assert fields==fingerprints and keys==["rowid"], "Profile layout unexpectedly changed"
     idx_profile=fields.index("profile_id");idx_account=fields.index("account_id")
@@ -65,7 +89,13 @@ def model(db,path,ddl,indexes,page_size,old_only):
     cold=cold_predicate(old_only)
     target=setup(path,ddl,indexes,page_size)
     target.execute("CREATE TABLE compact_profile_blocks(block_id INTEGER PRIMARY KEY, payload BLOB NOT NULL, sha256 TEXT NOT NULL, row_count INTEGER NOT NULL)")
-    target.execute("CREATE TABLE compact_profile_lookup(profile_id TEXT PRIMARY KEY NOT NULL, account_id TEXT UNIQUE, block_id INTEGER NOT NULL, slot INTEGER NOT NULL) WITHOUT ROWID")
+    if compact_keys:
+        target.execute("CREATE TABLE compact_profile_lookup(profile_id BLOB PRIMARY KEY NOT NULL, account_id BLOB, block_id INTEGER NOT NULL, slot INTEGER NOT NULL) WITHOUT ROWID")
+        target.execute("CREATE UNIQUE INDEX compact_profile_account ON compact_profile_lookup(account_id) WHERE account_id IS NOT NULL")
+    else:
+        target.execute("CREATE TABLE compact_profile_lookup(profile_id TEXT PRIMARY KEY NOT NULL, account_id TEXT UNIQUE, block_id INTEGER NOT NULL, slot INTEGER NOT NULL) WITHOUT ROWID")
+    encode=encode_identity if compact_keys else (lambda x:x)
+    key_stats={"profile":{},"account":{}}
     hot=list(db.execute("SELECT "+cols+" FROM "+p.q(TABLE)+" p WHERE NOT ("+cold+") ORDER BY p.rowid"))
     # Conditions use nonnullable source/IDs; COALESCE date predicate in prior filter.
     target.executemany(insert,hot)
@@ -78,7 +108,13 @@ def model(db,path,ddl,indexes,page_size,old_only):
         block_id+=1
         payload,digest=pack(rows)
         target.execute("INSERT INTO compact_profile_blocks VALUES(?,?,?,?)",(block_id,payload,digest,len(rows)))
-        lookup=[(r[idx_profile],r[idx_account],block_id,slot) for slot,r in enumerate(rows)]
+        lookup=[(encode(r[idx_profile]),encode(r[idx_account]),block_id,slot) for slot,r in enumerate(rows)]
+        if compact_keys:
+            for r,entry in zip(rows,lookup):
+                for label,j,k in (("profile",idx_profile,0),("account",idx_account,1)):
+                    assert decode_identity(entry[k])==r[j]
+                    typ=entry[k][:1].decode() if entry[k] is not None else "null"
+                    key_stats[label][typ]=key_stats[label].get(typ,0)+1
         target.executemany("INSERT INTO compact_profile_lookup VALUES(?,?,?,?)",lookup)
         original.update(bytes.fromhex(digest))
         cold_count+=len(rows);compressed_bytes+=len(payload);max_block=max(max_block,len(payload))
@@ -97,9 +133,9 @@ def model(db,path,ddl,indexes,page_size,old_only):
         expected=[(r[idx_profile],r[idx_account],bid,i) for i,r in enumerate(decoded)]
         # Point queries use both uniqueness indexes, no unindexed per-block scans.
         for pid,aid,bi,slot in expected:
-            assert target.execute("SELECT profile_id,account_id,block_id,slot FROM compact_profile_lookup WHERE profile_id=?",(pid,)).fetchone()==(pid,aid,bi,slot)
+            assert target.execute("SELECT profile_id,account_id,block_id,slot FROM compact_profile_lookup WHERE profile_id=?",(encode(pid),)).fetchone()==(encode(pid),encode(aid),bi,slot)
             if aid is not None:
-                assert target.execute("SELECT profile_id,block_id,slot FROM compact_profile_lookup WHERE account_id=?",(aid,)).fetchone()==(pid,bi,slot)
+                assert target.execute("SELECT profile_id,block_id,slot FROM compact_profile_lookup WHERE account_id=?",(encode(aid),)).fetchone()==(encode(pid),bi,slot)
         restored.update(bytes.fromhex(digest));restored_rows+=n
     assert next(source_rows,None) is None
     assert restored.digest()==original.digest() and restored_rows==cold_count
@@ -107,6 +143,10 @@ def model(db,path,ddl,indexes,page_size,old_only):
     total=db.execute("SELECT COUNT(*) FROM "+p.q(TABLE)).fetchone()[0]
     assert len(hot)+cold_count==total,"Profile missing from split"
     result={"retained_profiles":len(hot),"archived_profiles":cold_count,"blocks":block_id,"compressed_payload_bytes":compressed_bytes,"max_block_bytes":max_block,"database_bytes_including_lookup_and_hot_indexes":p.size(target),"lossless_readback":True,"all_profile_and_account_lookups_verified":True}
+    if compact_keys:
+        result["key_encodings"]=key_stats
+        result["account_query_plan"]=[x[3] for x in target.execute("EXPLAIN QUERY PLAN SELECT profile_id FROM compact_profile_lookup WHERE account_id=?",(b"t",))]
+        assert any("compact_profile_account" in x for x in result["account_query_plan"])
     target.close()
     detail=p.page_details(path,[])
     if detail["available"]:result["page_breakdown"]=detail["by_table"]
@@ -133,8 +173,11 @@ def main():
         assert p.digest(baseline,TABLE,fp,keys)==p.digest(db,TABLE,fp,keys)
         baseline_bytes=p.size(baseline);baseline.close()
         result={"source_sha256":b.SOURCE_HASH,"snapshot_date":SNAPSHOT_DATE,"reference_columns":ref_cols,"profile_groups":groups,"original_rebuilt_profile_db_bytes":baseline_bytes,"production_writes":0,"production_reads":0,"models":{}}
-        for label,old_only in (("unreferenced_older_than_30_days",True),("all_unreferenced_market_profiles",False)):
-            value=model(db,root/(label+".sqlite"),ddl,indexes,page_size,old_only)
+        variants=(("unreferenced_older_than_30_days",True,False),("all_unreferenced_market_profiles",False,False))
+        if os.environ.get("PROFILE_MODEL_VARIANT")=="compact_keys":
+            variants=(("unreferenced_older_than_30_days_compact_keys",True,True),("all_unreferenced_market_profiles_compact_keys",False,True))
+        for label,old_only,compact_keys in variants:
+            value=model(db,root/(label+".sqlite"),ddl,indexes,page_size,old_only,compact_keys)
             value["saved_bytes_vs_same_schema_baseline"]=baseline_bytes-value["database_bytes_including_lookup_and_hot_indexes"]
             result["models"][label]=value
             print("PROFILE_MODEL",label,json.dumps(value),flush=True)
