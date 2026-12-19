@@ -10,9 +10,10 @@ import json
 import os
 import tempfile
 import time
+import statistics
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import bir_compact_copy_plan as plan
@@ -31,7 +32,7 @@ BASE = ROOT+"/accounts/"+ACCOUNT+"/d1/database/"+TARGET
 
 def request(url, token, body=None):
     req=urllib.request.Request(url,data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+        headers={"Authorization":"Bearer "+token,"Content-Type":"application/json","Accept":"application/json","User-Agent":"kufar-radar-retention"})
     try:
         with urllib.request.urlopen(req,timeout=60) as response:
             return json.load(response)
@@ -56,14 +57,36 @@ def quota():
     now=datetime.now(timezone.utc)
     start=now.replace(hour=0,minute=0,second=0,microsecond=0)
     q="""query($accountTag: string!, $start: Time!, $end: Time!) { viewer { accounts(filter:{accountTag:$accountTag}) { d1AnalyticsAdaptiveGroups(limit:1000,filter:{datetime_geq:$start,datetime_lt:$end}) { dimensions { datetimeHour } sum { rowsRead rowsWritten } } } }"""
-    d=request(ROOT+"/graphql",os.environ["CF_D1_ANALYTICS_TOKEN"],{"query":q,"variables":{"accountTag":ACCOUNT,"start":utcstamp(start),"end":utcstamp(now)}})
-    assert not d.get("errors")
-    groups=d["data"]["viewer"]["accounts"][0]["d1AnalyticsAdaptiveGroups"]
-    assert 0<len(groups)<=24 and len({g["dimensions"]["datetimeHour"] for g in groups})==len(groups)
+    def usage(a,b):
+        for token_name in ("CF_D1_ANALYTICS_TOKEN","CF_D1_API_TOKEN"):
+            try:
+                d=request(ROOT+"/graphql",os.environ[token_name],{"query":q,"variables":{"accountTag":ACCOUNT,"start":a.isoformat().replace("+00:00","Z"),"end":b.isoformat().replace("+00:00","Z")}})
+                if d.get("errors"):
+                    # Never print request headers or credentials.
+                    print("Quota API error using",token_name, str(d["errors"])[:400],flush=True)
+                    continue
+                groups=d["data"]["viewer"]["accounts"][0]["d1AnalyticsAdaptiveGroups"]
+                if not 0<len(groups)<1000 or len({g["dimensions"]["datetimeHour"] for g in groups})!=len(groups):
+                    raise RuntimeError("Quota inventory incomplete")
+                return groups
+            except (RuntimeError,KeyError,IndexError) as e:
+                print("Quota API unavailable using",token_name,type(e).__name__,flush=True)
+        raise RuntimeError("No verified quota inventory; no import permitted")
+    groups=usage(start,now)
+    prior=usage(start-timedelta(days=7),start)
+    days={}
+    for g in prior:
+        h=datetime.fromisoformat(g["dimensions"]["datetimeHour"].replace("Z","+00:00"))
+        totals=days.setdefault(h.date(),[0,0])
+        if h.hour>=now.hour:
+            totals[0]+=g["sum"]["rowsRead"];totals[1]+=g["sum"]["rowsWritten"]
+    assert len(days)==7
+    reserve_reads=max(1_000_000,int(statistics.median(x[0] for x in days.values()))+300_000)
+    reserve_writes=max(30_000,int(statistics.median(x[1] for x in days.values()))+10_000)
     reads=sum(g["sum"]["rowsRead"] for g in groups)
     writes=sum(g["sum"]["rowsWritten"] for g in groups)
-    allowed=reads+1_000_000+READ_BUDGET<=5_000_000 and writes+30_000+WRITE_BUDGET<=100_000
-    print(json.dumps({"quota_before":{"reads":reads,"writes":writes,"reserved_reads":1_000_000,"reserved_writes":30_000,"write_budget":WRITE_BUDGET,"read_budget":READ_BUDGET,"allowed":allowed}}),flush=True)
+    allowed=reads+reserve_reads+READ_BUDGET<=5_000_000 and writes+reserve_writes+WRITE_BUDGET<=100_000
+    print(json.dumps({"quota_before":{"reads":reads,"writes":writes,"reserved_reads":reserve_reads,"reserved_writes":reserve_writes,"write_budget":WRITE_BUDGET,"read_budget":READ_BUDGET,"allowed":allowed}}),flush=True)
     return allowed
 
 def sha(data):
@@ -157,12 +180,15 @@ def verify(expected, progress, objects):
     for table,(keys,fields,rows) in expected.items():
         aliases=[f"c{i}" for i in range(len(fields))]
         sql="SELECT "+",".join(plan.q(col)+" AS "+plan.q(alias) for col,alias in zip(fields,aliases))+" FROM "+plan.q(table)+" ORDER BY "+",".join(map(plan.q,keys))
-        check=query(sql)
-        actual_rows=[tuple(r[a] for a in aliases) for r in check["results"]]
+        actual_rows=[]
+        for offset in range(0,len(rows),20):
+            check=query(sql+" LIMIT 20 OFFSET ?",(offset,))
+            actual_rows.extend(tuple(r[a] for a in aliases) for r in check["results"])
+            meta=check.get("meta",{})
+            meter["reads"]+=meta.get("rows_read",0);meter["writes"]+=meta.get("rows_written",0)
         assert actual_rows==rows, "Candidate row values or rowids differ: "+table
+        assert query("SELECT COUNT(*) AS n FROM "+plan.q(table))["results"]==[{"n":len(rows)}]
         result[table]=len(rows)
-        meta=check.get("meta",{})
-        meter["reads"]+=meta.get("rows_read",0);meter["writes"]+=meta.get("rows_written",0)
     ledger=query("SELECT part_id,table_name,part_sha256,prefix_sha256,loaded_rows,total_rows,source_sha256 FROM bir_compact_copy_progress ORDER BY part_id")["results"]
     keys=("part_id","table_name","part_sha256","prefix_sha256","loaded_rows","total_rows","source_sha256")
     assert [tuple(r[k] for k in keys) for r in ledger]==sorted([(*row,SOURCE_HASH) for row in progress])
