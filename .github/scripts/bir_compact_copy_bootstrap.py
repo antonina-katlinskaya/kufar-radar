@@ -53,6 +53,33 @@ def query(sql, params=()):
 def utcstamp(t):
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
+def dynamic_reserve(days, hour):
+    """Reserve for the remaining UTC hours, including the entire current hour.
+
+    All account history is used, including historical experiments. The
+    second-highest of seven days protects against routine variability; an
+    unusually large maximum adds a separate contingency instead of treating
+    that maximum as normal. The floor declines with time, not usage.
+    """
+    if len(days)!=7 or not 0<=hour<24:
+        raise RuntimeError("Incomplete reserve history")
+    hours=24-hour
+    def calculate(values, daily_floor, minimum, buffer):
+        ordered=sorted(values)
+        if any(not isinstance(v,int) or v<0 for v in ordered):
+            raise RuntimeError("Invalid quota history")
+        forecast=ordered[-2]
+        exceptional=ordered[-1]>2*max(forecast,buffer)
+        contingency=buffer if exceptional else 0
+        floor=max(minimum,(daily_floor*hours+23)//24)
+        return max(floor,forecast+buffer+contingency),{
+            "median":int(statistics.median(ordered)),
+            "second_highest":forecast,"maximum":ordered[-1],
+            "buffer":buffer,"spike_contingency":contingency,"floor":floor}
+    reads,rd=calculate([v[0] for v in days.values()],1_000_000,300_000,300_000)
+    writes,wr=calculate([v[1] for v in days.values()],30_000,5_000,5_000)
+    return reads,writes,{"remaining_hours_rounded_up":hours,"read_forecast":rd,"write_forecast":wr}
+
 def quota():
     now=datetime.now(timezone.utc)
     start=now.replace(hour=0,minute=0,second=0,microsecond=0)
@@ -80,13 +107,17 @@ def quota():
         totals=days.setdefault(h.date(),[0,0])
         if h.hour>=now.hour:
             totals[0]+=g["sum"]["rowsRead"];totals[1]+=g["sum"]["rowsWritten"]
-    assert len(days)==7
-    reserve_reads=max(1_000_000,int(statistics.median(x[0] for x in days.values()))+300_000)
-    reserve_writes=max(30_000,int(statistics.median(x[1] for x in days.values()))+10_000)
+    expected_days={(start-timedelta(days=i)).date() for i in range(1,8)}
+    if set(days)!=expected_days:
+        raise RuntimeError("Quota history missing days")
+    current_hours=[datetime.fromisoformat(g["dimensions"]["datetimeHour"].replace("Z","+00:00")) for g in groups]
+    if max(current_hours)<now.replace(minute=0,second=0,microsecond=0)-timedelta(hours=1):
+        raise RuntimeError("Quota telemetry stale; no import permitted")
+    reserve_reads,reserve_writes,forecast=dynamic_reserve(days,now.hour)
     reads=sum(g["sum"]["rowsRead"] for g in groups)
     writes=sum(g["sum"]["rowsWritten"] for g in groups)
     allowed=reads+reserve_reads+READ_BUDGET<=5_000_000 and writes+reserve_writes+WRITE_BUDGET<=100_000
-    print(json.dumps({"quota_before":{"reads":reads,"writes":writes,"reserved_reads":reserve_reads,"reserved_writes":reserve_writes,"write_budget":WRITE_BUDGET,"read_budget":READ_BUDGET,"allowed":allowed}}),flush=True)
+    print(json.dumps({"quota_before":{"reads":reads,"writes":writes,"reserved_reads":reserve_reads,"reserved_writes":reserve_writes,"reserve_policy":"dynamic_v1","forecast":forecast,"write_budget":WRITE_BUDGET,"read_budget":READ_BUDGET,"allowed":allowed}}),flush=True)
     return allowed
 
 def sha(data):
