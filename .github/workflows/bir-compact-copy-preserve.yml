@@ -1,0 +1,51 @@
+name: Preserve encrypted Bir compact-copy snapshot
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-compact-copy-preserve.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bir-compact-copy-preservation
+  cancel-in-progress: false
+jobs:
+  preserve:
+    if: github.repository == 'antonina-katlinskaya/kufar-radar' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download the exact existing encrypted snapshot and manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 50226566119 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+          gh run download 50353365547 -R "$GITHUB_REPOSITORY" -n bir-compact-copy-plan -D plan
+          printf '%s  %s\n' 06bb74ccb83cdb7b7ced0264880f24873a0bde952ca94f66d7a0051d44b728a6 backup/bir-backup.enc | sha256sum -c -
+          python - <<'PY'
+          import json,pathlib
+          p=pathlib.Path("backup/bir-backup.enc")
+          with p.open("rb") as f: assert f.read(4)==b"BIR1"
+          m=json.loads(pathlib.Path("plan/compact-copy-plan.json").read_text())
+          assert m["backup_run_id"]=="50226566119"
+          assert m["encrypted_backup_sha256"]=="06bb74ccb83cdb7b7ced0264880f24873a0bde952ca94f66d7a0051d44b728a6"
+          assert m["verified_local_replay"] and m["source_rows"]==610369
+          print("Exact encrypted snapshot and matching verified manifest confirmed.")
+          PY
+      - name: Retain encrypted snapshot only (never decrypt or publish a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: bir-encrypted-backup
+          path: backup/bir-backup.enc
+          retention-days: 90
+          if-no-files-found: error
+          compression-level: 0
+      - name: Retain verified manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: bir-compact-copy-plan
+          path: plan/compact-copy-plan.json
+          retention-days: 90
+          if-no-files-found: error
