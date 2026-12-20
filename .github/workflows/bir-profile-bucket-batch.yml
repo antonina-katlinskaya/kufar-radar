@@ -69,3 +69,4 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 # Complete the remaining grouped archive in up to three guarded batches.
+# Guarded evening batch approved 2026-12-20 19:49 Minsk; 512 groups maximum.
