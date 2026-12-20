@@ -97,3 +97,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow disable bir-compact-copy-continue.yml -R "$GITHUB_REPOSITORY"
+
+# Immediate bounded continuation after verified first automatic batch, 2026-12-20.
