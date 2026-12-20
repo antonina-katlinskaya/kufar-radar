@@ -64,38 +64,22 @@ def main():
     limit=int(os.environ.get("OFFLOAD_LIMIT","200"));assert 1<=limit<=2000
     # Bound selection and reserve quota proportionally to the requested batch.
     # No extra scheduled executions; stop on any failed readback or backup gate.
-    from notifications.storage_maintenance import request, iso
-    from datetime import timedelta
-    now=datetime.now(timezone.utc); start=now.replace(hour=0,minute=0,second=0,microsecond=0)
-    q="""query($accountTag: string!, $start: Time!, $end: Time!) { viewer { accounts(filter:{accountTag:$accountTag}) { d1AnalyticsAdaptiveGroups(limit:1000,filter:{datetime_geq:$start,datetime_lt:$end}) { dimensions { datetimeHour } sum { rowsRead rowsWritten } } } } }"""
-    def usage(a,b):
-        d=request("https://api.cloudflare.com/client/v4/graphql",os.environ["CF_D1_ANALYTICS_TOKEN"],{"query":q,"variables":{"accountTag":os.environ["CF_ACCOUNT_ID"],"start":iso(a),"end":iso(b)}})
-        assert not d.get("errors"),"Quota analytics failed"
-        groups=d["data"]["viewer"]["accounts"][0]["d1AnalyticsAdaptiveGroups"]
-        assert 0<len(groups)<1000 and len({g["dimensions"]["datetimeHour"] for g in groups})==len(groups),"Incomplete quota inventory"
-        return groups
-    today=usage(start,now); previous=usage(start-timedelta(days=7),start)
-    # Estimate remaining daily usage from historical hourly data.
-    days={}
-    for g in previous:
-        h=datetime.fromisoformat(g["dimensions"]["datetimeHour"].replace("Z","+00:00"))
-        d=days.setdefault(h.date(),[0,0])
-        if h.hour>=now.hour:d[0]+=g["sum"]["rowsRead"];d[1]+=g["sum"]["rowsWritten"]
-    assert len(days)==7,"Incomplete historical quota inventory"
-    reads=sum(g["sum"]["rowsRead"] for g in today);writes=sum(g["sum"]["rowsWritten"] for g in today)
-    # Pilot reserve: median remaining usage over seven complete days, plus fixed safety margins.
-    from statistics import median
-    rr=int(median(d[0] for d in days.values()))+500000;wr=int(median(d[1] for d in days.values()))+15000
+    import bir_compact_copy_bootstrap as budget_guard
+    assert os.environ["CF_ACCOUNT_ID"]==budget_guard.ACCOUNT
     pages=max(10,(limit+99)//100*3)
-    read_budget=max(5000,pages*110+limit*10+100)
-    write_budget=max(2000,limit*5+100)
-    print(json.dumps({"daily_reads":reads,"daily_writes":writes,"reserve_reads":rr,"reserve_writes":wr,"pilot_reads":read_budget,"pilot_writes":write_budget}))
-    if reads+rr+read_budget>5000000 or writes+wr+write_budget>100000:
-        print(json.dumps({"status":"skipped_quota","verified":False,"offloaded":0,"deleted_rows":0}))
-        print("::notice::Archive skipped safely: insufficient daily quota reserve")
-        if os.getenv("GITHUB_STEP_SUMMARY"):
-            with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("### Archive skipped safely: insufficient daily quota reserve\nNo payloads changed.\n")
-        return
+    read_budget=max(30000,pages*110+limit*20+100)
+    write_budget=max(3500,limit*6+100)
+    def quota_ok(stage):
+        spent_reads=sum(u["reads"] for u in USAGE.values())
+        spent_writes=sum(u["writes"] for u in USAGE.values())
+        assert spent_reads<=read_budget and spent_writes<=write_budget, "Offload usage exceeded budget"
+        budget_guard.READ_BUDGET=read_budget
+        budget_guard.WRITE_BUDGET=write_budget
+        allowed=budget_guard.quota()
+        if not allowed:
+            print(json.dumps({"status":"skipped_quota","stage":stage,"verified":False,"offloaded":0,"deleted_rows":0}))
+        return allowed
+    if not quota_ok("start"):return
     main_bytes=int(api("/"+MAIN)["file_size"])
     print(json.dumps({"main_bytes_before":main_bytes,"effective_offload_limit":limit}))
     # Bound physical reads using the existing inactive/observed index, even when no candidates remain.
@@ -131,6 +115,7 @@ def main():
         query(MAIN,"INSERT INTO service_state(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[key,json.dumps(next_cursor),datetime.now(timezone.utc).isoformat()])
     print(json.dumps({"selection_rows_read":scanned,"selected":len(selected),"selection_read_cap":pages*110}))
     if not selected:
+        if not quota_ok("before_cursor"):return
         save_cursor()
         print(json.dumps({"verified":True,"offloaded":0,"deleted_rows":0,"reason":"no eligible inactive payloads"}));return
     now=datetime.now(timezone.utc);stamp=now.isoformat()
@@ -140,6 +125,7 @@ def main():
         entries.append({"ad_id":row["ad_id"],"observed_at":row["observed_at"],"sha256":h,"payload":v,"projection":proj})
         if h in by_hash:assert by_hash[h]==v
         by_hash[h]=v
+    if not quota_ok("before_archive"):return
     ARCHIVE_NAME,ARCHIVE,created=provision(
         lambda page:api("?per_page=100&page="+str(page),full=True),
         lambda name:api("",{"name":name},full=True),
@@ -165,6 +151,7 @@ def main():
         gh("release","download",tag,"-R",REPO,"-p",name,"-D",r)
         copy=Path(r,name).read_bytes()
         assert sha(copy)==digest and unpack(copy)==package
+    if not quota_ok("before_source"):return
     pointers={};statements=[]
     for e in entries:
         ref={"v":1,"archive":ARCHIVE_NAME,"sha256":e["sha256"],"release":tag,"asset":name,"packet_sha256":digest}
@@ -192,6 +179,7 @@ def main():
                 assert row["observed_at"]!=e["observed_at"] or row["present"]==1,"Unexpected concurrent change"
     assert len(changed)<=len(entries)
     assert len(set(changed))==len(changed)
+    assert sum(u["reads"] for u in USAGE.values())<=read_budget and sum(u["writes"] for u in USAGE.values())<=write_budget
     save_cursor()
     print(json.dumps({"main_before":main_bytes,"main_after":int(api("/"+MAIN)["file_size"]),"archive_before":archive_before,"archive_after":int(api("/"+ARCHIVE)["file_size"]),"actual_usage":USAGE}))
     print(json.dumps({"verified":True,"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"changed_identities_verified":len(changed),"global_count_check":"independent_backup_audit","archive_db":ARCHIVE_NAME,"archive_created":created,"archive_write":archive_write,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
