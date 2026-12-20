@@ -167,7 +167,7 @@ def verify_range(prepared,empty=False):
         prev=values(rows[-1])
     assert got==expected,"Incomplete or extra rows in candidate range"
 
-def next_candidates(parts,ledger):
+def next_candidates(parts,ledger,costs=None):
     done={r[0] for r in ledger}
     pending=[r[0] for r in ledger if r[3].startswith(PENDING)]
     byid={x["part"]:x for x in parts}
@@ -180,10 +180,10 @@ def next_candidates(parts,ledger):
         if unfinished:result.append((unfinished,False))
     # When a full part cannot fit, try the lowest-cost next parts of other tables.
     # Never skip a part inside one table; never bypass pending verification.
-    return result[:1]+sorted(result[1:],key=lambda x:x[0]["estimated_row_and_index_writes"])
+    return result[:1]+sorted(result[1:],key=lambda x:costs[x[0]["part"]] if costs else x[0]["estimated_row_and_index_writes"])
 
 def select_next(parts,ledger):
-    candidates=next_candidates(parts,ledger)
+    candidates=next_candidates(parts,ledger,costs)
     return candidates[0] if candidates else (None,False)
 
 def main():
@@ -216,8 +216,12 @@ def main():
         planned={t:sum(x["rows"] for x in parts if x["table"]==t) for t in tables}
         assert sum(planned.values())+archived==manifest["source_rows"]
         ledger=read_ledger();sums=validate_ledger(ledger,parts,tables)
+        # SQLite AUTOINCREMENT may add a sqlite_sequence write for every insert.
+        # The original manifest counted row/index keys but omitted this overhead.
+        autoincrement={r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND upper(sql) LIKE '%AUTOINCREMENT%'")}
+        costs={x["part"]:x["estimated_row_and_index_writes"]+2+(x["rows"] if x["table"] in autoincrement else 0) for x in parts}
         done={r[0] for r in ledger if not r[3].startswith(PENDING)}
-        remaining_model=sum(x["estimated_row_and_index_writes"]+2 for x in parts if x["part"] not in done)
+        remaining_model=sum(costs[x["part"]] for x in parts if x["part"] not in done)
         if validate_only:
             verified=sum(r[4] for r in ledger if not r[3].startswith(PENDING))+archived
             return report("validated_remaining_plan",snapshot_rows=manifest["source_rows"],verified_snapshot_rows=verified,archived_profiles=archived,remaining_snapshot_rows=manifest["source_rows"]-verified,remaining_write_model=remaining_model,planned_tables=planned,loaded_tables=sums)
@@ -234,7 +238,7 @@ def main():
                 status="snapshot_rows_verified";break
             selected=None
             for option,is_pending in candidates:
-                cost=2 if is_pending else option["estimated_row_and_index_writes"]+2
+                cost=2 if is_pending else costs[option["part"]]
                 if allowed(cost,3*option["rows"]+10000):
                     selected=(option,is_pending,cost);break
                 # Remaining candidates are sorted in ascending cost. If smallest
@@ -252,7 +256,8 @@ def main():
                 lines=prepared[3]+["INSERT INTO bir_compact_copy_progress VALUES("+",".join(map(p.literal,descriptor(part,True)))+")"]
                 print("COMPACT_IMPORT",json.dumps({"part":part["part"],"table":part["table"],"rows":part["rows"],"write_model":cost}),flush=True)
                 meta=b.import_native(b.sql_bytes(lines))
-                assert meta["rows_written"]<=cost-1
+                print("COMPACT_IMPORT_META",json.dumps({k:meta.get(k) for k in ("rows_read","rows_written","size_after","changes")}),flush=True)
+                assert meta["rows_written"]<=cost-1,"Native import exceeded conservative write model; resume pending verification"
                 assert read_ledger()==sorted(ledger+[descriptor(part,True)])
             verify_range(prepared)
             ack=b.query("UPDATE bir_compact_copy_progress SET prefix_sha256=part_sha256 WHERE part_id=? AND prefix_sha256=?",(part["part"],PENDING+part["sha256"]))
@@ -268,5 +273,5 @@ def main():
         return report(status,new_verified_parts=completed,snapshot_rows=manifest["source_rows"],
                       verified_snapshot_rows=verified,archived_profiles=archived,planned_tables=planned,
                       loaded_tables=sums,remaining_snapshot_rows=manifest["source_rows"]-verified,
-                      candidate_size=b.api()["file_size"],remaining_write_model=sum(x["estimated_row_and_index_writes"]+2 for x in parts if x["part"] not in {r[0] for r in ledger if not r[3].startswith(PENDING)}),live_catchup_and_cutover="not_started")
+                      candidate_size=b.api()["file_size"],remaining_write_model=sum(costs[x["part"]] for x in parts if x["part"] not in {r[0] for r in ledger if not r[3].startswith(PENDING)}),live_catchup_and_cutover="not_started")
 if __name__=="__main__":main()
