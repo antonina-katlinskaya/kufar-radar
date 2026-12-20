@@ -24,6 +24,11 @@ def main():
         tables=[n for typ,n,_,_ in schema if typ=="table" and n!="_cf_KV"]
         target=boot.api()
         assert target["uuid"]==boot.TARGET and target["name"]==boot.TARGET_NAME
+        # Count verified compressed archives as migrated profile rows.
+        archived_profiles = 0
+        for ledger in ("bir_compact_bucket_progress", "bir_compact_profile_progress"):
+            got=boot.query("SELECT COALESCE(SUM(row_count),0) AS n FROM "+plan.q(ledger)+" WHERE verified=1")["results"]
+            archived_profiles += got[0]["n"]
         rows=[]
         for table in tables:
             source_count=src.execute("SELECT COUNT(*) FROM "+plan.q(table)).fetchone()[0]
@@ -38,15 +43,20 @@ def main():
             if target_count>source_count:
                 raise RuntimeError("Candidate has more rows than snapshot in "+table+"; investigate before transfer")
             fields,keys,fingerprint_fields,nidx=plan.shape(src,table)
-            remaining=source_count-target_count
+            archived_for_table = archived_profiles if table == "kufar_profiles" else 0
+            remaining=max(0,source_count-target_count-archived_for_table)
+            if target_count+archived_for_table>source_count:
+                raise RuntimeError("Candidate plus verified archive exceeds snapshot rows in "+table)
             # Upper estimate: one base-row write plus each current secondary index.
             rows.append({"table":table,"source_rows":source_count,"candidate_rows":target_count,
+                         "verified_archived_rows":archived_for_table,
                          "remaining_rows":remaining,"secondary_indexes":nidx,
                          "estimated_row_plus_index_writes":remaining*(1+nidx),
                          "status":"already_present" if remaining==0 else "pending"})
         report={"status":"read_only_plan","source_backup_sha256":boot.SOURCE_HASH,
                 "backup_run_id":boot.BACKUP_RUN,"candidate":boot.TARGET_NAME,
-                "candidate_size_bytes":target["file_size"],"tables":rows,
+                "candidate_size_bytes":target["file_size"],"verified_archived_profiles":archived_profiles,
+                "tables":rows,
                 "remaining_rows":sum(x["remaining_rows"] or 0 for x in rows),
                 "estimated_writes_upper_model":sum(x["estimated_row_plus_index_writes"] or 0 for x in rows),
                 "production_writes":0,
