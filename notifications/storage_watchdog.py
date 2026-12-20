@@ -12,6 +12,10 @@ WORKFLOWS = {
     "Резервирование Bir": "bir-backup.yml",
     "Постоянный архив Bir": "bir-permanent-backup.yml",
     "Проверка резервной копии Bir": "bir-backup-readback-audit.yml",
+}
+# These maintenance workflows are intentionally manual-only. They must not be
+# treated as failed scheduled services merely because no run occurred recently.
+MANUAL_MAINTENANCE = {
     "Сжатие старых записей Bir": "bir-lossless-migration.yml",
     "Перенос неактивных карточек Bir": "bir-cold-offload.yml",
 }
@@ -32,7 +36,13 @@ def main():
     if os.getenv("GITHUB_REPOSITORY") != REPO or os.getenv("GITHUB_REF") != "refs/heads/main":
         raise RuntimeError("Restricted to production main")
     now = datetime.now(timezone.utc)
-    report = {"database_bytes": {}, "workflow_success": {}, "production_writes": 0}
+    report = {"database_bytes": {}, "workflow_success": {},
+              "manual_maintenance": {
+                  label: {"workflow": filename, "mode": "manual_only",
+                          "recent_success_required": False}
+                  for label, filename in MANUAL_MAINTENANCE.items()
+              },
+              "production_writes": 0}
     problems = []
     incident_keys = {}
     def issue(key, message):
