@@ -1,8 +1,11 @@
-name: Bir compact copy - resume all remaining snapshot tables
+name: Bir compact copy - automatic verified snapshot continuation
 on:
   push:
     branches: [main]
     paths: [".github/workflows/bir-compact-copy-continue.yml"]
+  schedule:
+    - cron: "15 19 * * *"
+    - cron: "30 22 * * *"
   workflow_dispatch:
     inputs:
       validate_only:
@@ -20,16 +23,30 @@ jobs:
     if: github.repository == 'antonina-katlinskaya/kufar-radar' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    outputs:
+      migration_status: ${{ steps.result.outputs.migration_status }}
     steps:
+      - name: Check preserved snapshot retention window
+        id: window
+        run: |
+          if [[ "$(date -u +%F)" < "2027-03-19" ]]; then
+            echo "active=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "active=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v6
+        if: steps.window.outputs.active == 'true'
       - uses: actions/setup-python@v6
+        if: steps.window.outputs.active == 'true'
         with:
           python-version: "3.12"
       - name: Install offline restoration engine and run continuation tests
+        if: steps.window.outputs.active == 'true'
         run: |
           python -m pip install pysqlite3==0.6.0 cryptography
           python .github/scripts/test_bir_compact_copy_continue.py
       - name: Download preserved exact encrypted snapshot and verified manifest
+        if: steps.window.outputs.active == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -37,19 +54,46 @@ jobs:
           gh run download 50613252801 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
           gh run download 50613252801 -R "$GITHUB_REPOSITORY" -n bir-compact-copy-plan -D plan
       - name: Validate remaining plan or append quota-bounded verified parts
+        if: steps.window.outputs.active == 'true'
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
           CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
-          COMPACT_VALIDATE_ONLY: ${{ (github.event_name == 'push' || inputs.validate_only) && '1' || '0' }}
+          COMPACT_VALIDATE_ONLY: ${{ ((github.event_name == 'push' && github.event.head_commit.message != 'Enable scheduled quota-bounded candidate transfer') || (github.event_name == 'workflow_dispatch' && inputs.validate_only)) && '1' || '0' }}
           COMPACT_MAX_PARTS: "6"
         run: python .github/scripts/bir_compact_copy_continue.py
+      - name: Capture aggregate continuation status
+        id: result
+        env:
+          SOURCE_ACTIVE: ${{ steps.window.outputs.active }}
+        run: |
+          if [ "$SOURCE_ACTIVE" != true ]; then
+            echo "migration_status=source_window_expired" >> "$GITHUB_OUTPUT"
+          else
+            python - <<'PY'
+          import json,os
+          status=json.load(open("compact-continuation-report.json"))["status"]
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:f.write("migration_status="+status+"\n")
+          PY
+          fi
       - name: Retain aggregate report only
+        if: steps.window.outputs.active == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: bir-compact-continuation-report
           path: compact-continuation-report.json
           retention-days: 14
           if-no-files-found: error
-
-# Revalidate isolated continuation after runtime-config separation.
+  stop-own-schedule:
+    needs: continue-copy
+    if: needs.continue-copy.outputs.migration_status == 'snapshot_rows_verified' || needs.continue-copy.outputs.migration_status == 'source_window_expired'
+    permissions:
+      contents: read
+      actions: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Disable only this migration workflow after snapshot completion or retention deadline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable bir-compact-copy-continue.yml -R "$GITHUB_REPOSITORY"
