@@ -1,0 +1,43 @@
+name: Bir D1 native import index-cost pilot
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "15 0 * * *"
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: bir-d1-index-cost-pilot
+  cancel-in-progress: false
+jobs:
+  pilot:
+    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Run quota-guarded isolated native-import comparison
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: python .github/scripts/bir_d1_index_cost_pilot.py
+      - name: Commit one-time completion marker
+        if: success() && hashFiles('bir-index-pilot-completed.json') != ''
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bir-index-pilot-completed.json
+          git commit -m "Record completed isolated D1 index-cost pilot" || true
+          git push
+      - name: Upload pilot report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bir-d1-index-cost-pilot
+          path: bir-index-pilot-report.json
+          retention-days: 30
+          if-no-files-found: ignore
