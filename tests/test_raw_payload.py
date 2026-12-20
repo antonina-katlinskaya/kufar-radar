@@ -117,6 +117,23 @@ class PackedArchiveWriterTests(unittest.TestCase):
             store_packed_records(self.query,self.batches,[changed])
 
 
+    def test_large_archive_write_limits_bind_parameters_and_retries(self):
+        records=[]
+        for i in range(105):
+            payload=json.dumps({"id": 1000+i, "title": "Минск квартира"})
+            raw=payload.encode("utf-8")
+            records.append(dict(sha256=hashlib.sha256(raw).hexdigest(),payload=payload,payload_bytes=len(raw),created_at="2026-12-20T00:00:00Z"))
+        def bounded_query(sql, params):
+            self.assertLessEqual(len(params),80)
+            return self.query(sql,params)
+        first=store_packed_records(bounded_query,self.batches,records)
+        self.assertEqual(first,{"existing":0,"newly_packed":105,"verified":105})
+        restored=read_archive_records(bounded_query,[x["sha256"] for x in records])
+        self.assertEqual([x["payload"] for x in restored],[x["payload"] for x in records])
+        self.assertEqual(store_packed_records(bounded_query,self.batches,records),
+                         {"existing":105,"newly_packed":0,"verified":105})
+
+
 class PackedArchiveSizeTests(unittest.TestCase):
     def test_packed_storage_reduces_sqlite_pages_for_representative_history(self):
         import sqlite3
