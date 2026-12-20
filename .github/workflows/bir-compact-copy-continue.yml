@@ -51,3 +51,5 @@ jobs:
           path: compact-continuation-report.json
           retention-days: 14
           if-no-files-found: error
+
+# Revalidate isolated continuation after runtime-config separation.
