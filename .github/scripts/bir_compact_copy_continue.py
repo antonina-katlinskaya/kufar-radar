@@ -167,18 +167,24 @@ def verify_range(prepared,empty=False):
         prev=values(rows[-1])
     assert got==expected,"Incomplete or extra rows in candidate range"
 
-def select_next(parts,ledger):
+def next_candidates(parts,ledger):
     done={r[0] for r in ledger}
     pending=[r[0] for r in ledger if r[3].startswith(PENDING)]
     byid={x["part"]:x for x in parts}
-    if pending:return byid[min(pending)],True
-    # Finish the operational tables before the large historical queues.
+    if pending:return [(byid[min(pending)],True)]
     order=[ADS,PROFILE,"bir_objects","bir_excluded","bir_lossless_position","kufar_bridge_seen_state","kufar_bridge_state","kufar_employee_profile_map","kufar_price_alert_queue","kufar_price_alert_state","kufar_profile_cycle_seen","kufar_reference_snapshot","service_state","bir_events","bir_scans","kufar_match_proposals","kufar_import_scans","kufar_bridge_events"]
     assert set(order)=={x["table"] for x in parts}
+    result=[]
     for table in order:
-        for part in parts:
-            if part["table"]==table and part["part"] not in done:return part,False
-    return None,False
+        unfinished=next((x for x in parts if x["table"]==table and x["part"] not in done),None)
+        if unfinished:result.append((unfinished,False))
+    # When a full part cannot fit, try the lowest-cost next parts of other tables.
+    # Never skip a part inside one table; never bypass pending verification.
+    return result[:1]+sorted(result[1:],key=lambda x:x[0]["estimated_row_and_index_writes"])
+
+def select_next(parts,ledger):
+    candidates=next_candidates(parts,ledger)
+    return candidates[0] if candidates else (None,False)
 
 def main():
     assert os.environ["CF_ACCOUNT_ID"]==b.ACCOUNT and os.environ["GITHUB_REPOSITORY"]=="antonina-katlinskaya/kufar-radar"
@@ -188,7 +194,7 @@ def main():
     target=b.api();assert target["name"]==b.TARGET_NAME and target["uuid"]==b.TARGET
     assert target["file_size"]<450_000_000
     validate_only=os.environ.get("COMPACT_VALIDATE_ONLY","0")=="1"
-    if not allowed(0 if validate_only else 9000,60000):return report("quota_stop_before_restore")
+    if not allowed(0,60000):return report("quota_stop_before_restore")
     raw=Path("backup/bir-backup.enc").read_bytes();manifest=json.loads(Path("plan/compact-copy-plan.json").read_text())
     assert raw[:4]==b"BIR1" and b.sha(raw)==b.SOURCE_HASH==manifest["encrypted_backup_sha256"]
     assert manifest["backup_run_id"]==b.BACKUP_RUN and manifest["verified_local_replay"]
@@ -217,8 +223,8 @@ def main():
             return report("validated_remaining_plan",snapshot_rows=manifest["source_rows"],verified_snapshot_rows=verified,archived_profiles=archived,remaining_snapshot_rows=manifest["source_rows"]-verified,remaining_write_model=remaining_model,planned_tables=planned,loaded_tables=sums)
         completed=[];status="batch_complete"
         for _ in range(max_parts):
-            part,pending=select_next(parts,ledger)
-            if part is None:
+            candidates=next_candidates(parts,ledger)
+            if not candidates:
                 # A snapshot is only complete after total-count verification.
                 # Allow a later run if the read reserve does not permit the full audit.
                 if not allowed(0,sum(planned.values())+10000):
@@ -226,9 +232,17 @@ def main():
                 for t,n in planned.items():
                     assert b.query("SELECT COUNT(*) AS n FROM "+p.q(t))["results"]==[{"n":n}]
                 status="snapshot_rows_verified";break
-            cost=part["estimated_row_and_index_writes"]+2
-            if not allowed(cost,3*part["rows"]+10000):
+            selected=None
+            for option,is_pending in candidates:
+                cost=2 if is_pending else option["estimated_row_and_index_writes"]+2
+                if allowed(cost,3*option["rows"]+10000):
+                    selected=(option,is_pending,cost);break
+                # Remaining candidates are sorted in ascending cost. If smallest
+                # also cannot fit, larger ones cannot safely fit this measurement.
+                if option is not candidates[0][0]:break
+            if selected is None:
                 status="quota_stop";break
+            part,pending,cost=selected
             prepared=prepared_part(db,parts,part,profiles)
             if not pending:
                 verify_range(prepared,empty=True)
