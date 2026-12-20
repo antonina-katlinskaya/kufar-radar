@@ -83,7 +83,6 @@ def main():
    "deferred_import_meta":{k:dm.get(k) for k in ("rows_read","rows_written","size_after","changes")},
    "deferred_index_build_meta":{k:ix["meta"].get(k) for k in ("rows_read","rows_written","size_after","changes")},
    "checks":checks,"comparison":{"indexed_total_rows_written":im.get("rows_written"),"deferred_total_rows_written":(dm.get("rows_written") or 0)+(ix["meta"].get("rows_written") or 0)}})
-  open(MARKER,"w").write(json.dumps({"completed_at":datetime.now(timezone.utc).isoformat(),"run_id":os.environ["GITHUB_RUN_ID"]},indent=2))
  finally:
   clean=[]
   for d in dbs:
@@ -92,5 +91,7 @@ def main():
   report["cleanup"]=clean
   report["status"]="success" if report.get("status")=="success" and all(x["deleted"] for x in clean) else ("quota_stop" if report.get("status")=="quota_stop" else "failed")
   open("bir-index-pilot-report.json","w").write(json.dumps(report,indent=2));print(json.dumps(report,ensure_ascii=False),flush=True)
+ if report["status"]=="success":
+  open(MARKER,"w").write(json.dumps({"completed_at":datetime.now(timezone.utc).isoformat(),"run_id":os.environ["GITHUB_RUN_ID"]},indent=2))
  if report["status"] not in ("success","quota_stop"):raise RuntimeError("Pilot failed or cleanup incomplete")
 if __name__=="__main__":main()
