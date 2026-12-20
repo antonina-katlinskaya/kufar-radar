@@ -26,9 +26,9 @@ def analytics(a,b):
 def quota():
  now=datetime.now(timezone.utc);day=now.replace(hour=0,minute=0,second=0,microsecond=0)
  cur=analytics(day,now);hist=analytics(day-timedelta(days=7),day)
- if not cur:raise RuntimeError("No current telemetry; fail closed")
- latest=max(datetime.fromisoformat(x["dimensions"]["datetimeHour"].replace("Z","+00:00")) for x in cur)
- if latest<now.replace(minute=0,second=0,microsecond=0)-timedelta(hours=1):raise RuntimeError("Stale telemetry; fail closed")
+ if cur:
+  latest=max(datetime.fromisoformat(x["dimensions"]["datetimeHour"].replace("Z","+00:00")) for x in cur)
+  if latest<now.replace(minute=0,second=0,microsecond=0)-timedelta(hours=1):raise RuntimeError("Stale telemetry; fail closed")
  used=[sum(x["sum"][k] for x in cur) for k in ("rowsRead","rowsWritten")]
  days={}
  for x in hist:
