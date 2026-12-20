@@ -8,7 +8,7 @@ on:
         default: 512
         type: number
       batch_count:
-        description: Maximum sequential batches (1-2); each has an independent quota guard.
+        description: Maximum sequential batches (1-3); each has an independent quota guard.
         required: true
         default: 1
         type: number
@@ -45,10 +45,10 @@ jobs:
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
           CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
           BUCKET_BATCH_COUNT: ${{ inputs.bucket_count || '512' }}
-          BUCKET_BATCH_COUNT_MAX: ${{ inputs.batch_count || '1' }}
+          BUCKET_BATCH_COUNT_MAX: ${{ inputs.batch_count || '3' }}
         run: |
           set -euo pipefail
-          case "$BUCKET_BATCH_COUNT_MAX" in 1|2) ;; *) exit 1 ;; esac
+          case "$BUCKET_BATCH_COUNT_MAX" in 1|2|3) ;; *) exit 1 ;; esac
           mkdir -p grouped-batch-reports
           for ((i=1; i<=BUCKET_BATCH_COUNT_MAX; i++)); do
             rm -f profile-bucket-batch-report.json
@@ -68,4 +68,4 @@ jobs:
           path: grouped-batch-reports/*.json
           retention-days: 14
           if-no-files-found: error
-# Approved additional single batch: 2026-12-19 23:49 Minsk.
+# Complete the remaining grouped archive in up to three guarded batches.
