@@ -1,0 +1,52 @@
+name: Bir bounded packed archive pilot
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-cold-packed-pilot.yml"]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: bir-compact-copy-candidate
+  cancel-in-progress: false
+jobs:
+  packed-pilot:
+    if: github.repository == 'antonina-katlinskaya/kufar-radar' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'Run approved bounded Bir packed offload pilot'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt cryptography
+      - name: Verify all reader and archive tests before production changes
+        run: python -m pytest -q
+      - name: Require a recent successful independent full backup restoration
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run list -R "$GITHUB_REPOSITORY" -w bir-backup-readback-audit.yml -s success -L 1 --json databaseId,updatedAt,conclusion > /tmp/backup.json
+          python - <<'PY'
+          import json,datetime
+          runs=json.load(open("/tmp/backup.json"))
+          assert runs and runs[0]["conclusion"]=="success"
+          assert datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(runs[0]["updatedAt"].replace("Z","+00:00"))<datetime.timedelta(days=2)
+          PY
+          ID=$(python -c 'import json;print(json.load(open("/tmp/backup.json"))[0]["databaseId"])')
+          gh run view "$ID" -R "$GITHUB_REPOSITORY" --json jobs > /tmp/jobs.json
+          python - <<'PY'
+          import json
+          jobs=json.load(open("/tmp/jobs.json"))["jobs"]
+          assert any(j["conclusion"]=="success" and any(s["name"]=="Verify and measure isolated restored SQLite database" and s["conclusion"]=="success" for s in j["steps"]) for j in jobs)
+          print("Recent full backup restored and independently verified.")
+          PY
+      - name: Archive at most 500 inactive payloads with quota gates and permanent readback
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          OFFLOAD_LIMIT: '500'
+        run: python .github/scripts/bir_cold_offload.py
