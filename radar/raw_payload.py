@@ -86,6 +86,10 @@ def read_archive_records(query, hashes):
     hashes = list(dict.fromkeys(hashes))
     if not hashes:
         return []
+    # Bound D1 bind parameters and response size, even for large archive batches.
+    if len(hashes) > 40:
+        return [row for offset in range(0, len(hashes), 40)
+                for row in read_archive_records(query, hashes[offset:offset + 40])]
     marks = ",".join("?" for _ in hashes)
     records = query("SELECT sha256,payload,payload_bytes FROM raw_payloads WHERE sha256 IN ("+marks+")", hashes)
     found = {r["sha256"]: r for r in records}
