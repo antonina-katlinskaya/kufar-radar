@@ -10,9 +10,10 @@ import bir_compact_copy_bootstrap as b
 from bir_profile_archive_pilot import ARCHIVE_OBJECTS,verify_archive_inventory
 from bir_profile_bucket_batch import BUCKET_OBJECTS,verify_bucket_inventory
 
-b.WRITE_BUDGET=18000
+MAX_PARTS=int(os.environ.get('COMPACT_MAX_PARTS','1'))
+assert MAX_PARTS in (1,2)
+b.WRITE_BUDGET=9000*MAX_PARTS
 b.READ_BUDGET=40000
-MAX_PARTS=2
 TABLE="kufar_ads_live"
 PENDING="pending:"
 COLS=("part_id","table_name","part_sha256","prefix_sha256","loaded_rows","total_rows","source_sha256")
