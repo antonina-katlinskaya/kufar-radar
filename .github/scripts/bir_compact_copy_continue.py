@@ -9,7 +9,6 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import bir_compact_copy_bootstrap as b
 import bir_compact_copy_plan as p
 import bir_compact_profile_model as m
-from bir_compact_copy_next import descriptor, read_ledger, validate_ledger, PENDING
 from bir_profile_archive_pilot import ARCHIVE_OBJECTS, verify_archive_inventory
 from bir_profile_archive_batch import read_marks, source_blocks, pack_marks, inventory
 from bir_profile_bucket_batch import BUCKET_OBJECTS, BUCKETS, marks, bucket_inventory, make_blocks, mark
@@ -20,6 +19,35 @@ ADS="kufar_ads_live"
 METER={"reads":0,"writes":0}
 ORIGINAL_QUERY=b.query
 ORIGINAL_IMPORT=b.import_native
+
+PENDING="pending:"
+COLS=("part_id","table_name","part_sha256","prefix_sha256","loaded_rows","total_rows","source_sha256")
+
+def descriptor(part, pending=False):
+    return (part["part"],part["table"],part["sha256"],(PENDING if pending else "")+part["sha256"],part["rows"],part["rows"],b.SOURCE_HASH)
+
+def ledger_row(r):
+    return tuple(r[k] for k in COLS)
+
+def read_ledger():
+    return [ledger_row(r) for r in b.query("SELECT "+",".join(COLS)+" FROM bir_compact_copy_progress ORDER BY part_id")["results"]]
+
+def validate_ledger(rows,parts,tables):
+    byid={p["part"]:p for p in parts}
+    assert len(rows)==len({r[0] for r in rows})
+    sums={t:0 for t in tables}
+    for r in rows:
+        p=byid[r[0]]
+        assert r in (descriptor(p),descriptor(p,True)), "Unexpected or partial ledger"
+        sums[p["table"]]+=p["rows"]
+    # Require gap-free prefixes per table, including pending entries.
+    done={r[0] for r in rows}
+    for t in tables:
+        ids=[p["part"] for p in parts if p["table"]==t]
+        loaded=[i for i in ids if i in done]
+        assert loaded==ids[:len(loaded)], "Noncontiguous ledger"
+    return sums
+
 
 def metered_query(sql, params=()):
     result=ORIGINAL_QUERY(sql,params)
