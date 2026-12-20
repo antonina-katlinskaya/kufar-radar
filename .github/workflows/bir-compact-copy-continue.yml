@@ -99,3 +99,5 @@ jobs:
         run: gh workflow disable bir-compact-copy-continue.yml -R "$GITHUB_REPOSITORY"
 
 # Immediate bounded continuation after verified first automatic batch, 2026-12-20.
+
+# Recover pending verified-manifest part; SQLite sequence overhead is reserved.
