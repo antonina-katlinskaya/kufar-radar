@@ -6,11 +6,6 @@ on:
         description: 'Type pilot-100, pilot-500 or pilot-1000 to run physical repack only'
         required: true
         type: string
-  push:
-    branches: [main]
-    paths: [".github/workflows/bir-cold-offload.yml", ".github/scripts/bir_cold_offload.py"]
-  schedule:
-    - cron: "45 * * * *"
 permissions:
   contents: write
   actions: read
