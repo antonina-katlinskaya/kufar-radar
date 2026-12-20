@@ -183,7 +183,7 @@ def next_candidates(parts,ledger,costs=None):
     return result[:1]+sorted(result[1:],key=lambda x:costs[x[0]["part"]] if costs else x[0]["estimated_row_and_index_writes"])
 
 def select_next(parts,ledger):
-    candidates=next_candidates(parts,ledger,costs)
+    candidates=next_candidates(parts,ledger)
     return candidates[0] if candidates else (None,False)
 
 def main():
