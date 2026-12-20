@@ -2,7 +2,7 @@ name: Bir D1 native import index-cost pilot
 on:
   workflow_dispatch:
   schedule:
-    - cron: "15 0 * * *"
+    - cron: "45 0 * * *"
 permissions:
   contents: write
   actions: read
