@@ -144,6 +144,7 @@ export async function saveProfileArchiveIndex(db, profileId, encodedBlocks, upda
   const existing = (await db.prepare(
     "SELECT block_no FROM kufar_ads_profile_index WHERE profile_id=? ORDER BY block_no"
   ).bind(String(profileId)).all()).results || [];
+  const statements = [];
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
     if (!/^[0-9a-f]+$/i.test(block.payloadHex) || block.payloadHex.length % 2) {
@@ -156,14 +157,18 @@ export async function saveProfileArchiveIndex(db, profileId, encodedBlocks, upda
       "inactive_count=excluded.inactive_count,updated_at=excluded.updated_at " +
       "WHERE kufar_ads_profile_index.sha256<>excluded.sha256 OR " +
       "kufar_ads_profile_index.archived_count<>excluded.archived_count";
-    await db.prepare(sql).bind(
+    statements.push(db.prepare(sql).bind(
       String(profileId), i, block.sha256, block.archivedCount,
       block.activeCount, block.inactiveCount, String(updatedAt)
-    ).run();
+    ));
   }
   if (existing.some(row => Number(row.block_no) >= blocks.length)) {
-    await db.prepare("DELETE FROM kufar_ads_profile_index WHERE profile_id=? AND block_no>=?")
-      .bind(String(profileId), blocks.length).run();
+    statements.push(db.prepare("DELETE FROM kufar_ads_profile_index WHERE profile_id=? AND block_no>=?")
+      .bind(String(profileId), blocks.length));
+  }
+  if (statements.length) {
+    if (typeof db.batch === "function") await db.batch(statements);
+    else for (const statement of statements) await statement.run();
   }
 }
 
