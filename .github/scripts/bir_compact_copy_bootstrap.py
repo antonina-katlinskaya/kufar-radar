@@ -21,8 +21,8 @@ import bir_compact_copy_plan as plan
 ACCOUNT = "25c0a116485e5071b744b0c84ec068a5"
 TARGET = os.environ.get("CF_D1_TARGET_DATABASE_ID", "")
 TARGET_NAME = os.environ.get("CF_D1_TARGET_DATABASE_NAME", "")
-SOURCE_HASH = "06bb74ccb83cdb7b7ced0264880f24873a0bde952ca94f66d7a0051d44b728a6"
-BACKUP_RUN = "50226566119"
+SOURCE_HASH = os.environ.get("BIR_SOURCE_HASH", "06bb74ccb83cdb7b7ced0264880f24873a0bde952ca94f66d7a0051d44b728a6")
+BACKUP_RUN = os.environ.get("BIR_BACKUP_RUN", "50226566119")
 TARGET_TABLES = ("kufar_profiles",)
 ADS_ARCHIVE_DDL = (
     "CREATE TABLE kufar_ads_cold_blocks(bucket_id INTEGER NOT NULL,block_no INTEGER NOT NULL,membership BLOB NOT NULL,payload BLOB NOT NULL,sha256 TEXT NOT NULL,row_count INTEGER NOT NULL,PRIMARY KEY(bucket_id,block_no)) WITHOUT ROWID",
