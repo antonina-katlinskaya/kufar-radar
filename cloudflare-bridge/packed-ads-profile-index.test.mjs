@@ -102,3 +102,20 @@ test("loader joins multiple profile index blocks and rejects gaps", async () => 
   const brokenDb={prepare(sql){return {bind(...args){return {async all(){return {results:brokenRows.filter(row=>args.includes(row.profile_id))};}};}};}};
   if(brokenRows.length>1)await assert.rejects(()=>loadProfileArchiveIndex(brokenDb,"profile-x"),/block sequence gap/);
 });
+
+test("profile index block replacement and tail deletion are one atomic D1 batch", async () => {
+  const active=Array.from({length:4001},(_,i)=>"atomic-"+i);
+  const blocks=await encodeProfileArchiveIndexBlocks(active,[]);
+  let batchStatements=[];
+  let individualRuns=0;
+  const db={
+    prepare(sql){return {bind(...args){return {
+      async all(){return {results:[{block_no:0},{block_no:1},{block_no:2}]};},
+      async run(){individualRuns++;return {meta:{changes:1}};}
+    };}};},
+    async batch(statements){batchStatements=statements;return statements.map(()=>({meta:{changes:1}}));}
+  };
+  await saveProfileArchiveIndex(db,"atomic-profile",blocks,"2026-12-21T00:00:00Z");
+  assert.equal(batchStatements.length,blocks.length+1);
+  assert.equal(individualRuns,0);
+});
