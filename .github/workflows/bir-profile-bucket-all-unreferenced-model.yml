@@ -1,7 +1,7 @@
 name: Bir compact copy - all unreferenced profile bucket model (direct prefix check)
 on:
   push:
-    branches: [work/packed-ads-profile-index-20261221]
+    branches: [model/dec21-full-compact-candidate-20261221]
     paths: [".github/workflows/bir-profile-bucket-all-unreferenced-model.yml"]
 permissions:
   contents: read
