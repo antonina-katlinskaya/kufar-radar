@@ -14,6 +14,13 @@ TABLE = "kufar_ads_live"
 BUCKET_BITS = 10
 KEY_BYTES = 8
 MAX_ROWS = 128
+MAX_COMPRESSED_BYTES = 38000
+
+def pack_block(rows):
+    raw = json.dumps(rows, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    payload = gzip.compress(raw, compresslevel=9, mtime=0)
+    assert len(payload) <= MAX_COMPRESSED_BYTES, "Single packed block exceeds safe SQL payload target"
+    return payload, hashlib.sha256(raw).hexdigest()
 
 def fingerprint(value):
     digest = hashlib.sha256(str(value).encode()).digest()
@@ -59,10 +66,16 @@ def run():
         max_payload = 0
         expected_blocks = {}
         for bucket, rows in sorted(buckets.items()):
-            for start in range(0, len(rows), MAX_ROWS):
-                block_no = start // MAX_ROWS
-                part = rows[start:start+MAX_ROWS]
-                payload, digest = m.pack(part)
+            start = 0
+            block_no = 0
+            while start < len(rows):
+                end = min(start + MAX_ROWS, len(rows))
+                while True:
+                    part = rows[start:end]
+                    payload, digest = pack_block(part)
+                    if len(payload) <= MAX_COMPRESSED_BYTES:
+                        break
+                    end = start + max(1, (end-start)//2)
                 membership = b"".join(sorted(fingerprint(r[ad_pos])[1] for r in part))
                 assert len(membership) == len(part) * KEY_BYTES
                 target.execute("INSERT INTO packed_ads VALUES(?,?,?,?,?,?)",
@@ -71,6 +84,8 @@ def run():
                 blocks += 1
                 packed_bytes += len(payload) + len(membership)
                 max_payload = max(max_payload, len(payload))
+                start = end
+                block_no += 1
         target.commit()
         assert target.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
@@ -119,7 +134,8 @@ def run():
             "baseline_estimated_writes": len(source_rows) * baseline_per_row,
             "baseline_writes_per_source_row": baseline_per_row,
             "bucket_count_used": len(buckets),
-            "packed_block_rows": MAX_ROWS,
+            "packed_block_rows_max": MAX_ROWS,
+            "max_compressed_payload_limit": MAX_COMPRESSED_BYTES,
             "packed_block_writes": blocks,
             "packed_writes_per_source_row": round(blocks / len(source_rows), 6),
             "estimated_write_reduction_factor": round((len(source_rows)*baseline_per_row)/blocks, 2),
