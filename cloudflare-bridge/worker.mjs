@@ -238,11 +238,12 @@ async function scanMarket(env) {
   for(let i=0;i<MARKET_PAGES&&deepCursor;i++){const p=await fetchMarket(deepCursor);seen+=p.ads.length;for(const ad of p.ads)if(ad.company_ad&&claimed(ad))ads.set(String(ad.ad_id),ad);deepCursor=p.next;deepPage++;}
   mw=ads.size;const accounts=await marketAccounts(db,ads);
   const ids=[...ads.keys()],prior=new Map();for(let i=0;i<ids.length;i+=100){const part=ids.slice(i,i+100);const q=await db.prepare(`SELECT rowid AS rowid,ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present FROM kufar_ads_live WHERE ad_id IN (${part.map(()=>'?').join(',')})`).bind(...part).all();for(const x of q.results)prior.set(x.ad_id,x);}
-  const marketPlans=new Map([...ads.values()].map(ad=>[String(ad.ad_id),marketAccountPlan(ad.account_id,prior.get(String(ad.ad_id)),accounts)]));
+  const marketCandidatePlans=new Map([...ads.values()].map(ad=>[String(ad.ad_id),marketAccountPlan(ad.account_id,prior.get(String(ad.ad_id)),accounts)]));
   const marketArchiveIndexes=env.BIR_ADS_ARCHIVE_ENABLED==='1'
-    ? await loadProfileArchiveIndexes(db,[...marketPlans.values()].map(plan=>plan.profile))
+    ? await loadProfileArchiveIndexes(db,[...marketCandidatePlans.values()].map(plan=>plan.profile))
     : new Map();
   await mergePackedAds(db,ids,prior,env.BIR_ADS_ARCHIVE_ENABLED,marketArchiveIndexes);
+  const marketPlans=new Map([...ads.values()].map(ad=>[String(ad.ad_id),marketAccountPlan(ad.account_id,prior.get(String(ad.ad_id)),accounts)]));
   const groups=[],proposals=[],rehydratedByProfile=new Map();
   for(const ad of ads.values()){const old=prior.get(String(ad.ad_id)),plan=marketPlans.get(String(ad.ad_id)),profile=plan.profile,r=parsed(ad,profile),writes=[];
     if(!old){writes.push(db.prepare('INSERT INTO kufar_ads_live(ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)').bind(r.id,profile,now,r.list_time,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),now,now));writes.push(event(db,r.id,now,scanId,'appeared'));proposals.push(r);added++;}
