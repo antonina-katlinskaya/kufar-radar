@@ -60,6 +60,9 @@ def main():
         assert remote==expected_remote,"Existing candidate bucket payload metadata does not match source snapshot"
         all_pred=m.cold_predicate(False)+" AND account_id IS NOT NULL AND profile_id=('account:'||account_id) AND p.rowid>?"
         all_rows=list(db.execute("SELECT "+cols+" FROM kufar_profiles p WHERE "+all_pred+" ORDER BY p.rowid",(cutoff,)))
+        total_unreferenced=db.execute("SELECT COUNT(*) FROM kufar_profiles p WHERE "+m.cold_predicate(False)).fetchone()[0]
+        prefix_unreferenced=db.execute("SELECT COUNT(*) FROM kufar_profiles p WHERE "+m.cold_predicate(False)+" AND p.rowid<=?",(cutoff,)).fetchone()[0]
+        assert len(all_rows)==total_unreferenced-prefix_unreferenced
         old_ids={r[1] for r in old_rows}
         extras=[r for r in all_rows if r[1] not in old_ids]
         assert len(all_rows)==241945-1575
@@ -77,13 +80,13 @@ def main():
                 new_meta.append({"bucket_id":i,"block_number":block[0],"sha256":block[5],"membership_sha256":block[3],"row_count":len(block[1])})
         profile_total=db.execute("SELECT COUNT(*) FROM kufar_profiles").fetchone()[0]
         assert profile_total==247869
-        assert direct_count+sum(x["row_count"] for x in final_marks)==len(all_rows)+direct_count
+        assert direct_count+sum(x["row_count"] for x in final_marks)==len(all_rows)
         assert sum(len(v) for v in appended.values())==len(new_meta)
         assert sum(len(x[1]) for v in appended.values() for x in v)==len(extras)
         assert all(len(x[1])<=MAX_ROWS and len(x[4])<40000 for v in appended.values() for x in v)
         # The bootstrap prefix stays hot, even if some of its market rows are unreferenced.
         hot_count=profile_total-direct_count-sum(x["row_count"] for x in final_marks)
-        assert hot_count==7499
+        assert hot_count==profile_total-(total_unreferenced-prefix_unreferenced)
         db.close()
     out={
       "status":"incremental_bucket_extension_model_verified",
@@ -93,6 +96,8 @@ def main():
       "existing_direct_archived_profiles":direct_count,
       "existing_grouped_archived_profiles":sum(x["row_count"] for x in old_marks),
       "existing_grouped_blocks":len(remote),
+      "total_unreferenced_market_profiles":total_unreferenced,
+      "unreferenced_profiles_kept_in_bootstrap_prefix":prefix_unreferenced,
       "additional_unreferenced_profiles":len(extras),
       "additional_bucket_blocks":len(new_meta),
       "buckets_with_additional_blocks":sum(bool(v) for v in appended.values()),
