@@ -108,10 +108,10 @@ def main():
         first=next(x for x in manifest["parts"] if x["stage"]=="data" and x["table"]=="kufar_profiles")
         prefix=list(itertools.islice(p.ordered(db,m.TABLE,fields,keys),first["rows"]));assert len(prefix)==1600
         cutoff=prefix[-1][0]
-        for block,row in zip(source_blocks(db,fields,cutoff,len(direct)),direct):
+        for block,row in zip(source_blocks(db,fields,cutoff,len(direct),old_only=False),direct):
             # Source hashes prove already archived prefix is exactly disjoint.
             assert pack_marks(block,1)==row
-        pred=m.cold_predicate(True)+" AND account_id IS NOT NULL AND profile_id=('account:'||account_id) AND p.rowid>?"
+        pred=m.cold_predicate(False)+" AND account_id IS NOT NULL AND profile_id=('account:'||account_id) AND p.rowid>?"
         cur=db.execute("SELECT "+",".join("p."+p.q(x) for x in fields)+" FROM kufar_profiles p WHERE "+pred+" ORDER BY p.rowid",(cutoff,))
         skipped=sum(1 for _ in itertools.islice(cur,direct_count));assert skipped==direct_count
         groups=collections.defaultdict(list)
