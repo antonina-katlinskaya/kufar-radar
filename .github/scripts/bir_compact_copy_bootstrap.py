@@ -19,8 +19,8 @@ from pathlib import Path
 import bir_compact_copy_plan as plan
 
 ACCOUNT = "25c0a116485e5071b744b0c84ec068a5"
-TARGET = os.environ.get("CF_D1_TARGET_DATABASE_ID", "7a01f5dc-f5f3-4ce7-a341-86f2381f702a")
-TARGET_NAME = os.environ.get("CF_D1_TARGET_DATABASE_NAME", "bir-compact-copy-20261218")
+TARGET = os.environ.get("CF_D1_TARGET_DATABASE_ID", "")
+TARGET_NAME = os.environ.get("CF_D1_TARGET_DATABASE_NAME", "")
 SOURCE_HASH = "06bb74ccb83cdb7b7ced0264880f24873a0bde952ca94f66d7a0051d44b728a6"
 BACKUP_RUN = "50226566119"
 TARGET_TABLES = ("kufar_profiles",)
@@ -235,6 +235,8 @@ def verify(expected, progress, objects):
     return result,meter
 
 def main():
+    if not TARGET or not TARGET_NAME:
+        raise RuntimeError("Packed candidate ID/name must be explicit; the existing compact candidate is protected")
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     assert os.environ["CF_ACCOUNT_ID"]==ACCOUNT
     assert os.environ.get("GITHUB_REPOSITORY")=="antonina-katlinskaya/kufar-radar"
