@@ -108,8 +108,7 @@ def profile_plan(db,manifest,direct,grouped):
     for r in old_group_rows:
         old_groups[fingerprint(r[2])[0]].append(r)
     old_blocks={i:make_blocks(old_groups[i]) for i in range(BUCKETS)}
-    assert sum(len(v) for v in old_blocks.values())==BUCKETS
-    assert sum(len(v[0][1]) for v in old_blocks.values())==len(old_group_rows)
+    assert sum(len(block[1]) for blocks in old_blocks.values() for block in blocks)==len(old_group_rows)
     # Extend each existing bucket with the all-unreferenced rows not already
     # present in the old-only archive. Existing block numbers remain immutable.
     all_pred=m.cold_predicate(False)+" AND account_id IS NOT NULL AND COALESCE(profile_id=('account:'||account_id),0)"
