@@ -65,6 +65,20 @@ export async function decodeProfileArchiveIndex(row) {
   return {activeIds: new Set(active), inactiveIds: new Set(inactive), sha256: digest};
 }
 
+export async function loadProfileArchiveIndexes(db, profileIds) {
+  const ids = [...new Set([...profileIds].map(String))];
+  const found = new Map();
+  for (let i = 0; i < ids.length; i += 80) {
+    const part = ids.slice(i, i + 80);
+    const rows = (await db.prepare(
+      "SELECT profile_id,hex(payload) AS payload_hex,sha256,archived_count,active_count,inactive_count " +
+      "FROM kufar_ads_profile_index WHERE profile_id IN (" + part.map(() => "?").join(",") + ")"
+    ).bind(...part).all()).results || [];
+    for (const row of rows) found.set(String(row.profile_id), await decodeProfileArchiveIndex(row));
+  }
+  return found;
+}
+
 export async function loadProfileArchiveIndex(db, profileId) {
   const row = await db.prepare(
     "SELECT hex(payload) AS payload_hex,sha256,archived_count,active_count,inactive_count " +
