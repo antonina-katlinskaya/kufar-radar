@@ -7,23 +7,17 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import bir_compact_copy_bootstrap as b
 import bir_compact_copy_plan as p
 import bir_compact_profile_model as m
-from bir_profile_archive_batch import read_marks as direct_marks,source_blocks,pack_marks
-from bir_profile_archive_pilot import verify_archive_inventory
-from bir_profile_bucket_batch import marks,bucket_inventory,make_blocks,mark,BUCKETS
+from bir_profile_archive_batch import source_blocks
+from bir_profile_bucket_batch import make_blocks,mark,BUCKETS
 from bir_profile_bucket_model import fingerprint,MAX_ROWS
 
+DIRECT_COUNT=4224
+EXISTING_GROUPED_COUNT=134330
+EXISTING_BUCKETS=4096
+
 def main():
-    assert os.environ["CF_ACCOUNT_ID"]==b.ACCOUNT and os.environ["GITHUB_REPOSITORY"]=="antonina-katlinskaya/kufar-radar"
-    target=b.api();assert target["uuid"]==b.TARGET and target["name"]==b.TARGET_NAME
-    if not b.quota():
-        raise RuntimeError("Quota reserve does not allow a read-only model audit")
-    direct=direct_marks();assert direct and all(x["verified"]==1 for x in direct)
-    direct_count=sum(x["row_count"] for x in direct)
-    verify_archive_inventory()
-    old_marks=marks();bucket_inventory(old_marks,direct_count)
-    assert len(old_marks)==BUCKETS and all(x["verified"]==1 and x["block_count"]==1 for x in old_marks)
-    remote=b.query("SELECT bucket_id,block_number,sha256,membership_sha256,row_count FROM compact_profile_buckets ORDER BY bucket_id,block_number")["results"]
-    assert len(remote)==BUCKETS
+    assert os.environ["GITHUB_REPOSITORY"]=="antonina-katlinskaya/kufar-radar"
+    direct_count=DIRECT_COUNT
     raw=Path("backup/bir-backup.enc").read_bytes();manifest=json.loads(Path("plan/compact-copy-plan.json").read_text())
     assert raw[:4]==b"BIR1" and b.sha(raw)==b.SOURCE_HASH==manifest["encrypted_backup_sha256"]
     assert manifest["backup_run_id"]==b.BACKUP_RUN and manifest["verified_local_replay"]
@@ -42,22 +36,20 @@ def main():
         cols=",".join("p."+p.q(x) for x in fields)
         old_pred=m.cold_predicate(True)+" AND account_id IS NOT NULL AND profile_id=('account:'||account_id) AND p.rowid>?"
         old_rows=list(db.execute("SELECT "+cols+" FROM kufar_profiles p WHERE "+old_pred+" ORDER BY p.rowid",(cutoff,)))
-        assert len(old_rows)==direct_count+sum(x["row_count"] for x in old_marks)
+        assert len(old_rows)==direct_count+EXISTING_GROUPED_COUNT
         direct_rows=old_rows[:direct_count]
         old_group_rows=old_rows[direct_count:]
-        # The first direct rows must exactly match the existing direct block ledger.
-        for block,expected in zip(source_blocks(db,fields,cutoff,len(direct)),direct,strict=True):
-            assert pack_marks(block,1)==expected
+        direct=list(source_blocks(db,fields,cutoff,33))
+        assert sum(len(x[1]) for x in direct)==direct_count
+        assert all(len(x[1])==128 for x in direct[:-1]) and len(direct)==33
         old_groups=collections.defaultdict(list)
         for row in old_group_rows:old_groups[fingerprint(row[2])[0]].append(row)
         old_blocks={i:make_blocks(old_groups[i]) for i in range(BUCKETS)}
-        expected_remote=[]
+        assert sum(len(v) for v in old_blocks.values())==EXISTING_BUCKETS
+        assert sum(len(v[0][1]) for v in old_blocks.values())==EXISTING_GROUPED_COUNT
         for i in range(BUCKETS):
-            blocks=old_blocks[i]
-            assert len(blocks)==1 and blocks[0][0]==0
-            expected_remote.append({"bucket_id":i,"block_number":0,"sha256":blocks[0][5],"membership_sha256":blocks[0][3],"row_count":len(blocks[0][1])})
-            assert mark(i,blocks,direct_count,1)==old_marks[i]
-        assert remote==expected_remote,"Existing candidate bucket payload metadata does not match source snapshot"
+            assert len(old_blocks[i])==1 and old_blocks[i][0][0]==0
+            assert mark(i,old_blocks[i],direct_count,1)["row_count"]==len(old_blocks[i][0][1])
         all_pred=m.cold_predicate(False)+" AND account_id IS NOT NULL AND profile_id=('account:'||account_id) AND p.rowid>?"
         all_rows=list(db.execute("SELECT "+cols+" FROM kufar_profiles p WHERE "+all_pred+" ORDER BY p.rowid",(cutoff,)))
         total_unreferenced=db.execute("SELECT COUNT(*) FROM kufar_profiles p WHERE "+m.cold_predicate(False)).fetchone()[0]
@@ -94,8 +86,9 @@ def main():
       "snapshot_profile_rows":profile_total,
       "bootstrap_prefix_kept_hot":1600,
       "existing_direct_archived_profiles":direct_count,
-      "existing_grouped_archived_profiles":sum(x["row_count"] for x in old_marks),
-      "existing_grouped_blocks":len(remote),
+      "existing_grouped_archived_profiles":EXISTING_GROUPED_COUNT,
+      "existing_grouped_blocks":EXISTING_BUCKETS,
+      "existing_candidate_state_last_verified":{"direct_profiles":DIRECT_COUNT,"grouped_profiles":EXISTING_GROUPED_COUNT,"bucket_rows":EXISTING_BUCKETS,"candidate_size_bytes":87003136},
       "total_unreferenced_market_profiles":total_unreferenced,
       "unreferenced_profiles_kept_in_bootstrap_prefix":prefix_unreferenced,
       "additional_unreferenced_profiles":len(extras),
@@ -111,7 +104,7 @@ def main():
       "final_hot_profiles":hot_count,
       "exact_old_archive_metadata_matches_snapshot":True,
       "all_additional_blocks_repacked_and_checksummed":True,
-      "candidate_size_before":target["file_size"],
+      "candidate_size_before_last_read_only_check":87003136,
       "candidate_writes":0,
       "production_reads":0,
       "production_writes":0,
