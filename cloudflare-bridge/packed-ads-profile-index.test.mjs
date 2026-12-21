@@ -62,7 +62,7 @@ test("saving the same profile payload uses a deterministic no-op predicate", asy
   await saveProfileArchiveIndex(db,"p",encoded,"2026-12-21T00:00:00.000Z");
   assert.match(saved.sql,/WHERE kufar_ads_profile_index\.sha256<>excluded\.sha256/);
   assert.equal(saved.args[0],"p");
-  assert.equal(saved.args[1],encoded.sha256);
+  assert.equal(saved.args[2],encoded.sha256);
 });
 
 test("large profile index splits into bounded blocks and preserves all IDs", async () => {
