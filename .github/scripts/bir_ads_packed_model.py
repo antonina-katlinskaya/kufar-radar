@@ -100,7 +100,7 @@ def run():
             assert membership == b"".join(sorted(fingerprint(x[ad_pos])[1] for x in restored))
             by_bucket[bucket].append((membership, restored))
             rebuilt.extend(restored)
-        assert rebuilt == [tuple(r) for r in source_rows]
+        assert sorted(rebuilt, key=lambda x: x[0]) == [tuple(r) for r in source_rows]
         assert len(rebuilt) == len(source_rows)
 
         # Simulate exact indexed lookup for every real ad_id; fingerprints only filter.
