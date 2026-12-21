@@ -180,7 +180,7 @@ def prepare(source, manifest):
         prefix="INSERT INTO "+plan.q(table)+"("+",".join(map(plan.q,fields))+") VALUES("
         lines=[prefix+",".join(plan.literal(v) for v in row)+")" for row in rows]
         assert len(lines)==part["rows"] and sha(sql_bytes(lines))==part["sha256"]
-        assert N<len(lines)
+        assert N<=len(lines)
         first=lines[:N]
         prepared.extend(first)
         all_progress.append((part["part"],table,part["sha256"],sha(sql_bytes(first)),N,part["rows"]))
