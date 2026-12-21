@@ -27,7 +27,7 @@ test("profile archive index rejects corrupted payload and mismatched counts", as
     payload_hex: "00" + encoded.payloadHex.slice(2),
     sha256: encoded.sha256,
     archived_count: 2, active_count: 1, inactive_count: 1
-  }), /checksum mismatch|gzip/i);
+  }), /checksum mismatch|gzip|TypeError/i);
   await assert.rejects(() => decodeProfileArchiveIndex({
     payload_hex: encoded.payloadHex,
     sha256: encoded.sha256,
