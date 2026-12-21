@@ -195,7 +195,9 @@ async function scanMarket(env) {
   const ads=new Map();for(let i=0;i<MARKET_PAGES;i++){const p=await fetchMarket(cursor);total=p.total;seen+=p.ads.length;for(const ad of p.ads)if(ad.company_ad&&claimed(ad))ads.set(String(ad.ad_id),ad);cursor=p.next;if(!cursor)break;}
   let deepCursor=state.cursor||cursor,deepPage=state.cursor?state.page_number:MARKET_PAGES+1;
   for(let i=0;i<MARKET_PAGES&&deepCursor;i++){const p=await fetchMarket(deepCursor);seen+=p.ads.length;for(const ad of p.ads)if(ad.company_ad&&claimed(ad))ads.set(String(ad.ad_id),ad);deepCursor=p.next;deepPage++;}
-  mw=ads.size;const accounts=await marketAccounts(db,ads);
+  // Market feed account IDs are kept on ad rows; they are not census profiles.
+  // Do not create a kufar_profiles row for every account encountered in the feed.
+  mw=ads.size;const accounts=new Set();
   const ids=[...ads.keys()],prior=new Map();for(let i=0;i<ids.length;i+=100){const part=ids.slice(i,i+100);const q=await db.prepare(`SELECT rowid AS rowid,ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present FROM kufar_ads_live WHERE ad_id IN (${part.map(()=>'?').join(',')})`).bind(...part).all();for(const x of q.results)prior.set(x.ad_id,x);}
   await mergePackedAds(db,ids,prior,env.BIR_ADS_ARCHIVE_ENABLED);
   const groups=[],proposals=[];
@@ -210,8 +212,7 @@ async function scanMarket(env) {
       }
       if(diffs.length){for(const k of diffs)writes.push(event(db,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(diffs.some(k=>['area','rooms','floor','address'].includes(k)))proposals.push(r);changed++;}
     }
-    if(plan.register){const p=ad.account_parameters||[];writes.push(linkedMarketProfile(db,plan,r.id,param(p,'name'),param(p,'contact_person'),now));}
-    if(writes.length)groups.push({writes,profileStatement:plan.register});
+    if(writes.length)groups.push({writes});
   }
   const discoveredProfiles=await marketBatches(db,groups);for(const r of proposals)await propose(db,r,now);
   await db.prepare("INSERT INTO kufar_bridge_state(profile_id,cursor,page_number,last_cycle_at,last_success_at) VALUES('market',?,?,?,?) ON CONFLICT(profile_id) DO UPDATE SET cursor=excluded.cursor,page_number=excluded.page_number,last_cycle_at=excluded.last_cycle_at,last_success_at=excluded.last_success_at").bind(deepCursor,deepPage,deepCursor?null:now,now).run();
