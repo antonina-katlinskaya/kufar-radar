@@ -39,6 +39,12 @@ def orphan_sql():
             "AND julianday(first_seen)<julianday(?) AND " + guards +
             " ORDER BY profile_id LIMIT ?)")
 
+def archive_schema_sql():
+    # Once the compact archive is present, the legacy orphan cleaner must not
+    # delete hot-prefix or rehydrated rows without consulting the archive layer.
+    return ("SELECT COUNT(*) AS n FROM sqlite_schema WHERE type='table' "
+            "AND name IN ('compact_profile_blocks','compact_profile_lookup','compact_profile_buckets')")
+
 def budget(today, previous):
     # Yesterday is a conservative proxy for the rest of today's collectors,
     # not extra quota. Do not infer spare capacity from an early morning alone.
@@ -87,6 +93,9 @@ def run():
         if not d.get("success") or not d["result"][0].get("success"):
             raise RuntimeError("D1 operation failed")
         return d["result"][0]
+    # Never run the legacy deletion path against an archive-enabled database.
+    if sql(archive_schema_sql())["results"][0]["n"]>0:
+        return stop("profile archive active; legacy orphan cleanup disabled")
     # Require a recent independently verified backup before any deletion.
     backups = request(f"https://api.github.com/repos/{REPO}/actions/workflows/bir-backup-readback-audit.yml/runs?status=success&branch=main&per_page=1",
                       os.environ["GITHUB_TOKEN"])["workflow_runs"]

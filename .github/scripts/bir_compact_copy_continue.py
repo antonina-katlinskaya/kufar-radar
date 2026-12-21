@@ -84,7 +84,7 @@ def make_part(part_id,table,fields,rows,nidx):
             "sha256":b.sha(b.sql_bytes(lines))}
 
 def profile_plan(db,manifest,direct,grouped):
-    """Prove exact archived partition and generate only its disjoint hot suffix."""
+    """Reconstruct old plus appended archive blocks; emit only retained hot profiles."""
     assert len(grouped)==BUCKETS and all(r["verified"]==1 for r in grouped)
     assert direct and all(r["verified"]==1 for r in direct)
     m.ref_inventory(db)
@@ -94,19 +94,43 @@ def profile_plan(db,manifest,direct,grouped):
     prefix=list(itertools.islice(p.ordered(db,PROFILE,fields,keys),first["rows"]))
     assert len(prefix)==1600 and make_part(first["part"],PROFILE,fields,prefix,nidx)["sha256"]==first["sha256"]
     cutoff=prefix[-1][0]
-    for block,expected in zip(source_blocks(db,fields,cutoff,len(direct)),direct,strict=True):
-        assert pack_marks(block,1)==expected
     direct_count=sum(r["row_count"] for r in direct)
-    predicate=m.cold_predicate(True)+" AND account_id IS NOT NULL AND COALESCE(profile_id=('account:'||account_id),0)"
+    # The existing direct archive is the first exact old-only source prefix.
+    direct_source=list(source_blocks(db,fields,cutoff,len(direct)))
+    assert len(direct_source)==len(direct)
+    for block,expected in zip(direct_source,direct,strict=True):
+        assert pack_marks(block,1)==expected
     cols=",".join("p."+p.q(c) for c in fields)
-    archived=list(db.execute("SELECT "+cols+" FROM kufar_profiles p WHERE ("+predicate+") AND p.rowid>? ORDER BY p.rowid",(cutoff,)))
-    groups=collections.defaultdict(list)
-    for r in archived[direct_count:]:groups[fingerprint(r[2])[0]].append(r)
-    for i,r in enumerate(grouped):
-        assert r==mark(i,make_blocks(groups[i]),direct_count,1)
-    assert len(archived)==direct_count+sum(r["row_count"] for r in grouped)==138554
-    cursor=db.execute("SELECT "+cols+" FROM kufar_profiles p WHERE NOT COALESCE(("+predicate+"),0) AND p.rowid>? ORDER BY p.rowid",(cutoff,))
-    parts=[first]; batches={first["part"]:prefix}
+    old_pred=m.cold_predicate(True)+" AND account_id IS NOT NULL AND COALESCE(profile_id=('account:'||account_id),0)"
+    old_rows=list(db.execute("SELECT "+cols+" FROM kufar_profiles p WHERE ("+old_pred+") AND p.rowid>? ORDER BY p.rowid",(cutoff,)))
+    old_group_rows=old_rows[direct_count:]
+    old_groups=collections.defaultdict(list)
+    for r in old_group_rows:
+        old_groups[fingerprint(r[2])[0]].append(r)
+    old_blocks={i:make_blocks(old_groups[i]) for i in range(BUCKETS)}
+    assert sum(len(block[1]) for blocks in old_blocks.values() for block in blocks)==len(old_group_rows)
+    # Extend each existing bucket with the all-unreferenced rows not already
+    # present in the old-only archive. Existing block numbers remain immutable.
+    all_pred=m.cold_predicate(False)+" AND account_id IS NOT NULL AND COALESCE(profile_id=('account:'||account_id),0)"
+    all_rows=list(db.execute("SELECT "+cols+" FROM kufar_profiles p WHERE ("+all_pred+") AND p.rowid>? ORDER BY p.rowid",(cutoff,)))
+    old_ids={r[1] for r in old_rows}
+    extras=[r for r in all_rows if r[1] not in old_ids]
+    extra_groups=collections.defaultdict(list)
+    for r in extras:
+        extra_groups[fingerprint(r[2])[0]].append(r)
+    archived_blocks={}
+    for i in range(BUCKETS):
+        appended=[]
+        for number,block in enumerate(make_blocks(extra_groups[i]),start=len(old_blocks[i])):
+            appended.append((number,*block[1:]))
+        archived_blocks[i]=old_blocks[i]+appended
+        assert grouped[i]==mark(i,archived_blocks[i],direct_count,1)
+    archived=len(all_rows)
+    assert direct_count+sum(r["row_count"] for r in grouped)==archived
+    # Prefix stays hot by design. Everything else eligible is in the verified archive.
+    hot_pred="("+all_pred+")"
+    cursor=db.execute("SELECT "+cols+" FROM kufar_profiles p WHERE NOT COALESCE("+hot_pred+",0) AND p.rowid>? ORDER BY p.rowid",(cutoff,))
+    parts=[first];batches={first["part"]:prefix}
     capacity=p.PART_BUDGET//(1+nidx)
     base=max(x["part"] for x in manifest["parts"])+1
     for offset in itertools.count():
@@ -115,8 +139,8 @@ def profile_plan(db,manifest,direct,grouped):
         part=make_part(base+offset,PROFILE,fields,rows,nidx)
         parts.append(part);batches[part["part"]]=rows
     total=db.execute("SELECT COUNT(*) FROM kufar_profiles").fetchone()[0]
-    assert sum(x["rows"] for x in parts)+len(archived)==total
-    return parts,batches,len(archived)
+    assert sum(x["rows"] for x in parts)+archived==total
+    return parts,batches,archived
 
 def prepared_part(db,parts,part,profiles):
     table=part["table"]
