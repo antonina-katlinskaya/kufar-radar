@@ -50,6 +50,7 @@ def test_profile_plan_extends_old_bucket_blocks_and_keeps_only_referenced_profil
     direct=list(source_blocks(db,fields,prefix[-1][0],1))
     assert len(direct)==1 and len(direct[0][1])==128
     direct_marks=[pack_marks(direct[0],1)]
+    model.ref_inventory(db)
     old_pred=model.cold_predicate(True)+" AND account_id IS NOT NULL AND COALESCE(profile_id=('account:'||account_id),0)"
     cols=",".join("p."+p.q(x) for x in fields)
     cutoff=prefix[-1][0]
@@ -72,6 +73,7 @@ def test_profile_plan_extends_old_bucket_blocks_and_keeps_only_referenced_profil
         for number,block in enumerate(make_blocks(extra_groups[i]),start=len(old_blocks[i])):
             appended.append((number,*block[1:]))
         grouped.append(mark(i,old_blocks[i]+appended,128,1))
+    db.execute("DROP TABLE referenced_profiles")
     parts,batches,archived=cc.profile_plan(db,manifest,direct_marks,grouped)
     assert archived==len(all_rows)==135
     assert sum(x["rows"] for x in parts)+archived==db.execute("SELECT COUNT(*) FROM kufar_profiles").fetchone()[0]
