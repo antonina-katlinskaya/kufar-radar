@@ -15,7 +15,7 @@ def main():
     fields, keys, fp_fields, nindexes = p.shape(db, TABLE)
     rows = list(p.ordered(db, TABLE, fields, keys))
     planned = next(x for x in manifest["tables"] if x["table"] == TABLE)
-    assert len(rows) == planned["rows"] == 50497
+    assert len(rows) == planned["rows"]
     ad_pos, profile_pos, present_pos = (fields.index(x) for x in ("ad_id","profile_id","present"))
 
     profiles = collections.defaultdict(lambda: {"active": [], "inactive": []})
