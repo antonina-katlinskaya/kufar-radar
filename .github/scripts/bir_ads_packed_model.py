@@ -154,6 +154,25 @@ def run():
         packed_table_bytes = target_pages.get("packed_ads")
 
         baseline_per_row = 1 + nindexes
+        present_pos = fields.index("present")
+        active_rows = [r for r in source_rows if r[present_pos] == 1]
+        inactive_rows = [r for r in source_rows if r[present_pos] == 0]
+        inactive_buckets = collections.defaultdict(list)
+        for row in inactive_rows:
+            inactive_buckets[fingerprint(row[ad_pos])[0]].append(row)
+        inactive_blocks = 0
+        for rows in inactive_buckets.values():
+            start = 0
+            while start < len(rows):
+                end = min(start + MAX_ROWS, len(rows))
+                while True:
+                    payload, _ = pack_block(rows[start:end])
+                    if len(payload) <= MAX_COMPRESSED_BYTES:
+                        break
+                    end = start + max(1, (end-start)//2)
+                inactive_blocks += 1
+                start = end
+        mixed_hot_cold_writes = len(active_rows) * baseline_per_row + inactive_blocks
         report = {
             "status": "offline_packed_block_verified",
             "source_sha256": source_hash,
@@ -162,6 +181,12 @@ def run():
             "secondary_and_pk_indexes_counted_by_sqlite": nindexes,
             "baseline_estimated_writes": len(source_rows) * baseline_per_row,
             "baseline_writes_per_source_row": baseline_per_row,
+            "active_rows_kept_in_indexed_table": len(active_rows),
+            "inactive_rows_packable_as_cold_blocks": len(inactive_rows),
+            "inactive_cold_block_writes": inactive_blocks,
+            "mixed_active_plus_cold_estimated_writes": mixed_hot_cold_writes,
+            "mixed_active_plus_cold_writes_per_source_row": round(mixed_hot_cold_writes / len(source_rows), 6),
+            "mixed_active_plus_cold_reduction_factor": round((len(source_rows)*baseline_per_row) / mixed_hot_cold_writes, 2),
             "bucket_count_used": len(buckets),
             "packed_block_rows_max": MAX_ROWS,
             "max_compressed_payload_limit": MAX_COMPRESSED_BYTES,
