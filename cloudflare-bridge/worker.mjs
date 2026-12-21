@@ -239,7 +239,7 @@ async function scanMarket(env) {
   const ads=new Map();for(let i=0;i<MARKET_PAGES;i++){const p=await fetchMarket(cursor);total=p.total;seen+=p.ads.length;for(const ad of p.ads)if(ad.company_ad&&claimed(ad))ads.set(String(ad.ad_id),ad);cursor=p.next;if(!cursor)break;}
   let deepCursor=state.cursor||cursor,deepPage=state.cursor?state.page_number:MARKET_PAGES+1;
   for(let i=0;i<MARKET_PAGES&&deepCursor;i++){const p=await fetchMarket(deepCursor);seen+=p.ads.length;for(const ad of p.ads)if(ad.company_ad&&claimed(ad))ads.set(String(ad.ad_id),ad);deepCursor=p.next;deepPage++;}
-  mw=ads.size;const accounts=await marketAccounts(db,ads);
+  mw=ads.size;const accounts=new Set();
   const ids=[...ads.keys()],prior=new Map();for(let i=0;i<ids.length;i+=100){const part=ids.slice(i,i+100);const q=await db.prepare(`SELECT rowid AS rowid,ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present FROM kufar_ads_live WHERE ad_id IN (${part.map(()=>'?').join(',')})`).bind(...part).all();for(const x of q.results)prior.set(x.ad_id,x);}
   const marketCandidatePlans=new Map([...ads.values()].map(ad=>[String(ad.ad_id),marketAccountPlan(ad.account_id,prior.get(String(ad.ad_id)),accounts)]));
   const marketArchiveIndexes=env.BIR_ADS_ARCHIVE_ENABLED==='1'
