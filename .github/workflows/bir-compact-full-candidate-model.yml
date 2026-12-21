@@ -1,4 +1,4 @@
-name: Bir compact copy - full candidate size model (DDL fix)
+name: Bir compact copy - full candidate size model (tuple count fix)
 on:
   push:
     branches: [work/packed-ads-profile-index-20261221]
