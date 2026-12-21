@@ -4,9 +4,9 @@ ACCOUNT=os.environ["CF_ACCOUNT_ID"]; TOKEN=os.environ["CF_D1_API_TOKEN"]
 ROOT=f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}"
 MARKER="bir-index-pilot-completed.json"; ROWS=500; PAYLOAD="x"*512
 BUDGET_READ=5000; BUDGET_WRITE=10000
-def req(url,method="GET",body=None,raw=None):
+def req(url,method="GET",body=None,raw=None,token=None):
  data=raw if raw is not None else (None if body is None else json.dumps(body).encode())
- h={"Authorization":"Bearer "+TOKEN,"Accept":"application/json"}
+ h={"Authorization":"Bearer "+(token or TOKEN),"Accept":"application/json"}
  if body is not None:h["Content-Type"]="application/json"
  with urllib.request.urlopen(urllib.request.Request(url,data=data,headers=h,method=method),timeout=90) as r:
   return json.load(r) if "json" in r.headers.get("Content-Type","") else (r.status,r.headers)
@@ -19,10 +19,24 @@ def query(db,sql):
  if len(x)!=1 or not x[0].get("success"):raise RuntimeError("D1 query failed")
  return x[0]
 def analytics(a,b):
- q="""query($accountTag:string!,$start:Time!,$end:Time!){viewer{accounts(filter:{accountTag:$accountTag}){d1AnalyticsAdaptiveGroups(limit:1000,filter:{datetime_geq:$start,datetime_lt:$end}){dimensions{datetimeHour}sum{rowsRead rowsWritten}}}}}"""
- x=req("https://api.cloudflare.com/client/v4/graphql","POST",{"query":q,"variables":{"accountTag":ACCOUNT,"start":a.isoformat().replace("+00:00","Z"),"end":b.isoformat().replace("+00:00","Z")}})
- if x.get("errors"):raise RuntimeError("Quota telemetry error")
- return x["data"]["viewer"]["accounts"][0]["d1AnalyticsAdaptiveGroups"]
+ q="""query($accountTag: string!, $start: Time!, $end: Time!) { viewer { accounts(filter:{accountTag:$accountTag}) { d1AnalyticsAdaptiveGroups(limit:1000,filter:{datetime_geq:$start,datetime_lt:$end}) { dimensions { datetimeHour } sum { rowsRead rowsWritten } } } } }"""
+ payload={"query":q,"variables":{"accountTag":ACCOUNT,"start":a.isoformat().replace("+00:00","Z"),"end":b.isoformat().replace("+00:00","Z")}}
+ errors=[]
+ for token_name in ("CF_D1_ANALYTICS_TOKEN","CF_D1_API_TOKEN"):
+  token=os.environ.get(token_name)
+  if not token:continue
+  try:
+   x=req("https://api.cloudflare.com/client/v4/graphql","POST",payload,token=token)
+   if x.get("errors"):
+    errors.append(token_name+": "+str(x["errors"])[:350])
+    continue
+   groups=x["data"]["viewer"]["accounts"][0]["d1AnalyticsAdaptiveGroups"]
+   if not isinstance(groups,list) or not groups:
+    raise RuntimeError("empty or invalid analytics result")
+   return groups
+  except Exception as e:
+   errors.append(token_name+": "+type(e).__name__+": "+str(e)[:200])
+ raise RuntimeError("Quota telemetry unavailable; "+" | ".join(errors))
 def quota():
  now=datetime.now(timezone.utc);day=now.replace(hour=0,minute=0,second=0,microsecond=0)
  cur=analytics(day,now);hist=analytics(day-timedelta(days=7),day)
