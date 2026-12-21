@@ -121,7 +121,7 @@ def build_ads_archive(db, expected_rows=None):
             start = end
             block_no += 1
 
-    if len(restored_rows) != len(rows) or sorted(restored_rows, key=lambda x: x[0]) != rows:
+    if len(restored_rows) != len(rows) or sorted(restored_rows, key=lambda x: str(x[ad_pos])) != sorted(rows, key=lambda x: str(x[ad_pos])):
         raise RuntimeError("Packed archive does not reconstruct the exact source snapshot")
 
     index_rows = _profile_index_rows(rows, fields)
