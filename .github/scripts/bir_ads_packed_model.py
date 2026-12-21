@@ -1,5 +1,9 @@
 """Offline packed-block proof for kufar_ads_live. No D1 API calls or production writes."""
-import gzip, hashlib, json, os, sqlite3, tempfile, time, collections
+import gzip, hashlib, json, os, tempfile, time, collections
+try:
+    import pysqlite3 as sqlite
+except ImportError:
+    import sqlite3 as sqlite
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import bir_compact_copy_bootstrap as b
@@ -26,7 +30,7 @@ def load_snapshot():
     key = hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(), salt=raw[4:20],
                          n=2**17, r=8, p=1, maxmem=256*1024*1024, dklen=32)
     dump = gzip.decompress(AESGCM(key).decrypt(raw[20:32], raw[32:], b"bir-backup-v1"))
-    db = sqlite3.connect(":memory:")
+    db = sqlite.connect(":memory:")
     db.executescript(dump.decode())
     assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     return db, manifest, source_hash
