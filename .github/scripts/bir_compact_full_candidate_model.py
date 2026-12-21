@@ -137,6 +137,27 @@ def main():
             assert row==(payload,digest,archived_n,active_n,inactive_n,updated_at)
 
         source_bytes=db_size(source);candidate_bytes=db_size(target)
+        source_write_cost={}
+        candidate_write_cost={}
+        for typ,name,table,ddl in table_ddls:
+            _,_,_,nidx=p.shape(source,table)
+            source_write_cost[table]=source_counts[table]*(1+nidx)
+            if table==PROFILE:
+                candidate_write_cost[table]=hot_count*(1+nidx)
+            elif table==ADS:
+                continue
+            else:
+                candidate_write_cost[table]=source_counts[table]*(1+nidx)
+        candidate_write_cost.update({
+          "compact_profile_blocks":len(direct_blocks),
+          "compact_profile_lookup":direct_count,
+          "compact_profile_buckets":bucket_rows,
+          "kufar_ads_cold_blocks":len(ads_archive["block_rows"]),
+          "kufar_ads_profile_index":len(ads_archive["profile_index_rows"])
+        })
+        source_write_total=sum(source_write_cost.values())
+        candidate_write_total=sum(candidate_write_cost.values())
+        candidate_record_total=sum(copied.values())+len(direct_blocks)+direct_count+bucket_rows+len(ads_archive["block_rows"])+len(ads_archive["profile_index_rows"])
         report={
           "snapshot_date":m.SNAPSHOT_DATE,
           "source_database_bytes":source_bytes,
@@ -144,6 +165,12 @@ def main():
           "saved_bytes":source_bytes-candidate_bytes,
           "saved_percent":round((source_bytes-candidate_bytes)*100/source_bytes,2),
           "source_table_rows":sum(source_counts.values()),
+          "source_estimated_row_and_index_writes":source_write_total,
+          "compact_candidate_estimated_row_and_index_writes":candidate_write_total,
+          "estimated_write_reduction_percent":round((source_write_total-candidate_write_total)*100/source_write_total,2),
+          "compact_candidate_physical_records":candidate_record_total,
+          "source_write_cost_by_table":source_write_cost,
+          "candidate_write_cost_by_table":candidate_write_cost,
           "profile_source_rows":source_counts[PROFILE],
           "profile_hot_rows":hot_count,
           "profile_direct_archive_rows":direct_count,
