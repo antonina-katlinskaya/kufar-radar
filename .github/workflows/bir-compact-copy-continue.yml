@@ -4,8 +4,8 @@ on:
     branches: [main]
     paths: [".github/workflows/bir-compact-copy-continue.yml"]
   schedule:
-    # Quota-guarded transfer every three hours through the daily reset.
-    - cron: "15 */3 * * *"
+    # GitHub cron is UTC: every 3h at :15 UTC = 03:15, 06:15, ... Minsk (UTC+3).
+    - cron: "15 0,3,6,9,12,15,18,21 * * *"
   workflow_dispatch:
     inputs:
       validate_only:
@@ -98,6 +98,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow disable bir-compact-copy-continue.yml -R "$GITHUB_REPOSITORY"
 
-# Immediate bounded continuation after verified first automatic batch, 2026-12-20.
+# Immediate bounded continuation after verified first automatic batch; schedule uses UTC.
 
 # Recover pending verified-manifest part; SQLite sequence overhead is reserved.
