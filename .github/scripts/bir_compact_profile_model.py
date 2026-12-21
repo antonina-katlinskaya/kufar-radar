@@ -29,6 +29,7 @@ def setup(path,ddl,indexes,page_size):
     return db
 
 def ref_inventory(db):
+    db.execute("DROP TABLE IF EXISTS referenced_profiles")
     db.execute("CREATE TEMP TABLE referenced_profiles(profile_id TEXT PRIMARY KEY) WITHOUT ROWID")
     cols=[]
     found=set()
