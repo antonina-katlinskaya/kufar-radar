@@ -201,6 +201,8 @@ def select_next(parts,ledger):
     return candidates[0] if candidates else (None,False)
 
 def main():
+    if not b.TARGET or not b.TARGET_NAME:
+        raise RuntimeError("Packed candidate ID/name must be explicit; the existing compact candidate is protected")
     assert os.environ["CF_ACCOUNT_ID"]==b.ACCOUNT and os.environ["GITHUB_REPOSITORY"]=="antonina-katlinskaya/kufar-radar"
     max_parts=int(os.environ.get("COMPACT_MAX_PARTS","4"))
     assert 1<=max_parts<=6
