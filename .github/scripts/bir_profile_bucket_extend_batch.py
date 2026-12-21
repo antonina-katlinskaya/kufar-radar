@@ -167,12 +167,17 @@ def main():
         meta=b.import_native(b.sql_bytes(statements))
         print("PROFILE_BUCKET_EXTEND_IMPORT_META",json.dumps({k:meta.get(k) for k in ("rows_read","rows_written","size_after","changes")}),flush=True)
         assert meta["rows_written"]<=b.WRITE_BUDGET and meta["rows_read"]<=b.READ_BUDGET
+    # If quota reserve is no longer available, leave the new blocks pending;
+    # the next run will resume by verifying them before any other bucket is touched.
+    if not b.quota():
+        report({"status":"verification_pending_quota_stop","mode":mode,"buckets":chosen,"native_import_meta":meta,"candidate_size":b.api()["file_size"],"production_writes":0})
+        return
     # Verify every appended block byte-for-byte before setting the bucket ledger verified.
+    post_import_marks={x["bucket_id"]:x for x in marks()}
     for i in chosen:
         for block in appended[i]:
             verify_new_block(i,block)
-        current_mark=next(x for x in marks() if x["bucket_id"]==i)
-        assert current_mark=={**final_marks[i],"verified":0}
+        assert post_import_marks[i]=={**final_marks[i],"verified":0}
     if not b.quota():
         report({"status":"verification_pending_quota_stop","mode":mode,"buckets":chosen,"native_import_meta":meta,"candidate_size":b.api()["file_size"],"production_writes":0})
         return
