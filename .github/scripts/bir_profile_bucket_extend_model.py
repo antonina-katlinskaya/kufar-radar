@@ -65,7 +65,7 @@ def main():
         assert len(all_rows)==total_unreferenced-prefix_unreferenced
         old_ids={r[1] for r in old_rows}
         extras=[r for r in all_rows if r[1] not in old_ids]
-        assert len(all_rows)==241945-1575
+        assert total_unreferenced==241945
         extra_groups=collections.defaultdict(list)
         for row in extras:extra_groups[fingerprint(row[2])[0]].append(row)
         appended={};final_marks=[];new_meta=[]
