@@ -1,4 +1,4 @@
-name: Bir compact copy - native D1 packed ads plus profile index pilot
+name: Bir compact copy - native D1 packed ads plus profile index pilot (reduced quota budget)
 on:
   push:
     branches: [work/packed-ads-profile-index-20261221]
