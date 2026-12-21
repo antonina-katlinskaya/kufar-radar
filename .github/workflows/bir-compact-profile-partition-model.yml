@@ -25,8 +25,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 50226566119 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
-          gh run download 50353365547 -R "$GITHUB_REPOSITORY" -n bir-compact-copy-plan -D plan
+          gh run download 50730808324 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+          gh run download 50851298764 -R "$GITHUB_REPOSITORY" -n bir-compact-copy-plan -D plan
       - name: Verify direct archive plus all-unreferenced buckets plus hot profile partition
         env:
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
