@@ -43,6 +43,7 @@ def test_profile_plan_extends_old_bucket_blocks_and_keeps_only_referenced_profil
     # Newer but still unreferenced rows must also be appended to buckets.
     for i in range(3):
         add_profile(db,f"account:new-{i}",f"new-{i}","market_discovery","2026-12-01","2026-12-01")
+    model.ref_inventory(db)
     fields,keys,fp,nidx=p.shape(db,"kufar_profiles")
     prefix=list(__import__("itertools").islice(p.ordered(db,"kufar_profiles",fields,keys),1600))
     first=cc.make_part(1,"kufar_profiles",fields,prefix,nidx)
@@ -50,7 +51,6 @@ def test_profile_plan_extends_old_bucket_blocks_and_keeps_only_referenced_profil
     direct=list(source_blocks(db,fields,prefix[-1][0],1))
     assert len(direct)==1 and len(direct[0][1])==128
     direct_marks=[pack_marks(direct[0],1)]
-    model.ref_inventory(db)
     old_pred=model.cold_predicate(True)+" AND account_id IS NOT NULL AND COALESCE(profile_id=('account:'||account_id),0)"
     cols=",".join("p."+p.q(x) for x in fields)
     cutoff=prefix[-1][0]
