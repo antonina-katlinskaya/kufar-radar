@@ -1,0 +1,140 @@
+"""Offline packed-block proof for kufar_ads_live. No D1 API calls or production writes."""
+import gzip, hashlib, json, os, sqlite3, tempfile, time, collections
+from pathlib import Path
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import bir_compact_copy_bootstrap as b
+import bir_compact_copy_plan as p
+import bir_compact_profile_model as m
+
+TABLE = "kufar_ads_live"
+BUCKET_BITS = 10
+KEY_BYTES = 8
+MAX_ROWS = 128
+
+def fingerprint(value):
+    digest = hashlib.sha256(str(value).encode()).digest()
+    return int.from_bytes(digest[:2], "big") >> (16-BUCKET_BITS), digest[:KEY_BYTES]
+
+def load_snapshot():
+    raw = Path("backup/bir-backup.enc").read_bytes()
+    manifest = json.loads(Path("plan/compact-copy-plan.json").read_text())
+    assert raw[:4] == b"BIR1"
+    source_hash = hashlib.sha256(raw).hexdigest()
+    assert source_hash == manifest["encrypted_backup_sha256"] == b.SOURCE_HASH
+    assert manifest["verified_local_replay"] is True
+    assert manifest["backup_run_id"] == b.BACKUP_RUN
+    key = hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(), salt=raw[4:20],
+                         n=2**17, r=8, p=1, maxmem=256*1024*1024, dklen=32)
+    dump = gzip.decompress(AESGCM(key).decrypt(raw[20:32], raw[32:], b"bir-backup-v1"))
+    db = sqlite3.connect(":memory:")
+    db.executescript(dump.decode())
+    assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    return db, manifest, source_hash
+
+def run():
+    db, manifest, source_hash = load_snapshot()
+    fields, keys, fp_fields, nindexes = p.shape(db, TABLE)
+    assert "ad_id" in fields and "rowid" in fp_fields
+    source_rows = list(p.ordered(db, TABLE, fields, keys))
+    planned = next(x for x in manifest["tables"] if x["table"] == TABLE)
+    assert len(source_rows) == planned["rows"]
+    ddl = ("CREATE TABLE packed_ads(bucket_id INTEGER NOT NULL,block_no INTEGER NOT NULL,"
+           "membership BLOB NOT NULL,payload BLOB NOT NULL,sha256 TEXT NOT NULL,"
+           "row_count INTEGER NOT NULL,PRIMARY KEY(bucket_id,block_no)) WITHOUT ROWID")
+    with tempfile.TemporaryDirectory() as tmp:
+        target_path = Path(tmp) / "packed.sqlite"
+        target = sqlite3.connect(target_path)
+        target.execute(ddl)
+        buckets = collections.defaultdict(list)
+        ad_pos = fields.index("ad_id")
+        for row in source_rows:
+            bucket, tag = fingerprint(row[ad_pos])
+            buckets[bucket].append(row)
+        blocks = 0
+        packed_bytes = 0
+        max_payload = 0
+        expected_blocks = {}
+        for bucket, rows in sorted(buckets.items()):
+            for start in range(0, len(rows), MAX_ROWS):
+                block_no = start // MAX_ROWS
+                part = rows[start:start+MAX_ROWS]
+                payload, digest = m.pack(part)
+                membership = b"".join(sorted(fingerprint(r[ad_pos])[1] for r in part))
+                assert len(membership) == len(part) * KEY_BYTES
+                target.execute("INSERT INTO packed_ads VALUES(?,?,?,?,?,?)",
+                               (bucket, block_no, membership, payload, digest, len(part)))
+                expected_blocks[(bucket, block_no)] = (part, membership, payload, digest)
+                blocks += 1
+                packed_bytes += len(payload) + len(membership)
+                max_payload = max(max_payload, len(payload))
+        target.commit()
+        assert target.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+        # Full ordered readback, checksums, row counts and exact source equality.
+        rebuilt = []
+        by_bucket = collections.defaultdict(list)
+        for row in target.execute("SELECT bucket_id,block_no,membership,payload,sha256,row_count "
+                                  "FROM packed_ads ORDER BY bucket_id,block_no"):
+            bucket, block_no, membership, payload, digest, count = row
+            assert hashlib.sha256(gzip.decompress(payload)).hexdigest() == digest
+            restored = [tuple(x) for x in json.loads(gzip.decompress(payload))]
+            assert len(restored) == count <= MAX_ROWS
+            assert membership == b"".join(sorted(fingerprint(x[ad_pos])[1] for x in restored))
+            by_bucket[bucket].append((membership, restored))
+            rebuilt.extend(restored)
+        assert rebuilt == [tuple(r) for r in source_rows]
+        assert len(rebuilt) == len(source_rows)
+
+        # Simulate exact indexed lookup for every real ad_id; fingerprints only filter.
+        checked = 0
+        for row in source_rows:
+            bucket, tag = fingerprint(row[ad_pos])
+            candidates = [rows for membership, rows in by_bucket[bucket] if tag in
+                          (membership[i:i+KEY_BYTES] for i in range(0, len(membership), KEY_BYTES))]
+            exact = [x for rows in candidates for x in rows if x[ad_pos] == row[ad_pos]]
+            assert exact == [tuple(row)]
+            checked += 1
+
+        # Missing IDs must never become false matches after exact identity check.
+        false_positives = 0
+        for i in range(10000):
+            value = "synthetic-absent-" + str(i)
+            bucket, tag = fingerprint(value)
+            candidates = [rows for membership, rows in by_bucket[bucket] if tag in
+                          (membership[j:j+KEY_BYTES] for j in range(0, len(membership), KEY_BYTES))]
+            matches = [x for rows in candidates for x in rows if x[ad_pos] == value]
+            assert not matches
+
+        baseline_per_row = 1 + nindexes
+        report = {
+            "status": "offline_packed_block_verified",
+            "source_sha256": source_hash,
+            "table": TABLE,
+            "source_rows": len(source_rows),
+            "secondary_and_pk_indexes_counted_by_sqlite": nindexes,
+            "baseline_estimated_writes": len(source_rows) * baseline_per_row,
+            "baseline_writes_per_source_row": baseline_per_row,
+            "bucket_count_used": len(buckets),
+            "packed_block_rows": MAX_ROWS,
+            "packed_block_writes": blocks,
+            "packed_writes_per_source_row": round(blocks / len(source_rows), 6),
+            "estimated_write_reduction_factor": round((len(source_rows)*baseline_per_row)/blocks, 2),
+            "packed_payload_and_membership_bytes": packed_bytes,
+            "max_compressed_block_bytes": max_payload,
+            "exact_real_id_lookups_verified": checked,
+            "synthetic_missing_id_checks": 10000,
+            "source_order_and_all_values_exact": True,
+            "sqlite_integrity_check": "ok",
+            "production_reads": 0,
+            "production_writes": 0,
+            "remote_d1_writes": 0,
+            "runtime_adapter_required_before_cutover": True
+        }
+        target.close()
+    db.close()
+    print("ADS_PACKED_MODEL_REPORT", json.dumps(report), flush=True)
+    Path("ads-packed-model-report.json").write_text(json.dumps(report, indent=2))
+    return report
+
+if __name__ == "__main__":
+    run()
