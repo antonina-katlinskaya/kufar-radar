@@ -26,6 +26,16 @@ def build(db,path,ddl,indexes,page_size,old_only):
     fields,keys,fp,_=p.shape(db,m.TABLE)
     assert fields==["rowid","profile_id","account_id","company","contact_names","profile_url","source","enabled","first_seen","last_seen"]
     pred=m.cold_predicate(old_only)+" AND account_id IS NOT NULL AND COALESCE(profile_id=('account:'||account_id),0)"
+    direct_archive_prefix_check=None
+    if not old_only:
+        prefix=list(itertools.islice(p.ordered(db,m.TABLE,fields,keys),1600))
+        cutoff=prefix[-1][0]
+        base=" AND account_id IS NOT NULL AND COALESCE(profile_id=('account:'||account_id),0) AND p.rowid>?"
+        select="SELECT "+",".join("p."+p.q(x) for x in fields)+" FROM kufar_profiles p WHERE "
+        older=list(itertools.islice(db.execute(select+m.cold_predicate(True)+base+" ORDER BY p.rowid",(cutoff,)),4224))
+        all_rows=list(itertools.islice(db.execute(select+m.cold_predicate(False)+base+" ORDER BY p.rowid",(cutoff,)),4224))
+        assert older==all_rows, "Existing direct archive prefix is not the first all-unreferenced profile segment"
+        direct_archive_prefix_check={"rows":len(older),"matches_all_unreferenced_prefix":True}
     cols=",".join("p."+p.q(x) for x in fields)
     target=m.setup(path,ddl,indexes,page_size)
     target.execute(DDL)
@@ -76,7 +86,7 @@ def build(db,path,ddl,indexes,page_size,old_only):
             if tag in memberships(index):
                 filter_positives+=1
                 assert not any(r[2]==account for r in json.loads(gzip.decompress(blob)))
-    result={"hot_profiles":len(hot),"archived_profiles":count,"buckets":len(buckets),"blocks":blocks,"compressed_payload_bytes":compressed,"membership_bytes":membership_bytes,"database_bytes_including_hot":p.size(target),"max_rows_in_bucket":max_rows_in_bucket,"max_blocks_in_bucket":max_blocks_in_bucket,"max_compressed_block":max_block,"exact_lookups_verified":checked,"missing_lookup_cases":missing_cases,"fingerprint_false_positives_on_sample":filter_positives,"verification_seconds_local":round(time.monotonic()-start,2),"estimated_archive_insert_rows_excluding_progress":blocks,"no_d1_requests":True}
+    result={"hot_profiles":len(hot),"archived_profiles":count,"buckets":len(buckets),"blocks":blocks,"compressed_payload_bytes":compressed,"membership_bytes":membership_bytes,"database_bytes_including_hot":p.size(target),"max_rows_in_bucket":max_rows_in_bucket,"max_blocks_in_bucket":max_blocks_in_bucket,"max_compressed_block":max_block,"exact_lookups_verified":checked,"missing_lookup_cases":missing_cases,"fingerprint_false_positives_on_sample":filter_positives,"verification_seconds_local":round(time.monotonic()-start,2),"estimated_archive_insert_rows_excluding_progress":blocks,"direct_archive_prefix_check":direct_archive_prefix_check,"no_d1_requests":True}
     target.close();return result
 
 def main():
