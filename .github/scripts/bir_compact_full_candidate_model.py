@@ -78,7 +78,7 @@ def main():
         table_ddls=[x for x in schema if x[0]=="table"]
         index_ddls=[x for x in schema if x[0]=="index" and x[3]]
         for typ,name,table,ddl in table_ddls:target.execute(ddl)
-        target.executescript("\n".join((PROFILE_BLOCK_DDL,PROFILE_LOOKUP_DDL,PROFILE_BUCKET_DDL,ADS_BLOCK_DDL,ADS_INDEX_DDL))+";")
+        target.executescript(";\n".join((PROFILE_BLOCK_DDL,PROFILE_LOOKUP_DDL,PROFILE_BUCKET_DDL,ADS_BLOCK_DDL,ADS_INDEX_DDL))+";")
 
         copied={}
         for typ,name,table,ddl in table_ddls:
