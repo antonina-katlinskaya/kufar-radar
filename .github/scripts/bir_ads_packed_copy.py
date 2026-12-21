@@ -7,6 +7,7 @@ import collections
 import gzip
 import hashlib
 import json
+import os
 from datetime import datetime, timezone
 
 import bir_compact_copy_plan as p
@@ -26,7 +27,7 @@ BLOCK_KEYS = ("bucket_id","block_no")
 INDEX_KEYS = ("profile_id","block_no")
 BLOCK_VERIFY_FIELDS = ("bucket_id","block_no","membership_hex","payload_hex","sha256","row_count")
 INDEX_VERIFY_FIELDS = ("profile_id","block_no","payload_hex","sha256","archived_count","active_count","inactive_count","updated_at")
-UPDATED_AT = "2026-12-18T00:00:00Z"
+UPDATED_AT = os.environ.get("BIR_SNAPSHOT_DATE", "2026-12-18") + "T00:00:00Z"
 
 def _sql_lines(table, fields, rows):
     prefix = "INSERT INTO " + p.q(table) + "(" + ",".join(map(p.q, fields)) + ") VALUES("
