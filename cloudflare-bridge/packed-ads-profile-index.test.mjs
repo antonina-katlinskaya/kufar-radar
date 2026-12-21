@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   encodeProfileArchiveIndex,
+  encodeProfileArchiveIndexBlocks,
   decodeProfileArchiveIndex,
   updateProfileArchiveIndex,
   saveProfileArchiveIndex
@@ -42,7 +43,7 @@ test("profile archive index rejects duplicates and active/inactive overlap", asy
 
 test("state transition removes rehydrated ads and confirms disappearance once", async () => {
   let saved;
-  const db = { prepare(sql) { return { bind(...args) { return { async run() { saved = {sql,args}; return {meta:{changes:1}}; } }; } }; } };
+  const db = { prepare(sql) { return { bind(...args) { return { async all() { return {results:[]}; }, async run() { saved = {sql,args}; return {meta:{changes:1}}; } }; } }; } };
   const state = {activeIds:new Set(["a","b","c"]), inactiveIds:new Set(["d"])};
   const next = await updateProfileArchiveIndex(db,"profile-1",state,{
     remove:["a"], markInactive:["b"], markActive:["d"]
@@ -56,10 +57,27 @@ test("state transition removes rehydrated ads and confirms disappearance once", 
 
 test("saving the same profile payload uses a deterministic no-op predicate", async () => {
   let saved;
-  const db = { prepare(sql) { return { bind(...args) { return { async run() { saved = {sql,args}; return {meta:{changes:0}}; } }; } }; } };
+  const db = { prepare(sql) { return { bind(...args) { return { async all() { return {results:[]}; }, async run() { saved = {sql,args}; return {meta:{changes:0}}; } }; } }; } };
   const encoded = await encodeProfileArchiveIndex(["a"],[]);
   await saveProfileArchiveIndex(db,"p",encoded,"2026-12-21T00:00:00.000Z");
   assert.match(saved.sql,/WHERE kufar_ads_profile_index\.sha256<>excluded\.sha256/);
   assert.equal(saved.args[0],"p");
   assert.equal(saved.args[1],encoded.sha256);
+});
+
+test("large profile index splits into bounded blocks and preserves all IDs", async () => {
+  const active = Array.from({length:9443},(_,i)=>"ad-"+String(i).padStart(6,"0"));
+  const blocks = await encodeProfileArchiveIndexBlocks(active,[]);
+  assert.ok(blocks.length > 1);
+  const restored = [];
+  for (const block of blocks) {
+    assert.ok(block.payloadHex.length/2 <= 30000);
+    const value = await decodeProfileArchiveIndex({
+      payload_hex:block.payloadHex,sha256:block.sha256,
+      archived_count:block.archivedCount,active_count:block.activeCount,
+      inactive_count:block.inactiveCount
+    });
+    restored.push(...value.activeIds);
+  }
+  assert.deepEqual(restored.sort(),active.sort());
 });
