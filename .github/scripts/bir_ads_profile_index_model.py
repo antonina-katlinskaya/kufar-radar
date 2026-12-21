@@ -29,6 +29,7 @@ def main():
         buckets[fingerprint(ad_id)[0]].append(row)
 
     index_bytes = 0
+    index_rows = 0
     max_index_bytes = 0
     max_profile_ads = 0
     total_active = total_inactive = 0
@@ -37,14 +38,21 @@ def main():
         inactive = sorted(state["inactive"])
         assert len(active) == len(set(active)) and len(inactive) == len(set(inactive))
         assert not set(active).intersection(inactive)
-        raw = json.dumps({"v": VERSION, "active": active, "inactive": inactive},
-                         ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
-        payload = gzip.compress(raw, compresslevel=9, mtime=0)
-        restored = json.loads(gzip.decompress(payload))
-        assert restored == {"v": VERSION, "active": active, "inactive": inactive}
-        assert hashlib.sha256(raw).hexdigest()
-        index_bytes += len(payload)
-        max_index_bytes = max(max_index_bytes, len(payload))
+        entries = [(True, value) for value in active] + [(False, value) for value in inactive]
+        for start in range(0, len(entries), 3000):
+            part = entries[start:start+3000]
+            block_active = [value for is_active,value in part if is_active]
+            block_inactive = [value for is_active,value in part if not is_active]
+            raw = json.dumps({"v": VERSION, "active": block_active, "inactive": block_inactive},
+                             ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+            payload = gzip.compress(raw, compresslevel=9, mtime=0)
+            restored = json.loads(gzip.decompress(payload))
+            assert restored == {"v": VERSION, "active": block_active, "inactive": block_inactive}
+            assert hashlib.sha256(gzip.decompress(payload)).hexdigest() == hashlib.sha256(raw).hexdigest()
+            assert len(payload) <= 30000
+            index_bytes += len(payload)
+            index_rows += 1
+            max_index_bytes = max(max_index_bytes, len(payload))
         max_profile_ads = max(max_profile_ads, len(active)+len(inactive))
         total_active += len(active)
         total_inactive += len(inactive)
@@ -67,7 +75,7 @@ def main():
         max_bucket_blocks = max(max_bucket_blocks, count)
 
     assert total_active + total_inactive == len(rows)
-    estimated_writes = archive_blocks + len(profiles)
+    estimated_writes = archive_blocks + index_rows
     report = {
         "status": "offline_profile_index_verified",
         "source_sha256": source_hash,
@@ -76,7 +84,7 @@ def main():
         "active_rows": total_active,
         "inactive_rows": total_inactive,
         "profile_count": len(profiles),
-        "profile_index_rows": len(profiles),
+        "profile_index_rows": index_rows,
         "profile_index_compressed_bytes": index_bytes,
         "maximum_profile_index_bytes": max_index_bytes,
         "maximum_ads_in_one_profile": max_profile_ads,
