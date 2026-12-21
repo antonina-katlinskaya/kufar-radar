@@ -103,13 +103,23 @@ def run():
         assert sorted(rebuilt, key=lambda x: x[0]) == [tuple(r) for r in source_rows]
         assert len(rebuilt) == len(source_rows)
 
-        # Simulate exact indexed lookup for every real ad_id; fingerprints only filter.
+        # Exercise the actual SQLite lookup shape used by the future runtime adapter.
+        # The bucket prefix uses the WITHOUT ROWID primary key; instr() filters the
+        # compact membership BLOB, then exact identity is checked after decompression.
         checked = 0
         for row in source_rows:
             bucket, tag = fingerprint(row[ad_pos])
-            candidates = [rows for membership, rows in by_bucket[bucket] if tag in
-                          (membership[i:i+KEY_BYTES] for i in range(0, len(membership), KEY_BYTES))]
-            exact = [x for rows in candidates for x in rows if x[ad_pos] == row[ad_pos]]
+            found = target.execute(
+                "SELECT block_no,membership,payload,sha256,row_count FROM packed_ads "
+                "WHERE bucket_id=? AND instr(membership,?)>0 ORDER BY block_no",
+                (bucket, tag)).fetchall()
+            exact = []
+            for block_no, membership, payload, digest, count in found:
+                raw = gzip.decompress(payload)
+                assert hashlib.sha256(raw).hexdigest() == digest
+                restored = [tuple(x) for x in json.loads(raw)]
+                assert len(restored) == count
+                exact.extend(x for x in restored if x[ad_pos] == row[ad_pos])
             assert exact == [tuple(row)]
             checked += 1
 
@@ -118,10 +128,30 @@ def run():
         for i in range(10000):
             value = "synthetic-absent-" + str(i)
             bucket, tag = fingerprint(value)
-            candidates = [rows for membership, rows in by_bucket[bucket] if tag in
-                          (membership[j:j+KEY_BYTES] for j in range(0, len(membership), KEY_BYTES))]
-            matches = [x for rows in candidates for x in rows if x[ad_pos] == value]
-            assert not matches
+            found = target.execute(
+                "SELECT payload,sha256 FROM packed_ads WHERE bucket_id=? AND instr(membership,?)>0",
+                (bucket, tag)).fetchall()
+            for payload, digest in found:
+                raw = gzip.decompress(payload)
+                assert hashlib.sha256(raw).hexdigest() == digest
+                assert not any(x[ad_pos] == value for x in json.loads(raw))
+            false_positives += len(found)
+
+        source_objects = [r[0] for r in db.execute(
+            "SELECT name FROM sqlite_schema WHERE tbl_name=? OR name=?", (TABLE, TABLE))]
+        source_pages = {}
+        target_pages = {}
+        try:
+            source_pages = dict(db.execute(
+                "SELECT name,SUM(pgsize) FROM dbstat WHERE name IN ("+
+                ",".join("?" for _ in source_objects)+") GROUP BY name", source_objects))
+            target_pages = dict(target.execute(
+                "SELECT name,SUM(pgsize) FROM dbstat GROUP BY name"))
+        except Exception:
+            source_pages, target_pages = {}, {}
+        source_index_bytes = sum(v for k,v in source_pages.items() if k != TABLE)
+        source_table_and_index_bytes = sum(source_pages.values())
+        packed_table_bytes = target_pages.get("packed_ads")
 
         baseline_per_row = 1 + nindexes
         report = {
@@ -139,9 +169,15 @@ def run():
             "packed_writes_per_source_row": round(blocks / len(source_rows), 6),
             "estimated_write_reduction_factor": round((len(source_rows)*baseline_per_row)/blocks, 2),
             "packed_payload_and_membership_bytes": packed_bytes,
+            "source_table_and_index_bytes": source_table_and_index_bytes or None,
+            "source_secondary_and_pk_index_bytes": source_index_bytes or None,
+            "packed_table_bytes": packed_table_bytes,
+            "maximum_blocks_in_one_bucket": max(len(v) for v in by_bucket.values()),
+            "average_rows_per_packed_block": round(len(source_rows)/blocks, 2),
             "max_compressed_block_bytes": max_payload,
             "exact_real_id_lookups_verified": checked,
             "synthetic_missing_id_checks": 10000,
+            "synthetic_candidate_blocks_after_sql_filter": false_positives,
             "source_order_and_all_values_exact": True,
             "sqlite_integrity_check": "ok",
             "production_reads": 0,
