@@ -82,9 +82,8 @@ def _profile_index_rows(rows, fields):
 
 def build_ads_archive(db, expected_rows=None):
     fields, keys, fp_fields, nindexes = p.shape(db, ADS)
-    required = ("ad_id","profile_id","present")
-    if any(name not in fields for name in required):
-        raise RuntimeError("Source ads schema does not contain archive identity/status columns")
+    if tuple(fields) != EXPECTED_FIELDS:
+        raise RuntimeError("Source ads field order differs from packed archive runtime contract: " + repr(fields))
     rows = [tuple(row) for row in p.ordered(db, ADS, fields, keys)]
     if expected_rows is not None and len(rows) != int(expected_rows):
         raise RuntimeError("Source ads row count differs from verified manifest")
