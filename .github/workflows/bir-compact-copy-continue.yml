@@ -4,8 +4,8 @@ on:
     branches: [main]
     paths: [".github/workflows/bir-compact-copy-continue.yml"]
   schedule:
-    # Hourly quota-guarded transfer opportunities through the daily reset.
-    - cron: "15 * * * *"
+    # Quota-guarded transfer every three hours through the daily reset.
+    - cron: "15 */3 * * *"
   workflow_dispatch:
     inputs:
       validate_only:
