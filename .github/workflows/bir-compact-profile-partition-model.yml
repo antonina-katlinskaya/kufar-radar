@@ -1,4 +1,4 @@
-name: Bir compact copy - all unreferenced profile partition proof
+name: Bir compact copy - all unreferenced profile partition proof (repeatable reference inventory)
 on:
   push:
     branches: [work/packed-ads-profile-index-20261221]
