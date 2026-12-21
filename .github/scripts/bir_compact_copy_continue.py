@@ -13,6 +13,7 @@ from bir_profile_archive_pilot import ARCHIVE_OBJECTS, verify_archive_inventory
 from bir_profile_archive_batch import read_marks, source_blocks, pack_marks, inventory
 from bir_profile_bucket_batch import BUCKET_OBJECTS, BUCKETS, marks, bucket_inventory, make_blocks, mark
 from bir_profile_bucket_model import fingerprint
+import bir_ads_packed_copy as ap
 
 PROFILE="kufar_profiles"
 ADS="kufar_ads_live"
@@ -24,7 +25,8 @@ PENDING="pending:"
 COLS=("part_id","table_name","part_sha256","prefix_sha256","loaded_rows","total_rows","source_sha256")
 
 def descriptor(part, pending=False):
-    return (part["part"],part["table"],part["sha256"],(PENDING if pending else "")+part["sha256"],part["rows"],part["rows"],b.SOURCE_HASH)
+    source_rows=part.get("source_rows",part["rows"])
+    return (part["part"],part["table"],part["sha256"],(PENDING if pending else "")+part["sha256"],source_rows,source_rows,b.SOURCE_HASH)
 
 def ledger_row(r):
     return tuple(r[k] for k in COLS)
@@ -39,7 +41,7 @@ def validate_ledger(rows,parts,tables):
     for r in rows:
         p=byid[r[0]]
         assert r in (descriptor(p),descriptor(p,True)), "Unexpected or partial ledger"
-        sums[p["table"]]+=p["rows"]
+        sums[p["table"]]+=p.get("source_rows",p["rows"])
     # Require gap-free prefixes per table, including pending entries.
     done={r[0] for r in rows}
     for t in tables:
@@ -118,8 +120,15 @@ def profile_plan(db,manifest,direct,grouped):
     assert sum(x["rows"] for x in parts)+len(archived)==total
     return parts,batches,len(archived)
 
-def prepared_part(db,parts,part,profiles):
+def prepared_part(db,parts,part,profiles,archive_prepared):
     table=part["table"]
+    if table in (ap.BLOCKS,ap.PROFILE_INDEX):
+        prepared=archive_prepared[part["part"]]
+        lines=prepared["lines"]
+        expected=prepared["expected"]
+        assert len(lines)==len(expected)==part["rows"]
+        assert b.sha(b.sql_bytes(lines))==part["sha256"]
+        return table,prepared["keys"],prepared["verify_fields"],lines,expected
     fields,keys,fp,nidx=p.shape(db,table)
     if table==PROFILE:
         rows=profiles[part["part"]];expected=rows
@@ -149,7 +158,12 @@ def verify_range(prepared,empty=False):
     first,last=values(expected[0]),values(expected[-1])
     # Include values, key order, and multiplicity. Page by the actual PK, never OFFSET remotely.
     aliases=["c"+str(i) for i in range(len(fp))]
-    columns=",".join(p.q(c)+" AS "+p.q(a) for c,a in zip(fp,aliases))
+    if table==ap.BLOCKS:
+        columns="bucket_id AS c0,block_no AS c1,hex(membership) AS c2,hex(payload) AS c3,sha256 AS c4,row_count AS c5"
+    elif table==ap.PROFILE_INDEX:
+        columns="profile_id AS c0,block_no AS c1,hex(payload) AS c2,sha256 AS c3,archived_count AS c4,active_count AS c5,inactive_count AS c6,updated_at AS c7"
+    else:
+        columns=",".join(p.q(c)+" AS "+p.q(a) for c,a in zip(fp,aliases))
     order=" ORDER BY "+",".join(map(p.q,keys))
     prefix="SELECT "+columns+" FROM "+p.q(table)+" WHERE "
     prev=None;got=[]
