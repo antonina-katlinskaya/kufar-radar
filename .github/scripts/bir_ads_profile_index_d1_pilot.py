@@ -16,6 +16,10 @@ KEY_BYTES=8
 INDEX_MAX_COMPRESSED=30000
 INDEX_MAX_IDS=3000
 
+def emit(report):
+    Path("ads-profile-index-d1-pilot-report.json").write_text(json.dumps(report,indent=2))
+    print("ADS_PROFILE_INDEX_D1_PILOT_REPORT",json.dumps(report),flush=True)
+
 def main():
     assert os.environ["GITHUB_REPOSITORY"]=="antonina-katlinskaya/kufar-radar"
     b.TARGET=DB_ID
@@ -26,7 +30,7 @@ def main():
     target=b.api()
     assert target["uuid"]==DB_ID and target["name"]==DB_NAME
     if target["file_size"]>65536:
-        print("ADS_PROFILE_INDEX_D1_PILOT_REPORT",json.dumps({"status":"test_database_not_empty","test_database_bytes":target["file_size"],"production_writes":0}),flush=True)
+        emit({"status":"test_database_not_empty","test_database_bytes":target["file_size"],"production_writes":0})
         return
     source,manifest,source_hash=load_snapshot()
     fields,keys,fp_fields,nindexes=p.shape(source,TABLE)
@@ -45,7 +49,7 @@ def main():
     assert all(len((line+";").encode())<=p.MAX_SQL_BYTES for line in lines)
 
     if not b.quota():
-        print("ADS_PROFILE_INDEX_D1_PILOT_REPORT",json.dumps({"status":"quota_stop_before_writes","production_writes":0,"test_database_writes":0}),flush=True)
+        emit({"status":"quota_stop_before_writes","production_writes":0,"test_database_writes":0})
         return
     baseline_meta=b.import_native(b.sql_bytes(lines))
     assert b.query("SELECT COUNT(*) AS n FROM baseline_ads")["results"]==[{"n":SAMPLE_ROWS}]
@@ -102,7 +106,7 @@ def main():
     b.READ_BUDGET=max(0,50000-baseline_reads-SAMPLE_ROWS-2000)
     if packed_expected_writes>b.WRITE_BUDGET or not b.quota():
         report={"status":"quota_stop_after_baseline","production_writes":0,"baseline_meta":{k:baseline_meta.get(k) for k in ("rows_read","rows_written","size_after")},"packed_expected_writes":packed_expected_writes,"remaining_write_budget":b.WRITE_BUDGET}
-        print("ADS_PROFILE_INDEX_D1_PILOT_REPORT",json.dumps(report),flush=True)
+        emit(report)
         return
     packed_meta=b.import_native(b.sql_bytes(packed_lines))
     assert int(packed_meta.get("rows_written",0) or 0)<=packed_expected_writes
@@ -167,8 +171,7 @@ def main():
       "production_writes":0,
       "test_database_only":True
     }
-    print("ADS_PROFILE_INDEX_D1_PILOT_REPORT",json.dumps(report),flush=True)
-    Path("ads-profile-index-d1-pilot-report.json").write_text(json.dumps(report,indent=2))
+    emit(report)
     source.close()
 
 if __name__=="__main__":main()
