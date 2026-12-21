@@ -11,7 +11,7 @@ DB_ID=os.environ["CF_D1_TEST_DATABASE_ID"]
 DB_NAME="bir-packed-cost-pilot-20261221"
 TABLE="kufar_ads_live"
 SAMPLE_ROWS=500
-BUCKET_BITS=4
+BUCKET_BITS=10
 KEY_BYTES=8
 MAX_ROWS=128
 MAX_COMPRESSED=38000
@@ -70,7 +70,7 @@ def main():
     buckets=collections.defaultdict(list)
     for row in sample:
         buckets[fingerprint(row[ad_pos])[0]].append(row)
-    packed_lines=["CREATE TABLE packed_ads(bucket_id INTEGER NOT NULL,block_no INTEGER NOT NULL,membership BLOB NOT NULL,payload BLOB NOT NULL,sha256 TEXT NOT NULL,row_count INTEGER NOT NULL,PRIMARY KEY(bucket_id,block_no)) WITHOUT ROWID"]
+    packed_lines=["CREATE TABLE kufar_ads_cold_blocks(bucket_id INTEGER NOT NULL,block_no INTEGER NOT NULL,membership BLOB NOT NULL,payload BLOB NOT NULL,sha256 TEXT NOT NULL,row_count INTEGER NOT NULL,PRIMARY KEY(bucket_id,block_no)) WITHOUT ROWID"]
     expected={}
     block_count=0
     for bucket,rows in sorted(buckets.items()):
@@ -83,7 +83,7 @@ def main():
                 if len(payload)<=MAX_COMPRESSED:break
                 end=start+max(1,(end-start)//2)
             member=b"".join(sorted(fingerprint(r[ad_pos])[1] for r in part))
-            packed_lines.append("INSERT INTO packed_ads VALUES("+",".join(map(p.literal,(bucket,block_no,member,payload,digest,len(part))) )+")")
+            packed_lines.append("INSERT INTO kufar_ads_cold_blocks VALUES("+",".join(map(p.literal,(bucket,block_no,member,payload,digest,len(part))) )+")")
             assert len((packed_lines[-1]+";").encode())<=p.MAX_SQL_BYTES
             expected[(bucket,block_no)]=(part,member,payload,digest)
             block_count+=1;start=end;block_no+=1
@@ -93,7 +93,7 @@ def main():
     before_packed=b.api()["file_size"]
     packed_meta=b.import_native(b.sql_bytes(packed_lines))
 
-    remote=b.query("SELECT bucket_id,block_no,hex(membership) AS member,hex(payload) AS packed,sha256,row_count FROM packed_ads ORDER BY bucket_id,block_no")["results"]
+    remote=b.query("SELECT bucket_id,block_no,hex(membership) AS member,hex(payload) AS packed,sha256,row_count FROM kufar_ads_cold_blocks ORDER BY bucket_id,block_no")["results"]
     rebuilt=[]
     for row in remote:
         bucket=row["bucket_id"];number=row["block_no"];member=bytes.fromhex(row["member"]);payload=bytes.fromhex(row["packed"])
@@ -109,7 +109,7 @@ def main():
     lookup_checks=0
     for row in sample[::10]:
         bucket,tag=fingerprint(row[ad_pos])
-        found=b.query("SELECT hex(payload) AS packed,sha256,row_count FROM packed_ads WHERE bucket_id=? AND instr(membership,X'"+tag.hex()+"')>0",(bucket,))["results"]
+        found=b.query("SELECT hex(payload) AS packed,sha256,row_count FROM kufar_ads_cold_blocks WHERE bucket_id=? AND instr(membership,X'"+tag.hex()+"')>0",(bucket,))["results"]
         exact=[]
         for item in found:
             raw=gzip.decompress(bytes.fromhex(item["packed"]))
