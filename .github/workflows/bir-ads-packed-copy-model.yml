@@ -1,4 +1,4 @@
-name: Bir compact copy - full packed ads transfer model (latest schema contract)
+name: Bir compact copy - full packed ads transfer model (250-row batches)
 on:
   push:
     branches: [work/packed-ads-profile-index-20261221]
