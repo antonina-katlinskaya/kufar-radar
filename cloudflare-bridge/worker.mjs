@@ -205,7 +205,9 @@ export function marketAccountPlan(account,old,known) {
  const valid=(typeof account==='string'&&account.trim()!=='')||(typeof account==='number'&&Number.isFinite(account));
  const accountId=valid?String(account):null;
  const profile=marketDiscoveryProfile(accountId??'');
- return {accountId,profile,register:(!old||String(old.profile_id)===profile)&&!known.has(profile)};
+ // Market account IDs belong on ad rows, not in the curated profile census.
+ // Persisting one profile row per discovered account caused the runaway growth.
+ return {accountId,profile,register:false};
 }
 async function marketAccounts(db,ads) {
  const ids=[...new Set([...ads.values()].map(ad=>marketAccountPlan(ad.account_id,null,new Set()).profile))];
