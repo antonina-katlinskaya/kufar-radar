@@ -19,13 +19,21 @@ from pathlib import Path
 import bir_compact_copy_plan as plan
 
 ACCOUNT = "25c0a116485e5071b744b0c84ec068a5"
-TARGET = "7a01f5dc-f5f3-4ce7-a341-86f2381f702a"
-TARGET_NAME = "bir-compact-copy-20261218"
+TARGET = os.environ.get("CF_D1_TARGET_DATABASE_ID", "")
+TARGET_NAME = os.environ.get("CF_D1_TARGET_DATABASE_NAME", "")
 SOURCE_HASH = "06bb74ccb83cdb7b7ced0264880f24873a0bde952ca94f66d7a0051d44b728a6"
 BACKUP_RUN = "50226566119"
-TARGET_TABLES = ("kufar_profiles", "kufar_ads_live")
-N = 200
-WRITE_BUDGET = 3500
+TARGET_TABLES = ("kufar_profiles",)
+ADS_ARCHIVE_DDL = (
+    "CREATE TABLE kufar_ads_cold_blocks(bucket_id INTEGER NOT NULL,block_no INTEGER NOT NULL,membership BLOB NOT NULL,payload BLOB NOT NULL,sha256 TEXT NOT NULL,row_count INTEGER NOT NULL,PRIMARY KEY(bucket_id,block_no)) WITHOUT ROWID",
+    "CREATE TABLE kufar_ads_profile_index(profile_id TEXT NOT NULL,block_no INTEGER NOT NULL,payload BLOB NOT NULL,sha256 TEXT NOT NULL,archived_count INTEGER NOT NULL,active_count INTEGER NOT NULL,inactive_count INTEGER NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(profile_id,block_no)) WITHOUT ROWID"
+)
+ADS_ARCHIVE_OBJECTS = {
+    ("table", "kufar_ads_cold_blocks", "kufar_ads_cold_blocks"),
+    ("table", "kufar_ads_profile_index", "kufar_ads_profile_index")
+}
+N = 1600
+WRITE_BUDGET = 6000
 READ_BUDGET = 10000
 ROOT = "https://api.cloudflare.com/client/v4"
 BASE = ROOT+"/accounts/"+ACCOUNT+"/d1/database/"+TARGET
@@ -161,6 +169,7 @@ def prepare(source, manifest):
     for part,(typ,n,table,ddl) in zip(ddl_parts,ddl_items):
         assert part["sha256"]==sha(sql_bytes([ddl])) and part["table"]==table
         prepared.append(ddl)
+    prepared.extend(ADS_ARCHIVE_DDL)
     all_progress=[]
     expected={}
     expected_writes=0
@@ -171,7 +180,7 @@ def prepare(source, manifest):
         prefix="INSERT INTO "+plan.q(table)+"("+",".join(map(plan.q,fields))+") VALUES("
         lines=[prefix+",".join(plan.literal(v) for v in row)+")" for row in rows]
         assert len(lines)==part["rows"] and sha(sql_bytes(lines))==part["sha256"]
-        assert N<len(lines)
+        assert N<=len(lines)
         first=lines[:N]
         prepared.extend(first)
         all_progress.append((part["part"],table,part["sha256"],sha(sql_bytes(first)),N,part["rows"]))
@@ -184,6 +193,7 @@ def prepare(source, manifest):
     assert all(len((x.rstrip().rstrip(";")+";").encode())<=plan.MAX_SQL_BYTES for x in prepared)
     expected_objects={(t,n,table) for t,n,table,_ in schema if t in ("table","index")}
     expected_objects.add(("table","bir_compact_copy_progress","bir_compact_copy_progress"))
+    expected_objects.update(ADS_ARCHIVE_OBJECTS)
     return sql_bytes(prepared),expected,all_progress,expected_objects,expected_writes
 
 def import_native(sql):
@@ -208,6 +218,7 @@ def verify(expected, progress, objects):
     assert actual==objects, "Candidate schema/index inventory differs"
     result={}
     meter={"reads":0,"writes":0}
+    assert query("SELECT COUNT(*) AS n FROM kufar_ads_live")["results"]==[{"n":0}], "Packed candidate must keep row-based ads table empty"
     for table,(keys,fields,rows) in expected.items():
         aliases=[f"c{i}" for i in range(len(fields))]
         sql="SELECT "+",".join(plan.q(col)+" AS "+plan.q(alias) for col,alias in zip(fields,aliases))+" FROM "+plan.q(table)+" ORDER BY "+",".join(map(plan.q,keys))
@@ -226,6 +237,8 @@ def verify(expected, progress, objects):
     return result,meter
 
 def main():
+    if not TARGET or not TARGET_NAME:
+        raise RuntimeError("Packed candidate ID/name must be explicit; the existing compact candidate is protected")
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     assert os.environ["CF_ACCOUNT_ID"]==ACCOUNT
     assert os.environ.get("GITHUB_REPOSITORY")=="antonina-katlinskaya/kufar-radar"
@@ -256,7 +269,7 @@ def main():
         if not quota():
             report={"status":"quota_stop","verified":False,"candidate_rows_inserted":0,"production_writes":0,"profile_stats":stats}
         else:
-            print(json.dumps({"native_import_start":True,"target":TARGET_NAME,"sql_bytes":len(sql),"expected_data_row_and_index_writes":model,"candidate_rows":2*N}),flush=True)
+            print(json.dumps({"native_import_start":True,"target":TARGET_NAME,"sql_bytes":len(sql),"expected_data_row_and_index_writes":model,"candidate_rows":N*len(TARGET_TABLES)}),flush=True)
             meta=import_native(sql)
             print("IMPORT_META",json.dumps({k:meta.get(k) for k in ("rows_read","rows_written","size_after","changes")}),flush=True)
             # Report budget breaches even if import already committed. Never continue to next chunk.

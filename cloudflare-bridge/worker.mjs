@@ -1,4 +1,5 @@
 import {lookupPackedAds} from './packed-ads-archive.mjs';
+import {loadProfileArchiveIndex,loadProfileArchiveIndexes,updateProfileArchiveIndex} from './packed-ads-profile-index.mjs';
 // Lossless storage envelope. Keep only the year/category projection used by
 // the bridge; Python readers restore the complete original bytes and verify SHA.
 export async function packRaw(raw) {
@@ -20,12 +21,28 @@ const API='https://cre-api.kufar.by/ads-search/v1/engine/v2/search/rendered-pagi
 const MARKET_PAGES=3;
 const storedYear = "raw_json";
 
-async function mergePackedAds(db, ids, previous, enabled) {
-  if (enabled !== '1') return;
-  const missing = ids.filter(id => !previous.has(String(id)));
-  if (!missing.length) return;
-  const archived = await lookupPackedAds(db, missing);
-  for (const [id, row] of archived) previous.set(id, row);
+async function mergePackedAds(db, ids, previous, enabled, profileIndexes = new Map()) {
+  if (enabled !== '1') return profileIndexes;
+  const missing = [...new Set(ids.map(String))].filter(id => !previous.has(id));
+  const archived = missing.length ? await lookupPackedAds(db, missing) : new Map();
+  const neededProfiles = [...new Set([...archived.values()].map(row => String(row.profile_id))) ]
+    .filter(profile => profile && !profileIndexes.has(profile));
+  const extraIndexes = await loadProfileArchiveIndexes(db, neededProfiles);
+  for (const [profile, index] of extraIndexes) profileIndexes.set(profile, index);
+  for (const [id, row] of archived) {
+    if (profileIndexes.get(String(row.profile_id))?.inactiveIds.has(String(id))) row.present = 0;
+    previous.set(id, row);
+  }
+  const requested = new Set(ids.map(String));
+  for (const index of profileIndexes.values()) {
+    for (const id of index.activeIds) {
+      if (requested.has(id) && !previous.has(id)) throw new Error('Packed profile index references missing archived ad: '+id);
+    }
+    for (const id of index.inactiveIds) {
+      if (requested.has(id) && !previous.has(id)) throw new Error('Packed profile index references missing inactive archived ad: '+id);
+    }
+  }
+  return profileIndexes;
 }
 
 function restorePackedAd(db, old, patch = {}) {
@@ -120,8 +137,15 @@ async function scanProfile(env,profile) {
   for(const r of rows)seenIds.add(r.id);
   const ids=rows.map(x=>x.id);const previous=new Map();
   for(let i=0;i<ids.length;i+=100){const part=ids.slice(i,i+100);const q=await db.prepare(`SELECT rowid AS rowid,ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present FROM kufar_ads_live WHERE ad_id IN (${part.map(()=>'?').join(',')})`).bind(...part).all();for(const x of q.results)previous.set(x.ad_id,x);}
-  await mergePackedAds(db,ids,previous,env.BIR_ADS_ARCHIVE_ENABLED);
-  const writes=[],proposalRows=[];let added=0,changed=0;
+  const archiveEnabled=env.BIR_ADS_ARCHIVE_ENABLED==='1';
+  const archiveIndex=archiveEnabled?await loadProfileArchiveIndex(db,profile):{activeIds:new Set(),inactiveIds:new Set()};
+  // Only hydrate rows on the current page. The compact profile index is sufficient
+  // for full-cycle disappearance checks; loading every archived row per page
+  // would multiply D1 reads for large profiles.
+  const archiveIds=ids;
+  const profileIndexes=archiveEnabled?new Map([[String(profile),archiveIndex]]):new Map();
+  await mergePackedAds(db,archiveIds,previous,env.BIR_ADS_ARCHIVE_ENABLED,profileIndexes);
+  const writes=[],proposalRows=[],rehydratedIds=[];let added=0,changed=0;
   for(const r of rows){const old=previous.get(r.id),fields=['price_eur','price_byn','area','rooms','floor','address','title'];
     if(!old){writes.push(db.prepare('INSERT INTO kufar_ads_live(ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)').bind(r.id,profile,now,r.list_time,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),now,now));writes.push(event(db,r.id,now,scanId,'appeared'));proposalRows.push(r);added++;}
     else {const diffs=fields.filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);const returned=!old.present;
@@ -132,7 +156,7 @@ async function scanProfile(env,profile) {
      }
      if(diffs.length||returned){
        const raw=await packRaw(r.raw_json);
-       if(old._archived) writes.push(restorePackedAd(db,old,{profile_id:repairOwner?profile:old.profile_id,observed_at:now,list_time:r.list_time,price_eur:r.price_eur,price_byn:r.price_byn,area:r.area,rooms:r.rooms,floor:r.floor,address:r.address,title:r.title,url:r.url,raw_json:raw,last_seen:now,present:1}));
+       if(old._archived) {writes.push(restorePackedAd(db,old,{profile_id:repairOwner?profile:old.profile_id,observed_at:now,list_time:r.list_time,price_eur:r.price_eur,price_byn:r.price_byn,area:r.area,rooms:r.rooms,floor:r.floor,address:r.address,title:r.title,url:r.url,raw_json:raw,last_seen:now,present:1}));rehydratedIds.push(r.id);}
        else {
          if(repairOwner)writes.push(db.prepare("UPDATE kufar_ads_live SET profile_id=? WHERE ad_id=? AND profile_id LIKE 'account:%'").bind(profile,r.id));
          writes.push(db.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,raw,r.id));
@@ -144,9 +168,29 @@ async function scanProfile(env,profile) {
      }
     }
   }
-  let nextPending=[...pendingMissing];
-  if(!cursor){const missing=(await db.prepare('SELECT ad_id FROM kufar_ads_live WHERE profile_id=? AND present=1').bind(profile).all()).results.filter(x=>!seenIds.has(x.ad_id));nextPending=missing.map(x=>x.ad_id);for(const x of missing){if(!pendingMissing.has(x.ad_id))continue;writes.push(db.prepare('UPDATE kufar_ads_live SET present=0 WHERE ad_id=?').bind(x.ad_id));writes.push(event(db,x.ad_id,now,scanId,'disappeared'));}}
+  let nextPending=[...pendingMissing],confirmedArchivedMissing=[],liveIds=new Set();
+  if(!cursor){
+    const liveRows=(await db.prepare('SELECT ad_id,present FROM kufar_ads_live WHERE profile_id=?').bind(profile).all()).results;
+    liveIds=new Set(liveRows.map(x=>String(x.ad_id)));
+    const liveActiveIds=new Set(liveRows.filter(x=>Number(x.present)===1).map(x=>String(x.ad_id)));
+    const knownActive=new Set([...archiveIndex.activeIds,...liveActiveIds]);
+    const missing=[...knownActive].filter(id=>!seenIds.has(id));
+    nextPending=missing;
+    for(const id of missing){
+      if(!pendingMissing.has(id))continue;
+      if(archiveIndex.activeIds.has(id)&&!liveIds.has(id))confirmedArchivedMissing.push(id);
+      else writes.push(db.prepare('UPDATE kufar_ads_live SET present=0 WHERE ad_id=?').bind(id));
+      writes.push(event(db,id,now,scanId,'disappeared'));
+    }
+  }
   await batches(db,writes);
+  if(archiveEnabled){
+    const liveOverlap=[...new Set([...archiveIndex.activeIds,...archiveIndex.inactiveIds].filter(id=>liveIds.has(id)))];
+    const remove=[...new Set([...rehydratedIds,...liveOverlap])];
+    if(remove.length||confirmedArchivedMissing.length){
+      await updateProfileArchiveIndex(db,profile,archiveIndex,{remove,markInactive:confirmedArchivedMissing},now);
+    }
+  }
   for(const r of proposalRows)await propose(db,r,now);
   await db.prepare('INSERT INTO kufar_bridge_state(profile_id,cursor,page_number,last_cycle_at,last_success_at) VALUES(?,?,?,?,?) ON CONFLICT(profile_id) DO UPDATE SET cursor=excluded.cursor,page_number=excluded.page_number,last_cycle_at=COALESCE(excluded.last_cycle_at,kufar_bridge_state.last_cycle_at),last_success_at=excluded.last_success_at')
    .bind(profile,cursor,page,cursor?null:now,now).run();
@@ -161,32 +205,20 @@ export function marketAccountPlan(account,old,known) {
  const valid=(typeof account==='string'&&account.trim()!=='')||(typeof account==='number'&&Number.isFinite(account));
  const accountId=valid?String(account):null;
  const profile=marketDiscoveryProfile(accountId??'');
- return {accountId,profile,register:(!old||String(old.profile_id)===profile)&&!known.has(profile)};
-}
-async function marketAccounts(db,ads) {
- const ids=[...new Set([...ads.values()].map(ad=>marketAccountPlan(ad.account_id,null,new Set()).profile))];
- const known=new Set();
- for(let i=0;i<ids.length;i+=100) {
-  const page=ids.slice(i,i+100);
-  const rows=(await db.prepare(`SELECT profile_id FROM kufar_profiles WHERE profile_id IN (${page.map(()=>'?').join(',')})`).bind(...page).all()).results;
-  for(const row of rows)known.add(String(row.profile_id));
- }
- return known;
-}
-// Atomic batches keep each ad and its new profile together. The INSERT itself
-// also checks the persisted owner, so an existing card cannot create an orphan.
-// An account_id already owned by another profile is retained in raw_json only.
-export function linkedMarketProfile(db,plan,adId,company,contact,now) {
- return db.prepare(`INSERT OR IGNORE INTO kufar_profiles(profile_id,account_id,company,contact_names,source,enabled,first_seen,last_seen)
- SELECT ?,CASE WHEN ? IS NULL OR EXISTS(SELECT 1 FROM kufar_profiles WHERE account_id=? AND profile_id<>?) THEN NULL ELSE ? END,?,?,'market_discovery',1,?,?
- WHERE EXISTS(SELECT 1 FROM kufar_ads_live WHERE ad_id=? AND profile_id=?)`)
- .bind(plan.profile,plan.accountId,plan.accountId,plan.profile,plan.accountId,company,contact,now,now,adId,plan.profile);
+ // Keep the account identity on each ad row. Market discovery is not profile
+ // census and must not insert one kufar_profiles row per observed account.
+ return {accountId,profile,register:false};
 }
 export async function marketBatches(db,groups) {
- let batch=[],positions=[],discovered=0;
- const flush=async()=>{if(!batch.length)return;const results=await db.batch(batch);for(const i of positions)discovered+=Number(results[i]?.meta?.changes||0);batch=[];positions=[];};
- for(const g of groups){if(g.writes.length>35)throw Error('Market group too large');if(batch.length+g.writes.length>35)await flush();if(g.profileStatement)positions.push(batch.length+g.writes.length-1);batch.push(...g.writes);}
- await flush();return discovered;
+ let batch=[];
+ const flush=async()=>{if(!batch.length)return;await db.batch(batch);batch=[];};
+ for(const g of groups){
+  if(g.writes.length>35)throw Error('Market group too large');
+  if(batch.length+g.writes.length>35)await flush();
+  batch.push(...g.writes);
+ }
+ await flush();
+ return 0;
 }
 async function scanMarket(env) {
  const db=env.BIR_DB,now=new Date().toISOString(),scanId=crypto.randomUUID();let cursor=null,total=null,seen=0,mw=0,added=0,changed=0;
@@ -195,25 +227,39 @@ async function scanMarket(env) {
   const ads=new Map();for(let i=0;i<MARKET_PAGES;i++){const p=await fetchMarket(cursor);total=p.total;seen+=p.ads.length;for(const ad of p.ads)if(ad.company_ad&&claimed(ad))ads.set(String(ad.ad_id),ad);cursor=p.next;if(!cursor)break;}
   let deepCursor=state.cursor||cursor,deepPage=state.cursor?state.page_number:MARKET_PAGES+1;
   for(let i=0;i<MARKET_PAGES&&deepCursor;i++){const p=await fetchMarket(deepCursor);seen+=p.ads.length;for(const ad of p.ads)if(ad.company_ad&&claimed(ad))ads.set(String(ad.ad_id),ad);deepCursor=p.next;deepPage++;}
-  mw=ads.size;const accounts=await marketAccounts(db,ads);
+  mw=ads.size;const accounts=new Set();
   const ids=[...ads.keys()],prior=new Map();for(let i=0;i<ids.length;i+=100){const part=ids.slice(i,i+100);const q=await db.prepare(`SELECT rowid AS rowid,ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present FROM kufar_ads_live WHERE ad_id IN (${part.map(()=>'?').join(',')})`).bind(...part).all();for(const x of q.results)prior.set(x.ad_id,x);}
-  await mergePackedAds(db,ids,prior,env.BIR_ADS_ARCHIVE_ENABLED);
-  const groups=[],proposals=[];
-  for(const ad of ads.values()){const old=prior.get(String(ad.ad_id)),plan=marketAccountPlan(ad.account_id,old,accounts),profile=plan.profile,r=parsed(ad,profile),writes=[];
+  const marketCandidatePlans=new Map([...ads.values()].map(ad=>[String(ad.ad_id),marketAccountPlan(ad.account_id,prior.get(String(ad.ad_id)),accounts)]));
+  const marketArchiveIndexes=env.BIR_ADS_ARCHIVE_ENABLED==='1'
+    ? await loadProfileArchiveIndexes(db,[...marketCandidatePlans.values()].map(plan=>plan.profile))
+    : new Map();
+  await mergePackedAds(db,ids,prior,env.BIR_ADS_ARCHIVE_ENABLED,marketArchiveIndexes);
+  const marketPlans=new Map([...ads.values()].map(ad=>[String(ad.ad_id),marketAccountPlan(ad.account_id,prior.get(String(ad.ad_id)),accounts)]));
+  const groups=[],proposals=[],rehydratedByProfile=new Map();
+  for(const ad of ads.values()){const old=prior.get(String(ad.ad_id)),plan=marketPlans.get(String(ad.ad_id)),profile=plan.profile,r=parsed(ad,profile),writes=[];
     if(!old){writes.push(db.prepare('INSERT INTO kufar_ads_live(ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)').bind(r.id,profile,now,r.list_time,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),now,now));writes.push(event(db,r.id,now,scanId,'appeared'));proposals.push(r);added++;}
-    else {const diffs=['price_eur','price_byn','area','rooms','floor','address','title'].filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);
-      if(old._archived&&(diffs.length||plan.register)){
+    else {const diffs=['price_eur','price_byn','area','rooms','floor','address','title'].filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);const returned=!old.present;
+      if(old._archived&&(diffs.length||plan.register||returned)){
         if(diffs.length)writes.push(restorePackedAd(db,old,{observed_at:now,last_seen:now,price_eur:r.price_eur,price_byn:r.price_byn,area:r.area,rooms:r.rooms,floor:r.floor,address:r.address,title:r.title,url:r.url,raw_json:await packRaw(r.raw_json),present:1}));
-        else writes.push(restorePackedAd(db,old));
-      } else if(diffs.length) {
+        else writes.push(restorePackedAd(db,old,{observed_at:now,last_seen:now,present:1}));
+        const archivedProfile=String(old.profile_id);
+        const removed=rehydratedByProfile.get(archivedProfile)||[];
+        removed.push(String(r.id));rehydratedByProfile.set(archivedProfile,removed);
+      } else if(diffs.length||returned) {
         writes.push(db.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));
       }
       if(diffs.length){for(const k of diffs)writes.push(event(db,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(diffs.some(k=>['area','rooms','floor','address'].includes(k)))proposals.push(r);changed++;}
+      if(returned)writes.push(event(db,r.id,now,scanId,'returned'));
     }
-    if(plan.register){const p=ad.account_parameters||[];writes.push(linkedMarketProfile(db,plan,r.id,param(p,'name'),param(p,'contact_person'),now));}
-    if(writes.length)groups.push({writes,profileStatement:plan.register});
+    if(writes.length)groups.push({writes});
   }
   const discoveredProfiles=await marketBatches(db,groups);for(const r of proposals)await propose(db,r,now);
+  if(env.BIR_ADS_ARCHIVE_ENABLED==='1'){
+    for(const [profile,remove] of rehydratedByProfile){
+      const index=marketArchiveIndexes.get(profile);
+      if(index)await updateProfileArchiveIndex(db,profile,index,{remove},now);
+    }
+  }
   await db.prepare("INSERT INTO kufar_bridge_state(profile_id,cursor,page_number,last_cycle_at,last_success_at) VALUES('market',?,?,?,?) ON CONFLICT(profile_id) DO UPDATE SET cursor=excluded.cursor,page_number=excluded.page_number,last_cycle_at=excluded.last_cycle_at,last_success_at=excluded.last_success_at").bind(deepCursor,deepPage,deepCursor?null:now,now).run();
   await db.prepare('INSERT INTO kufar_import_scans(scan_id,observed_at,profile_id,api_total,seen_total,mw_total,status,error) VALUES(?,?,?,?,?,?,?,NULL)').bind(scanId,now,'market',total,seen,mw,'ok').run();
   return {apiTotal:total,fetched:seen,mw,added,changed,discoveredProfiles,nextPage:deepPage};

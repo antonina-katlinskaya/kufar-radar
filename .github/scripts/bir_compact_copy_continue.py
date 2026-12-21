@@ -13,6 +13,7 @@ from bir_profile_archive_pilot import ARCHIVE_OBJECTS, verify_archive_inventory
 from bir_profile_archive_batch import read_marks, source_blocks, pack_marks, inventory
 from bir_profile_bucket_batch import BUCKET_OBJECTS, BUCKETS, marks, bucket_inventory, make_blocks, mark
 from bir_profile_bucket_model import fingerprint
+import bir_ads_packed_copy as ap
 
 PROFILE="kufar_profiles"
 ADS="kufar_ads_live"
@@ -24,7 +25,8 @@ PENDING="pending:"
 COLS=("part_id","table_name","part_sha256","prefix_sha256","loaded_rows","total_rows","source_sha256")
 
 def descriptor(part, pending=False):
-    return (part["part"],part["table"],part["sha256"],(PENDING if pending else "")+part["sha256"],part["rows"],part["rows"],b.SOURCE_HASH)
+    source_rows=part.get("source_rows",part["rows"])
+    return (part["part"],part["table"],part["sha256"],(PENDING if pending else "")+part["sha256"],source_rows,source_rows,b.SOURCE_HASH)
 
 def ledger_row(r):
     return tuple(r[k] for k in COLS)
@@ -39,7 +41,7 @@ def validate_ledger(rows,parts,tables):
     for r in rows:
         p=byid[r[0]]
         assert r in (descriptor(p),descriptor(p,True)), "Unexpected or partial ledger"
-        sums[p["table"]]+=p["rows"]
+        sums[p["table"]]+=p.get("source_rows",p["rows"])
     # Require gap-free prefixes per table, including pending entries.
     done={r[0] for r in rows}
     for t in tables:
@@ -118,8 +120,15 @@ def profile_plan(db,manifest,direct,grouped):
     assert sum(x["rows"] for x in parts)+len(archived)==total
     return parts,batches,len(archived)
 
-def prepared_part(db,parts,part,profiles):
+def prepared_part(db,parts,part,profiles,archive_prepared):
     table=part["table"]
+    if table in (ap.BLOCKS,ap.PROFILE_INDEX):
+        prepared=archive_prepared[part["part"]]
+        lines=prepared["lines"]
+        expected=prepared["expected"]
+        assert len(lines)==len(expected)==part["rows"]
+        assert b.sha(b.sql_bytes(lines))==part["sha256"]
+        return table,prepared["keys"],prepared["verify_fields"],lines,expected
     fields,keys,fp,nidx=p.shape(db,table)
     if table==PROFILE:
         rows=profiles[part["part"]];expected=rows
@@ -149,7 +158,12 @@ def verify_range(prepared,empty=False):
     first,last=values(expected[0]),values(expected[-1])
     # Include values, key order, and multiplicity. Page by the actual PK, never OFFSET remotely.
     aliases=["c"+str(i) for i in range(len(fp))]
-    columns=",".join(p.q(c)+" AS "+p.q(a) for c,a in zip(fp,aliases))
+    if table==ap.BLOCKS:
+        columns="bucket_id AS c0,block_no AS c1,hex(membership) AS c2,hex(payload) AS c3,sha256 AS c4,row_count AS c5"
+    elif table==ap.PROFILE_INDEX:
+        columns="profile_id AS c0,block_no AS c1,hex(payload) AS c2,sha256 AS c3,archived_count AS c4,active_count AS c5,inactive_count AS c6,updated_at AS c7"
+    else:
+        columns=",".join(p.q(c)+" AS "+p.q(a) for c,a in zip(fp,aliases))
     order=" ORDER BY "+",".join(map(p.q,keys))
     prefix="SELECT "+columns+" FROM "+p.q(table)+" WHERE "
     prev=None;got=[]
@@ -172,7 +186,7 @@ def next_candidates(parts,ledger,costs=None):
     pending=[r[0] for r in ledger if r[3].startswith(PENDING)]
     byid={x["part"]:x for x in parts}
     if pending:return [(byid[min(pending)],True)]
-    order=[ADS,PROFILE,"bir_objects","bir_excluded","bir_lossless_position","kufar_bridge_seen_state","kufar_bridge_state","kufar_employee_profile_map","kufar_price_alert_queue","kufar_price_alert_state","kufar_profile_cycle_seen","kufar_reference_snapshot","service_state","bir_events","bir_scans","kufar_match_proposals","kufar_import_scans","kufar_bridge_events"]
+    order=[ap.BLOCKS,ap.PROFILE_INDEX,PROFILE,"bir_objects","bir_excluded","bir_lossless_position","kufar_bridge_seen_state","kufar_bridge_state","kufar_employee_profile_map","kufar_price_alert_queue","kufar_price_alert_state","kufar_profile_cycle_seen","kufar_reference_snapshot","service_state","bir_events","bir_scans","kufar_match_proposals","kufar_import_scans","kufar_bridge_events"]
     assert set(order)=={x["table"] for x in parts}
     result=[]
     for table in order:
@@ -187,6 +201,8 @@ def select_next(parts,ledger):
     return candidates[0] if candidates else (None,False)
 
 def main():
+    if not b.TARGET or not b.TARGET_NAME:
+        raise RuntimeError("Packed candidate ID/name must be explicit; the existing compact candidate is protected")
     assert os.environ["CF_ACCOUNT_ID"]==b.ACCOUNT and os.environ["GITHUB_REPOSITORY"]=="antonina-katlinskaya/kufar-radar"
     max_parts=int(os.environ.get("COMPACT_MAX_PARTS","4"))
     assert 1<=max_parts<=6
@@ -205,16 +221,22 @@ def main():
         assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
         _,_,_,objects,_=b.prepare(db,manifest)
         remote={(r["type"],r["name"],r["tbl_name"]) for r in b.query("SELECT type,name,tbl_name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name!='_cf_KV'")["results"]}
-        assert remote==objects|ARCHIVE_OBJECTS|BUCKET_OBJECTS,"Candidate schema not as expected"
+        assert remote==objects|ARCHIVE_OBJECTS|BUCKET_OBJECTS|ap.ADS_ARCHIVE_OBJECTS,"Candidate schema not as expected"
         verify_archive_inventory()
         direct=read_marks();inventory(direct)
         grouped=marks();bucket_inventory(grouped,sum(r["row_count"] for r in direct))
         profile_parts,profiles,archived=profile_plan(db,manifest,direct,grouped)
-        parts=[x for x in manifest["parts"] if x["stage"]=="data" and x["table"]!=PROFILE]+profile_parts
+        ads_manifest_rows=next(x["rows"] for x in manifest["tables"] if x["table"]==ADS)
+        ads_archive=ap.build_ads_archive(db,expected_rows=ads_manifest_rows)
+        ads_parts,ads_prepared=ap.make_archive_parts(ads_archive,max(x["part"] for x in profile_parts)+1,part_size=250)
+        parts=[x for x in manifest["parts"] if x["stage"]=="data" and x["table"] not in (PROFILE,ADS)]+profile_parts+ads_parts
         assert len({x["part"] for x in parts})==len(parts)
-        tables=[x["table"] for x in manifest["tables"]]
-        planned={t:sum(x["rows"] for x in parts if x["table"]==t) for t in tables}
+        tables=[x["table"] for x in manifest["tables"] if x["table"] not in (PROFILE,ADS)]+[PROFILE,ap.BLOCKS,ap.PROFILE_INDEX]
+        planned={t:sum(x.get("source_rows",x["rows"]) for x in parts if x["table"]==t) for t in tables}
+        assert planned[ap.BLOCKS]==ads_archive["source_rows"]==ads_manifest_rows
+        assert planned[ap.PROFILE_INDEX]==0
         assert sum(planned.values())+archived==manifest["source_rows"]
+        candidate_records={t:sum(x["rows"] for x in parts if x["table"]==t) for t in tables}
         ledger=read_ledger();sums=validate_ledger(ledger,parts,tables)
         # SQLite AUTOINCREMENT may add a sqlite_sequence write for every insert.
         # The original manifest counted row/index keys but omitted this overhead.
@@ -224,7 +246,7 @@ def main():
         remaining_model=sum(costs[x["part"]] for x in parts if x["part"] not in done)
         if validate_only:
             verified=sum(r[4] for r in ledger if not r[3].startswith(PENDING))+archived
-            return report("validated_remaining_plan",snapshot_rows=manifest["source_rows"],verified_snapshot_rows=verified,archived_profiles=archived,remaining_snapshot_rows=manifest["source_rows"]-verified,remaining_write_model=remaining_model,planned_tables=planned,loaded_tables=sums)
+            return report("validated_remaining_plan",snapshot_rows=manifest["source_rows"],verified_snapshot_rows=verified,archived_profiles=archived,packed_ads_source_rows=ads_archive["source_rows"],packed_archive_blocks=len(ads_archive["block_rows"]),packed_profile_index_blocks=len(ads_archive["profile_index_rows"]),remaining_snapshot_rows=manifest["source_rows"]-verified,remaining_write_model=remaining_model,planned_tables=planned,candidate_record_counts=candidate_records,loaded_tables=sums)
         completed=[];status="batch_complete"
         for _ in range(max_parts):
             candidates=next_candidates(parts,ledger)
@@ -233,8 +255,9 @@ def main():
                 # Allow a later run if the read reserve does not permit the full audit.
                 if not allowed(0,sum(planned.values())+10000):
                     status="snapshot_loaded_count_audit_deferred";break
-                for t,n in planned.items():
+                for t,n in candidate_records.items():
                     assert b.query("SELECT COUNT(*) AS n FROM "+p.q(t))["results"]==[{"n":n}]
+                assert b.query("SELECT COUNT(*) AS n FROM kufar_ads_live")["results"]==[{"n":0}]
                 status="snapshot_rows_verified";break
             selected=None
             for option,is_pending in candidates:
@@ -247,7 +270,7 @@ def main():
             if selected is None:
                 status="quota_stop";break
             part,pending,cost=selected
-            prepared=prepared_part(db,parts,part,profiles)
+            prepared=prepared_part(db,parts,part,profiles,ads_prepared)
             if not pending:
                 verify_range(prepared,empty=True)
                 # Check again after the preparatory range read, before any mutation.
@@ -271,7 +294,9 @@ def main():
             assert b.api()["file_size"]<450_000_000
         verified=sum(r[4] for r in ledger if not r[3].startswith(PENDING))+archived
         return report(status,new_verified_parts=completed,snapshot_rows=manifest["source_rows"],
-                      verified_snapshot_rows=verified,archived_profiles=archived,planned_tables=planned,
-                      loaded_tables=sums,remaining_snapshot_rows=manifest["source_rows"]-verified,
+                      verified_snapshot_rows=verified,archived_profiles=archived,
+                      packed_ads_source_rows=ads_archive["source_rows"],packed_archive_blocks=len(ads_archive["block_rows"]),
+                      packed_profile_index_blocks=len(ads_archive["profile_index_rows"]),planned_tables=planned,
+                      candidate_record_counts=candidate_records,loaded_tables=sums,remaining_snapshot_rows=manifest["source_rows"]-verified,
                       candidate_size=b.api()["file_size"],remaining_write_model=sum(costs[x["part"]] for x in parts if x["part"] not in {r[0] for r in ledger if not r[3].startswith(PENDING)}),live_catchup_and_cutover="not_started")
 if __name__=="__main__":main()
