@@ -1,0 +1,41 @@
+name: Bir compact copy - full candidate size model
+on:
+  push:
+    branches: [work/packed-ads-profile-index-20261221]
+    paths: [".github/workflows/bir-compact-full-candidate-model.yml"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bir-compact-full-candidate-model
+  cancel-in-progress: false
+jobs:
+  model:
+    if: github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install local restore dependencies
+        run: python -m pip install pysqlite3==0.6.0 cryptography
+      - name: Download exact verified encrypted snapshot and manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 50226566119 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+          gh run download 50353365547 -R "$GITHUB_REPOSITORY" -n bir-compact-copy-plan -D plan
+      - name: Build full compact candidate locally and verify every table
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python .github/scripts/bir_compact_full_candidate_model.py
+      - name: Retain aggregate report only
+        uses: actions/upload-artifact@v4
+        with:
+          name: bir-full-compact-candidate-size-report
+          path: full-compact-candidate-report.json
+          retention-days: 14
+          if-no-files-found: error
