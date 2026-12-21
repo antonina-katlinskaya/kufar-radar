@@ -1,4 +1,4 @@
-name: Bir compact copy - all unreferenced profile packing model
+name: Bir compact copy - all unreferenced profile packing model (including JSON seller references)
 on:
   push:
     branches: [model/all-unreferenced-profile-packing-20261221]
