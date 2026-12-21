@@ -165,10 +165,10 @@ async function scanProfile(env,profile) {
      }
     }
   }
-  let nextPending=[...pendingMissing],confirmedArchivedMissing=[];
+  let nextPending=[...pendingMissing],confirmedArchivedMissing=[],liveIds=new Set();
   if(!cursor){
     const liveRows=(await db.prepare('SELECT ad_id,present FROM kufar_ads_live WHERE profile_id=?').bind(profile).all()).results;
-    const liveIds=new Set(liveRows.map(x=>String(x.ad_id)));
+    liveIds=new Set(liveRows.map(x=>String(x.ad_id)));
     const liveActiveIds=new Set(liveRows.filter(x=>Number(x.present)===1).map(x=>String(x.ad_id)));
     const knownActive=new Set([...archiveIndex.activeIds,...liveActiveIds]);
     const missing=[...knownActive].filter(id=>!seenIds.has(id));
