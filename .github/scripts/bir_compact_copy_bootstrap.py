@@ -32,8 +32,8 @@ ADS_ARCHIVE_OBJECTS = {
     ("table", "kufar_ads_cold_blocks", "kufar_ads_cold_blocks"),
     ("table", "kufar_ads_profile_index", "kufar_ads_profile_index")
 }
-N = 200
-WRITE_BUDGET = 3500
+N = 1600
+WRITE_BUDGET = 6000
 READ_BUDGET = 10000
 ROOT = "https://api.cloudflare.com/client/v4"
 BASE = ROOT+"/accounts/"+ACCOUNT+"/d1/database/"+TARGET
