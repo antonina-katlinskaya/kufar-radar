@@ -265,7 +265,7 @@ def main():
         if not quota():
             report={"status":"quota_stop","verified":False,"candidate_rows_inserted":0,"production_writes":0,"profile_stats":stats}
         else:
-            print(json.dumps({"native_import_start":True,"target":TARGET_NAME,"sql_bytes":len(sql),"expected_data_row_and_index_writes":model,"candidate_rows":2*N}),flush=True)
+            print(json.dumps({"native_import_start":True,"target":TARGET_NAME,"sql_bytes":len(sql),"expected_data_row_and_index_writes":model,"candidate_rows":N*len(TARGET_TABLES)}),flush=True)
             meta=import_native(sql)
             print("IMPORT_META",json.dumps({k:meta.get(k) for k in ("rows_read","rows_written","size_after","changes")}),flush=True)
             # Report budget breaches even if import already committed. Never continue to next chunk.
