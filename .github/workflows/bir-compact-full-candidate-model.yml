@@ -1,4 +1,4 @@
-name: Bir compact copy - full candidate size model (tuple count fix)
+name: Bir compact copy - full candidate size and write model
 on:
   push:
     branches: [model/dec21-full-compact-candidate-20261221]
