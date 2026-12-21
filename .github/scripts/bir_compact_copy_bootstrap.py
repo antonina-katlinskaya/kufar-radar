@@ -169,6 +169,7 @@ def prepare(source, manifest):
     for part,(typ,n,table,ddl) in zip(ddl_parts,ddl_items):
         assert part["sha256"]==sha(sql_bytes([ddl])) and part["table"]==table
         prepared.append(ddl)
+    prepared.extend(ADS_ARCHIVE_DDL)
     all_progress=[]
     expected={}
     expected_writes=0
@@ -192,6 +193,7 @@ def prepare(source, manifest):
     assert all(len((x.rstrip().rstrip(";")+";").encode())<=plan.MAX_SQL_BYTES for x in prepared)
     expected_objects={(t,n,table) for t,n,table,_ in schema if t in ("table","index")}
     expected_objects.add(("table","bir_compact_copy_progress","bir_compact_copy_progress"))
+    expected_objects.update(ADS_ARCHIVE_OBJECTS)
     return sql_bytes(prepared),expected,all_progress,expected_objects,expected_writes
 
 def import_native(sql):
