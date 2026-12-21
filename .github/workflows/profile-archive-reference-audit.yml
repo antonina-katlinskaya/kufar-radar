@@ -1,0 +1,22 @@
+name: Bir profile archive - repository reference audit
+on:
+  push:
+    branches: [audit/profile-archive-references-20261221]
+    paths: [".github/profile-archive/audit_references.py", ".github/workflows/profile-archive-reference-audit.yml"]
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Audit repository references
+        run: python .github/profile-archive/audit_references.py
+      - name: Retain code-location report only
+        uses: actions/upload-artifact@v4
+        with:
+          name: profile-archive-reference-audit
+          path: profile-archive-reference-audit.json
+          retention-days: 14
+          if-no-files-found: error
