@@ -10,7 +10,7 @@ def main():
     db,manifest,source_hash=load_snapshot()
     expected=next(x["rows"] for x in manifest["tables"] if x["table"]=="kufar_ads_live")
     archive=build_ads_archive(db,expected_rows=expected)
-    parts,prepared=make_archive_parts(archive,100000,part_size=100)
+    parts,prepared=make_archive_parts(archive,100000,part_size=250)
     assert len(parts)==len(prepared)
     assert sum(x["source_rows"] for x in parts if x["table"]==BLOCKS)==expected
     assert all(x["source_rows"]==0 for x in parts if x["table"]==PROFILE_INDEX)
