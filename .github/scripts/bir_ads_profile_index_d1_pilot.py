@@ -21,7 +21,7 @@ def main():
     b.TARGET=DB_ID
     b.TARGET_NAME=DB_NAME
     b.BASE=b.ROOT+"/accounts/"+b.ACCOUNT+"/d1/database/"+DB_ID
-    b.WRITE_BUDGET=5000
+    b.WRITE_BUDGET=2500
     b.READ_BUDGET=50000
     target=b.api()
     assert target["uuid"]==DB_ID and target["name"]==DB_NAME
