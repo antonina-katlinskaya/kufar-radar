@@ -47,7 +47,7 @@ def run():
            "row_count INTEGER NOT NULL,PRIMARY KEY(bucket_id,block_no)) WITHOUT ROWID")
     with tempfile.TemporaryDirectory() as tmp:
         target_path = Path(tmp) / "packed.sqlite"
-        target = sqlite3.connect(target_path)
+        target = sqlite.connect(str(target_path))
         target.execute(ddl)
         buckets = collections.defaultdict(list)
         ad_pos = fields.index("ad_id")
