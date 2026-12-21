@@ -1,7 +1,7 @@
 name: Bir compact copy - offline packed ad profile index model (bounded blocks)
 on:
   push:
-    branches: [work/packed-ads-profile-index-20261221]
+    branches: [model/dec21-full-compact-candidate-20261221]
     paths: [".github/workflows/bir-ads-packed-profile-index-model.yml"]
 permissions:
   contents: read
