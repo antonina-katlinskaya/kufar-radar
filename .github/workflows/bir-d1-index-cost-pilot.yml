@@ -1,11 +1,6 @@
 name: Bir D1 native import index-cost pilot
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: [".github/workflows/bir-d1-index-cost-pilot.yml", ".github/scripts/bir_d1_index_cost_pilot.py"]
-  schedule:
-    - cron: "45 0 * * *"
 permissions:
   contents: write
   actions: read
