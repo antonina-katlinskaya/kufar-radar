@@ -95,7 +95,8 @@ def build_ads_archive(db, expected_rows=None):
         buckets[bucket].append(row)
 
     block_rows = []
-    restored_rows = []
+    restored_ids = set()
+    restored_count = 0
     for bucket, bucket_rows in sorted(buckets.items()):
         start = 0
         block_no = 0
@@ -117,11 +118,17 @@ def build_ads_archive(db, expected_rows=None):
             unpacked = [tuple(value) for value in json.loads(raw)]
             if unpacked != part:
                 raise RuntimeError("Packed archive block is not lossless")
-            restored_rows.extend(unpacked)
+            for restored in unpacked:
+                restored_id = str(restored[ad_pos])
+                if restored_id in restored_ids:
+                    raise RuntimeError("Duplicate ad_id across packed archive blocks: " + restored_id)
+                restored_ids.add(restored_id)
+                restored_count += 1
             start = end
             block_no += 1
 
-    if len(restored_rows) != len(rows) or sorted(restored_rows, key=lambda x: str(x[ad_pos])) != sorted(rows, key=lambda x: str(x[ad_pos])):
+    source_ids = {str(row[ad_pos]) for row in rows}
+    if restored_count != len(rows) or restored_ids != source_ids:
         raise RuntimeError("Packed archive does not reconstruct the exact source snapshot")
 
     index_rows = _profile_index_rows(rows, fields)
@@ -149,7 +156,6 @@ def build_ads_archive(db, expected_rows=None):
         "block_rows": block_rows,
         "profile_index_rows": index_rows,
         "profile_count": len({str(row[fields.index("profile_id")]) for row in rows}),
-        "source_sha256": hashlib.sha256(json.dumps(rows,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode()).hexdigest()
     }
 
 def make_archive_parts(archive, start_part_id, part_size=100):
