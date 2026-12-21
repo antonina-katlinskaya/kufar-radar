@@ -47,6 +47,26 @@ def ref_inventory(db):
             db.execute("INSERT OR IGNORE INTO referenced_profiles SELECT p.profile_id FROM "+p.q(table)+" r JOIN "+p.q(TABLE)+" p ON "+owner+"="+field+" WHERE "+field+" IS NOT NULL")
             cols.append({"table":table,"column":c,"matched_as":kind})
     assert EXPECTED_REFS<=found,"Known reference tables missing"
+    account_to_profile = {
+        str(account): str(profile)
+        for profile, account in db.execute(
+            "SELECT profile_id,account_id FROM kufar_profiles WHERE account_id IS NOT NULL"
+        )
+    }
+    json_account_refs = 0
+    for (raw,) in db.execute("SELECT raw_json FROM kufar_ads_live WHERE raw_json IS NOT NULL"):
+        try:
+            value = json.loads(raw)
+        except (TypeError, ValueError):
+            raise RuntimeError("Cannot parse raw_json while checking profile references")
+        account = value.get("account_id") if isinstance(value, dict) else None
+        if account is not None and str(account) in account_to_profile:
+            db.execute(
+                "INSERT OR IGNORE INTO referenced_profiles(profile_id) VALUES(?)",
+                (account_to_profile[str(account)],)
+            )
+            json_account_refs += 1
+    cols.append({"table":"kufar_ads_live","column":"raw_json.account_id","matched_as":"account_id_json","references_found":json_account_refs})
     return cols
 
 def cold_predicate(old_only):
