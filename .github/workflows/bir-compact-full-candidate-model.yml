@@ -1,4 +1,4 @@
-name: Bir compact copy - full candidate size and write model
+name: Bir compact copy - full candidate size and per-table write model
 on:
   push:
     branches: [model/dec21-full-compact-candidate-20261221]
