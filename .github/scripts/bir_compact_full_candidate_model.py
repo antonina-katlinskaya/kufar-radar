@@ -69,6 +69,18 @@ def main():
 
         ads_manifest_rows=next(x["rows"] for x in manifest["tables"] if x["table"]==ADS)
         ads_archive=ap.build_ads_archive(source,expected_rows=ads_manifest_rows)
+        ads_parts,ads_prepared=ap.make_archive_parts(ads_archive,100000,part_size=250)
+        data_parts=[x for x in manifest["parts"] if x["stage"]=="data"]
+        autoincrement={row[0] for row in source.execute("SELECT name FROM sqlite_schema WHERE type='table' AND upper(sql) LIKE '%AUTOINCREMENT%'")}
+        def write_cost(part):
+            return int(part["estimated_row_and_index_writes"])+2+(int(part["rows"]) if part["table"] in autoincrement else 0)
+        baseline_write_model=sum(write_cost(part) for part in data_parts)
+        other_write_model=sum(write_cost(part) for part in data_parts if part["table"] not in (PROFILE,ADS))
+        profile_hot_write_model=sum(write_cost(part) for part in profile_parts)
+        ads_packed_write_model=sum(write_cost(part) for part in ads_parts)
+        direct_profile_archive_write_model=direct_count+3*len(direct_blocks)
+        bucket_profile_archive_write_model=sum(x["block_count"] for x in grouped)*3
+        compact_write_model=other_write_model+profile_hot_write_model+ads_packed_write_model+direct_profile_archive_write_model+bucket_profile_archive_write_model
 
         target=p.sqlite.connect(str(root/"compact-candidate.sqlite"))
         target.execute("PRAGMA page_size="+str(source.execute("PRAGMA page_size").fetchone()[0]))
@@ -155,6 +167,15 @@ def main():
           "ads_profile_index_rows":len(ads_archive["profile_index_rows"]),
           "ads_packed_payload_bytes":sum(len(x[3]) for x in ads_archive["block_rows"]),
           "ads_membership_bytes":sum(len(x[2]) for x in ads_archive["block_rows"]),
+          "baseline_conservative_write_model":baseline_write_model,
+          "compact_conservative_write_model":compact_write_model,
+          "other_tables_write_model":other_write_model,
+          "hot_profiles_write_model":profile_hot_write_model,
+          "direct_profile_archive_write_model":direct_profile_archive_write_model,
+          "bucket_profile_archive_write_model":bucket_profile_archive_write_model,
+          "packed_ads_write_model":ads_packed_write_model,
+          "write_reduction_factor":round(baseline_write_model/compact_write_model,2),
+          "estimated_days_at_70000_writes_per_day":round(compact_write_model/70000,2),
           "profile_bucket_payload_bytes":bucket_payload_bytes,
           "profile_bucket_membership_bytes":bucket_membership_bytes,
           "other_tables_preserved_exactly":True,
