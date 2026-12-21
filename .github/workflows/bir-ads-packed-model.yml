@@ -2,7 +2,7 @@ name: Bir compact copy - packed ads cost proof
 on:
   push:
     branches: [main]
-    paths: [".github/workflows/bir-ads-packed-model.yml"]
+    paths: [".github/workflows/bir-ads-packed-model.yml", ".github/scripts/bir_ads_packed_model.py"]
   workflow_dispatch:
 permissions:
   contents: read
