@@ -33,9 +33,13 @@ async function mergePackedAds(db, ids, previous, enabled, profileIndexes = new M
     if (profileIndexes.get(String(row.profile_id))?.inactiveIds.has(String(id))) row.present = 0;
     previous.set(id, row);
   }
+  const requested = new Set(ids.map(String));
   for (const index of profileIndexes.values()) {
     for (const id of index.activeIds) {
       if (!previous.has(id)) throw new Error('Packed profile index references missing archived ad: '+id);
+    }
+    for (const id of index.inactiveIds) {
+      if (requested.has(id) && !previous.has(id)) throw new Error('Packed profile index references missing inactive archived ad: '+id);
     }
   }
   return profileIndexes;
@@ -177,7 +181,7 @@ async function scanProfile(env,profile) {
   }
   await batches(db,writes);
   if(archiveEnabled){
-    const remove=[...new Set([...rehydratedIds,...archiveIndex.activeIds].filter(id=>rehydratedIds.includes(id)))];
+    const remove=[...new Set(rehydratedIds)];
     if(remove.length||confirmedArchivedMissing.length){
       await updateProfileArchiveIndex(db,profile,archiveIndex,{remove,markInactive:confirmedArchivedMissing},now);
     }
@@ -232,22 +236,26 @@ async function scanMarket(env) {
   for(let i=0;i<MARKET_PAGES&&deepCursor;i++){const p=await fetchMarket(deepCursor);seen+=p.ads.length;for(const ad of p.ads)if(ad.company_ad&&claimed(ad))ads.set(String(ad.ad_id),ad);deepCursor=p.next;deepPage++;}
   mw=ads.size;const accounts=await marketAccounts(db,ads);
   const ids=[...ads.keys()],prior=new Map();for(let i=0;i<ids.length;i+=100){const part=ids.slice(i,i+100);const q=await db.prepare(`SELECT rowid AS rowid,ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present FROM kufar_ads_live WHERE ad_id IN (${part.map(()=>'?').join(',')})`).bind(...part).all();for(const x of q.results)prior.set(x.ad_id,x);}
-  const marketArchiveIndexes=new Map();
+  const marketPlans=new Map([...ads.values()].map(ad=>[String(ad.ad_id),marketAccountPlan(ad.account_id,prior.get(String(ad.ad_id)),accounts)]));
+  const marketArchiveIndexes=env.BIR_ADS_ARCHIVE_ENABLED==='1'
+    ? await loadProfileArchiveIndexes(db,[...marketPlans.values()].map(plan=>plan.profile))
+    : new Map();
   await mergePackedAds(db,ids,prior,env.BIR_ADS_ARCHIVE_ENABLED,marketArchiveIndexes);
   const groups=[],proposals=[],rehydratedByProfile=new Map();
-  for(const ad of ads.values()){const old=prior.get(String(ad.ad_id)),plan=marketAccountPlan(ad.account_id,old,accounts),profile=plan.profile,r=parsed(ad,profile),writes=[];
+  for(const ad of ads.values()){const old=prior.get(String(ad.ad_id)),plan=marketPlans.get(String(ad.ad_id)),profile=plan.profile,r=parsed(ad,profile),writes=[];
     if(!old){writes.push(db.prepare('INSERT INTO kufar_ads_live(ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)').bind(r.id,profile,now,r.list_time,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),now,now));writes.push(event(db,r.id,now,scanId,'appeared'));proposals.push(r);added++;}
-    else {const diffs=['price_eur','price_byn','area','rooms','floor','address','title'].filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);
-      if(old._archived&&(diffs.length||plan.register)){
+    else {const diffs=['price_eur','price_byn','area','rooms','floor','address','title'].filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);const returned=!old.present;
+      if(old._archived&&(diffs.length||plan.register||returned)){
         if(diffs.length)writes.push(restorePackedAd(db,old,{observed_at:now,last_seen:now,price_eur:r.price_eur,price_byn:r.price_byn,area:r.area,rooms:r.rooms,floor:r.floor,address:r.address,title:r.title,url:r.url,raw_json:await packRaw(r.raw_json),present:1}));
-        else writes.push(restorePackedAd(db,old));
+        else writes.push(restorePackedAd(db,old,{observed_at:now,last_seen:now,present:1}));
         const archivedProfile=String(old.profile_id);
         const removed=rehydratedByProfile.get(archivedProfile)||[];
         removed.push(String(r.id));rehydratedByProfile.set(archivedProfile,removed);
-      } else if(diffs.length) {
+      } else if(diffs.length||returned) {
         writes.push(db.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));
       }
       if(diffs.length){for(const k of diffs)writes.push(event(db,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(diffs.some(k=>['area','rooms','floor','address'].includes(k)))proposals.push(r);changed++;}
+      if(returned)writes.push(event(db,r.id,now,scanId,'returned'));
     }
     if(plan.register){const p=ad.account_parameters||[];writes.push(linkedMarketProfile(db,plan,r.id,param(p,'name'),param(p,'contact_person'),now));}
     if(writes.length)groups.push({writes,profileStatement:plan.register});
