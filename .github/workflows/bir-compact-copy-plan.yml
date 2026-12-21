@@ -3,10 +3,10 @@ on:
   workflow_dispatch:
     inputs:
       backup_run:
-        description: "Successful encrypted backup run ID (default: verified Dec 18 snapshot)"
+        description: "Successful encrypted backup run ID (default: verified Dec 21 snapshot)"
         required: false
         type: string
-        default: "50226566119"
+        default: "50730808324"
   push:
     branches: [main]
     paths: [".github/workflows/bir-compact-copy-plan.yml", ".github/scripts/bir_compact_copy_plan.py"]
@@ -34,7 +34,7 @@ jobs:
           REQUESTED_RUN: ${{ inputs.backup_run }}
         run: |
           set -eu
-          BACKUP_RUN_ID="${REQUESTED_RUN:-50226566119}"
+          BACKUP_RUN_ID="${REQUESTED_RUN:-50730808324}"
           [[ "$BACKUP_RUN_ID" =~ ^[0-9]+$ ]]
           gh run view "$BACKUP_RUN_ID" -R "$GITHUB_REPOSITORY" --json workflowName,conclusion,headBranch --jq 'select(.workflowName == "bir-encrypted-backup" and .conclusion == "success" and .headBranch == "main") | .conclusion' | grep -x success
           gh run download "$BACKUP_RUN_ID" -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
