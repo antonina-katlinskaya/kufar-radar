@@ -205,34 +205,20 @@ export function marketAccountPlan(account,old,known) {
  const valid=(typeof account==='string'&&account.trim()!=='')||(typeof account==='number'&&Number.isFinite(account));
  const accountId=valid?String(account):null;
  const profile=marketDiscoveryProfile(accountId??'');
- // Market account IDs belong on ad rows, not in the curated profile census.
- // Persisting one profile row per discovered account caused the runaway growth.
+ // Keep the account identity on each ad row. Market discovery is not profile
+ // census and must not insert one kufar_profiles row per observed account.
  return {accountId,profile,register:false};
 }
-async function marketAccounts(db,ads) {
- const ids=[...new Set([...ads.values()].map(ad=>marketAccountPlan(ad.account_id,null,new Set()).profile))];
- const known=new Set();
- for(let i=0;i<ids.length;i+=100) {
-  const page=ids.slice(i,i+100);
-  const rows=(await db.prepare(`SELECT profile_id FROM kufar_profiles WHERE profile_id IN (${page.map(()=>'?').join(',')})`).bind(...page).all()).results;
-  for(const row of rows)known.add(String(row.profile_id));
- }
- return known;
-}
-// Atomic batches keep each ad and its new profile together. The INSERT itself
-// also checks the persisted owner, so an existing card cannot create an orphan.
-// An account_id already owned by another profile is retained in raw_json only.
-export function linkedMarketProfile(db,plan,adId,company,contact,now) {
- return db.prepare(`INSERT OR IGNORE INTO kufar_profiles(profile_id,account_id,company,contact_names,source,enabled,first_seen,last_seen)
- SELECT ?,CASE WHEN ? IS NULL OR EXISTS(SELECT 1 FROM kufar_profiles WHERE account_id=? AND profile_id<>?) THEN NULL ELSE ? END,?,?,'market_discovery',1,?,?
- WHERE EXISTS(SELECT 1 FROM kufar_ads_live WHERE ad_id=? AND profile_id=?)`)
- .bind(plan.profile,plan.accountId,plan.accountId,plan.profile,plan.accountId,company,contact,now,now,adId,plan.profile);
-}
 export async function marketBatches(db,groups) {
- let batch=[],positions=[],discovered=0;
- const flush=async()=>{if(!batch.length)return;const results=await db.batch(batch);for(const i of positions)discovered+=Number(results[i]?.meta?.changes||0);batch=[];positions=[];};
- for(const g of groups){if(g.writes.length>35)throw Error('Market group too large');if(batch.length+g.writes.length>35)await flush();if(g.profileStatement)positions.push(batch.length+g.writes.length-1);batch.push(...g.writes);}
- await flush();return discovered;
+ let batch=[];
+ const flush=async()=>{if(!batch.length)return;await db.batch(batch);batch=[];};
+ for(const g of groups){
+  if(g.writes.length>35)throw Error('Market group too large');
+  if(batch.length+g.writes.length>35)await flush();
+  batch.push(...g.writes);
+ }
+ await flush();
+ return 0;
 }
 async function scanMarket(env) {
  const db=env.BIR_DB,now=new Date().toISOString(),scanId=crypto.randomUUID();let cursor=null,total=null,seen=0,mw=0,added=0,changed=0;
@@ -265,8 +251,7 @@ async function scanMarket(env) {
       if(diffs.length){for(const k of diffs)writes.push(event(db,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(diffs.some(k=>['area','rooms','floor','address'].includes(k)))proposals.push(r);changed++;}
       if(returned)writes.push(event(db,r.id,now,scanId,'returned'));
     }
-    if(plan.register){const p=ad.account_parameters||[];writes.push(linkedMarketProfile(db,plan,r.id,param(p,'name'),param(p,'contact_person'),now));}
-    if(writes.length)groups.push({writes,profileStatement:plan.register});
+    if(writes.length)groups.push({writes});
   }
   const discoveredProfiles=await marketBatches(db,groups);for(const r of proposals)await propose(db,r,now);
   if(env.BIR_ADS_ARCHIVE_ENABLED==='1'){
