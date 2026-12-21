@@ -1,4 +1,4 @@
-name: Bir compact copy - full candidate size model (tuple count fix)
+name: Bir compact copy - full candidate size model (latest Dec 21 snapshot)
 on:
   push:
     branches: [work/packed-ads-profile-index-20261221]
@@ -25,12 +25,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download 50226566119 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
-          gh run download 50353365547 -R "$GITHUB_REPOSITORY" -n bir-compact-copy-plan -D plan
+          gh run download 50730808324 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+          gh run download 50851298764 -R "$GITHUB_REPOSITORY" -n bir-compact-copy-plan -D plan
       - name: Build full compact candidate locally and verify every table
         env:
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          BIR_BACKUP_RUN: '50730808324'
+          BIR_SNAPSHOT_DATE: '2026-12-21'
+          BIR_SOURCE_HASH: 'd364e7ee1fd29be5039332275cef0df0d451ebd29ee78811b4c7632512fb4c63'
         run: python .github/scripts/bir_compact_full_candidate_model.py
       - name: Retain aggregate report only
         uses: actions/upload-artifact@v4
