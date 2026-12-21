@@ -119,8 +119,8 @@ def main():
         assert copied[ADS]==0
         assert direct_count+bucket_profiles==archived_count
         assert bucket_rows==BUCKETS
-        assert sum(x["row_count"] for x in ads_archive["block_rows"])==source_counts[ADS]
-        assert sum(x["archived_count"] for x in ads_archive["profile_index_rows"])==source_counts[ADS]
+        assert sum(x[5] for x in ads_archive["block_rows"])==source_counts[ADS]
+        assert sum(x[4] for x in ads_archive["profile_index_rows"])==source_counts[ADS]
         assert target.execute("SELECT COUNT(*) FROM kufar_ads_live").fetchone()[0]==0
         assert target.execute("SELECT COUNT(*) FROM kufar_ads_cold_blocks").fetchone()[0]==len(ads_archive["block_rows"])
         assert target.execute("SELECT COUNT(*) FROM kufar_ads_profile_index").fetchone()[0]==len(ads_archive["profile_index_rows"])
