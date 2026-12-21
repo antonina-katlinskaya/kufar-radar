@@ -1,10 +1,6 @@
 name: Bir profile archive - append remaining unreferenced buckets
 on:
-  schedule:
-    - cron: "25 0 * * *"
-  push:
-    branches: [main]
-    paths: [".github/scripts/bir_profile_bucket_extend_batch.py", ".github/workflows/bir-profile-bucket-extend-batch.yml"]
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
