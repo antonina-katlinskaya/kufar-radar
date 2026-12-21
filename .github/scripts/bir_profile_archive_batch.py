@@ -26,8 +26,8 @@ def read_marks():
     assert [r["verified"] for r in rows]==sorted([r["verified"] for r in rows],reverse=True)
     return rows
 
-def source_blocks(db,fields,cutoff,limit):
-    pred=m.cold_predicate(True)+" AND account_id IS NOT NULL AND profile_id=('account:'||account_id) AND p.rowid>?"
+def source_blocks(db,fields,cutoff,limit,old_only=True):
+    pred=m.cold_predicate(old_only)+" AND account_id IS NOT NULL AND profile_id=('account:'||account_id) AND p.rowid>?"
     cur=db.execute("SELECT "+",".join("p."+p.q(x) for x in fields)+" FROM kufar_profiles p WHERE "+pred+" ORDER BY p.rowid",(cutoff,))
     for bid in range(1,limit+1):
         rows=list(itertools.islice(cur,BLOCK_ROWS))
