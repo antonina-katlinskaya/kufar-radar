@@ -1,8 +1,8 @@
-name: Bir compact copy - full candidate size model (latest Dec 21 snapshot)
+name: Bir compact copy - full candidate size and write model (latest Dec 21 snapshot)
 on:
   push:
     branches: [work/packed-ads-profile-index-20261221]
-    paths: [".github/workflows/bir-compact-full-candidate-model.yml"]
+    paths: [".github/workflows/bir-compact-full-candidate-model.yml", ".github/scripts/bir_compact_full_candidate_model.py"]
 permissions:
   contents: read
   actions: read
