@@ -36,7 +36,7 @@ async function mergePackedAds(db, ids, previous, enabled, profileIndexes = new M
   const requested = new Set(ids.map(String));
   for (const index of profileIndexes.values()) {
     for (const id of index.activeIds) {
-      if (!previous.has(id)) throw new Error('Packed profile index references missing archived ad: '+id);
+      if (requested.has(id) && !previous.has(id)) throw new Error('Packed profile index references missing archived ad: '+id);
     }
     for (const id of index.inactiveIds) {
       if (requested.has(id) && !previous.has(id)) throw new Error('Packed profile index references missing inactive archived ad: '+id);
