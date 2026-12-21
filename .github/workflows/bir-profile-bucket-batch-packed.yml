@@ -1,0 +1,57 @@
+name: Bir compact copy - packed candidate profile bucket archive batches
+on:
+  push:
+    branches: [model/dec21-full-compact-candidate-20261221]
+    paths: [".github/workflows/bir-profile-bucket-batch-packed.yml"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bir-packed-candidate-profile-bucket-batches
+  cancel-in-progress: false
+jobs:
+  buckets:
+    if: github.repository == 'antonina-katlinskaya/kufar-radar' && github.event.head_commit.message == 'Run packed profile bucket batches after direct archive'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install local restore dependencies
+        run: python -m pip install pysqlite3==0.6.0 cryptography
+      - name: Download exact verified snapshot and plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh run download 50730808324 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+          gh run download 50851298764 -R "$GITHUB_REPOSITORY" -n bir-compact-copy-plan -D plan
+      - name: Add up to eight 512-bucket batches, stopping on quota guard
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          CF_D1_TARGET_DATABASE_ID: 3952ede0-31cb-4e25-a78e-3664e39f2a95
+          CF_D1_TARGET_DATABASE_NAME: bir-packed-cost-pilot-20261221
+          BUCKET_BATCH_COUNT: "512"
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -eu
+          for i in 1 2 3 4 5 6 7 8; do
+            python .github/scripts/bir_profile_bucket_batch.py
+            status="$(python -c 'import json; print(json.load(open("profile-bucket-batch-report.json"))["status"])')"
+            if [ "$status" != "verified_grouped_batch" ]; then
+              echo "Stopping bucket loop with status=$status"
+              break
+            fi
+          done
+      - name: Retain aggregate report only
+        if: always() && hashFiles('profile-bucket-batch-report.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: bir-packed-candidate-profile-bucket-batch-report
+          path: profile-bucket-batch-report.json
+          retention-days: 14
+          if-no-files-found: error
