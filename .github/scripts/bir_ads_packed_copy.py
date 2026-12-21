@@ -19,6 +19,7 @@ PROFILE_INDEX = "kufar_ads_profile_index"
 INDEX_VERSION = 1
 INDEX_MAX_IDS = 3000
 INDEX_MAX_COMPRESSED_BYTES = 30000
+EXPECTED_FIELDS = ("rowid","ad_id","profile_id","observed_at","list_time","price_eur","price_byn","area","rooms","floor","address","title","url","raw_json","first_seen","last_seen","present")
 BLOCK_FIELDS = ("bucket_id","block_no","membership","payload","sha256","row_count")
 INDEX_FIELDS = ("profile_id","block_no","payload","sha256","archived_count","active_count","inactive_count","updated_at")
 BLOCK_KEYS = ("bucket_id","block_no")
