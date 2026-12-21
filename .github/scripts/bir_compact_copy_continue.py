@@ -186,7 +186,7 @@ def next_candidates(parts,ledger,costs=None):
     pending=[r[0] for r in ledger if r[3].startswith(PENDING)]
     byid={x["part"]:x for x in parts}
     if pending:return [(byid[min(pending)],True)]
-    order=[ADS,PROFILE,"bir_objects","bir_excluded","bir_lossless_position","kufar_bridge_seen_state","kufar_bridge_state","kufar_employee_profile_map","kufar_price_alert_queue","kufar_price_alert_state","kufar_profile_cycle_seen","kufar_reference_snapshot","service_state","bir_events","bir_scans","kufar_match_proposals","kufar_import_scans","kufar_bridge_events"]
+    order=[ap.BLOCKS,ap.PROFILE_INDEX,PROFILE,"bir_objects","bir_excluded","bir_lossless_position","kufar_bridge_seen_state","kufar_bridge_state","kufar_employee_profile_map","kufar_price_alert_queue","kufar_price_alert_state","kufar_profile_cycle_seen","kufar_reference_snapshot","service_state","bir_events","bir_scans","kufar_match_proposals","kufar_import_scans","kufar_bridge_events"]
     assert set(order)=={x["table"] for x in parts}
     result=[]
     for table in order:
