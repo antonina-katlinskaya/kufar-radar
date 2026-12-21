@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   continue:
-    if: github.repository == 'antonina-katlinskaya/kufar-radar'
+    if: github.ref == 'refs/heads/work/packed-ads-profile-index-20261221' && github.repository == 'antonina-katlinskaya/kufar-radar'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -35,15 +35,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh run download 50226566119 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
-          gh run download 50353365547 -R "$GITHUB_REPOSITORY" -n bir-compact-copy-plan -D plan
+          gh run download 50730808324 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+          gh run download 50851298764 -R "$GITHUB_REPOSITORY" -n bir-compact-copy-plan -D plan
       - name: Continue lossless packed copy with quota guard
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
           CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
-          CF_D1_TARGET_DATABASE_ID: ${{ vars.CF_D1_PACKED_CANDIDATE_ID }}
-          CF_D1_TARGET_DATABASE_NAME: ${{ vars.CF_D1_PACKED_CANDIDATE_NAME }}
+          CF_D1_TARGET_DATABASE_ID: 3952ede0-31cb-4e25-a78e-3664e39f2a95
+          CF_D1_TARGET_DATABASE_NAME: bir-packed-cost-pilot-20261221
+          BIR_BACKUP_RUN: '50730808324'
+          BIR_SNAPSHOT_DATE: '2026-12-21'
+          BIR_SOURCE_HASH: 'd364e7ee1fd29be5039332275cef0df0d451ebd29ee78811b4c7632512fb4c63'
           COMPACT_VALIDATE_ONLY: ${{ inputs.validate_only && '1' || '0' }}
           COMPACT_MAX_PARTS: ${{ inputs.max_parts || '6' }}
         run: python .github/scripts/bir_compact_copy_continue.py
