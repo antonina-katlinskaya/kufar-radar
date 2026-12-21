@@ -21,7 +21,7 @@ def main():
     b.TARGET=DB_ID
     b.TARGET_NAME=DB_NAME
     b.BASE=b.ROOT+"/accounts/"+b.ACCOUNT+"/d1/database/"+DB_ID
-    b.WRITE_BUDGET=2500
+    b.WRITE_BUDGET=3000
     b.READ_BUDGET=50000
     target=b.api()
     assert target["uuid"]==DB_ID and target["name"]==DB_NAME
@@ -94,11 +94,18 @@ def main():
             packed_lines.append(line)
             expected_indexes[(profile_id,block_no)]=(block_active,block_inactive,payload,digest)
 
-    if not b.quota():
-        report={"status":"quota_stop_after_baseline","production_writes":0,"baseline_meta":{k:baseline_meta.get(k) for k in ("rows_read","rows_written","size_after")}}
+    packed_expected_writes=block_count+len(expected_indexes)
+    baseline_reads=int(baseline_meta.get("rows_read",0) or 0)
+    baseline_writes=int(baseline_meta.get("rows_written",0) or 0)
+    b.WRITE_BUDGET=max(0,3000-baseline_writes)
+    # Reserve the remaining read budget for packed import readback and exact lookup checks.
+    b.READ_BUDGET=max(0,50000-baseline_reads-SAMPLE_ROWS-2000)
+    if packed_expected_writes>b.WRITE_BUDGET or not b.quota():
+        report={"status":"quota_stop_after_baseline","production_writes":0,"baseline_meta":{k:baseline_meta.get(k) for k in ("rows_read","rows_written","size_after")},"packed_expected_writes":packed_expected_writes,"remaining_write_budget":b.WRITE_BUDGET}
         print("ADS_PROFILE_INDEX_D1_PILOT_REPORT",json.dumps(report),flush=True)
         return
     packed_meta=b.import_native(b.sql_bytes(packed_lines))
+    assert int(packed_meta.get("rows_written",0) or 0)<=packed_expected_writes
 
     remote=b.query("SELECT bucket_id,block_no,hex(membership) AS member,hex(payload) AS packed,sha256,row_count FROM kufar_ads_cold_blocks ORDER BY bucket_id,block_no")["results"]
     rebuilt=[]
