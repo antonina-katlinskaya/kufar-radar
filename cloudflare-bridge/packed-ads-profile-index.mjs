@@ -57,11 +57,20 @@ export async function encodeProfileArchiveIndexBlocks(activeValues, inactiveValu
     ...inactive.map(id => ({active: false, id}))
   ];
   const blocks = [];
-  for (let start = 0; start < entries.length; start += MAX_IDS_PER_BLOCK) {
-    const part = entries.slice(start, start + MAX_IDS_PER_BLOCK);
+  async function appendBounded(part) {
     const a = part.filter(x => x.active).map(x => x.id);
     const i = part.filter(x => !x.active).map(x => x.id);
-    blocks.push(await encodeBlock(a, i));
+    try {
+      blocks.push(await encodeBlock(a, i));
+    } catch (error) {
+      if (!String(error?.message || error).includes("exceeds safe size") || part.length < 2) throw error;
+      const middle = Math.floor(part.length / 2);
+      await appendBounded(part.slice(0, middle));
+      await appendBounded(part.slice(middle));
+    }
+  }
+  for (let start = 0; start < entries.length; start += MAX_IDS_PER_BLOCK) {
+    await appendBounded(entries.slice(start, start + MAX_IDS_PER_BLOCK));
   }
   return blocks;
 }
