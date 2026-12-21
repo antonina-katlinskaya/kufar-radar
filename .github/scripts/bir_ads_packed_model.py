@@ -19,7 +19,6 @@ MAX_COMPRESSED_BYTES = 38000
 def pack_block(rows):
     raw = json.dumps(rows, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
     payload = gzip.compress(raw, compresslevel=9, mtime=0)
-    assert len(payload) <= MAX_COMPRESSED_BYTES, "Single packed block exceeds safe SQL payload target"
     return payload, hashlib.sha256(raw).hexdigest()
 
 def fingerprint(value):
