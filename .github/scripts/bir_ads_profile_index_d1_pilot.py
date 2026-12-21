@@ -13,7 +13,8 @@ TABLE="kufar_ads_live"
 SAMPLE_ROWS=500
 BUCKET_BITS=10
 KEY_BYTES=8
-INDEX_MAX_COMPRESSED=38000
+INDEX_MAX_COMPRESSED=30000
+INDEX_MAX_IDS=3000
 
 def main():
     assert os.environ["GITHUB_REPOSITORY"]=="antonina-katlinskaya/kufar-radar"
@@ -57,7 +58,7 @@ def main():
         profiles[profile_id]["active" if int(row[present_pos])==1 else "inactive"].append(ad_id)
 
     packed_lines=["CREATE TABLE kufar_ads_cold_blocks(bucket_id INTEGER NOT NULL,block_no INTEGER NOT NULL,membership BLOB NOT NULL,payload BLOB NOT NULL,sha256 TEXT NOT NULL,row_count INTEGER NOT NULL,PRIMARY KEY(bucket_id,block_no)) WITHOUT ROWID",
-      "CREATE TABLE kufar_ads_profile_index(profile_id TEXT PRIMARY KEY NOT NULL,payload BLOB NOT NULL,sha256 TEXT NOT NULL,archived_count INTEGER NOT NULL,active_count INTEGER NOT NULL,inactive_count INTEGER NOT NULL,updated_at TEXT NOT NULL) WITHOUT ROWID"]
+      "CREATE TABLE kufar_ads_profile_index(profile_id TEXT NOT NULL,block_no INTEGER NOT NULL,payload BLOB NOT NULL,sha256 TEXT NOT NULL,archived_count INTEGER NOT NULL,active_count INTEGER NOT NULL,inactive_count INTEGER NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(profile_id,block_no)) WITHOUT ROWID"]
     expected_blocks={}
     block_count=0
     for bucket,rows in sorted(buckets.items()):
@@ -78,15 +79,20 @@ def main():
     for profile_id,state in sorted(profiles.items()):
         active=sorted(state["active"]);inactive=sorted(state["inactive"])
         assert not set(active).intersection(inactive)
-        raw=json.dumps({"v":1,"active":active,"inactive":inactive},ensure_ascii=False,separators=(",",":"),allow_nan=False).encode()
-        payload=gzip.compress(raw,compresslevel=9,mtime=0)
-        assert len(payload)<=INDEX_MAX_COMPRESSED
-        digest=hashlib.sha256(raw).hexdigest()
-        values=(profile_id,payload,digest,len(active)+len(inactive),len(active),len(inactive),"2026-12-21T00:00:00Z")
-        line="INSERT INTO kufar_ads_profile_index VALUES("+",".join(map(p.literal,values))+")"
-        assert len((line+";").encode())<=p.MAX_SQL_BYTES
-        packed_lines.append(line)
-        expected_indexes[profile_id]=(active,inactive,payload,digest)
+        entries=[(True,value) for value in active]+[(False,value) for value in inactive]
+        for block_no,start in enumerate(range(0,len(entries),INDEX_MAX_IDS)):
+            part=entries[start:start+INDEX_MAX_IDS]
+            block_active=[value for is_active,value in part if is_active]
+            block_inactive=[value for is_active,value in part if not is_active]
+            raw=json.dumps({"v":1,"active":block_active,"inactive":block_inactive},ensure_ascii=False,separators=(",",":"),allow_nan=False).encode()
+            payload=gzip.compress(raw,compresslevel=9,mtime=0)
+            assert len(payload)<=INDEX_MAX_COMPRESSED
+            digest=hashlib.sha256(raw).hexdigest()
+            values=(profile_id,block_no,payload,digest,len(part),len(block_active),len(block_inactive),"2026-12-21T00:00:00Z")
+            line="INSERT INTO kufar_ads_profile_index VALUES("+",".join(map(p.literal,values))+")"
+            assert len((line+";").encode())<=p.MAX_SQL_BYTES
+            packed_lines.append(line)
+            expected_indexes[(profile_id,block_no)]=(block_active,block_inactive,payload,digest)
 
     if not b.quota():
         report={"status":"quota_stop_after_baseline","production_writes":0,"baseline_meta":{k:baseline_meta.get(k) for k in ("rows_read","rows_written","size_after")}}
@@ -108,10 +114,11 @@ def main():
         rebuilt.extend(restored)
     assert sorted(rebuilt,key=lambda x:x[0])==sample
 
-    index_rows=b.query("SELECT profile_id,hex(payload) AS packed,sha256,archived_count,active_count,inactive_count FROM kufar_ads_profile_index ORDER BY profile_id")["results"]
+    index_rows=b.query("SELECT profile_id,block_no,hex(payload) AS packed,sha256,archived_count,active_count,inactive_count FROM kufar_ads_profile_index ORDER BY profile_id,block_no")["results"]
     assert len(index_rows)==len(expected_indexes)
     for item in index_rows:
-        active,inactive,payload,digest=expected_indexes[item["profile_id"]]
+        key=(item["profile_id"],item["block_no"])
+        active,inactive,payload,digest=expected_indexes[key]
         raw=gzip.decompress(bytes.fromhex(item["packed"]))
         assert hashlib.sha256(raw).hexdigest()==item["sha256"]==digest
         state=json.loads(raw)
@@ -136,9 +143,10 @@ def main():
       "status":"native_d1_packed_archive_and_profile_index_verified",
       "database":DB_NAME,
       "sample_source_rows":SAMPLE_ROWS,
+      "profile_count":len(profiles),
       "profile_index_rows":len(expected_indexes),
-      "profile_index_active_ids":sum(len(x[0]) for x in expected_indexes.values()),
-      "profile_index_inactive_ids":sum(len(x[1]) for x in expected_indexes.values()),
+      "profile_index_active_ids":sum(len(x["active"]) for x in profiles.values()),
+      "profile_index_inactive_ids":sum(len(x["inactive"]) for x in profiles.values()),
       "archive_blocks":block_count,
       "indexed_native_import":{k:baseline_meta.get(k) for k in ("rows_read","rows_written","size_after","changes")},
       "packed_archive_and_profile_index_import":{k:packed_meta.get(k) for k in ("rows_read","rows_written","size_after","changes")},
