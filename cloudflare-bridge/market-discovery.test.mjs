@@ -8,6 +8,7 @@ test('market discovery preserves account identity without writing a census profi
   assert.equal(plan.accountId,account);
   assert.equal(plan.profile,marketDiscoveryProfile(account));
   assert.equal(plan.profile,'account:'+account);
+  assert.equal(plan.register,false);
 });
 
 test('existing market account identity remains stable without profile table lookup',()=>{
@@ -15,6 +16,7 @@ test('existing market account identity remains stable without profile table look
   const plan=marketAccountPlan(account,{profile_id:'account:'+account},new Set());
   assert.equal(plan.profile,'account:'+account);
   assert.equal(plan.accountId,account);
+  assert.equal(plan.register,false);
 });
 
 test('market batches retain ad/event writes and do not depend on profile insert statements',async()=>{
