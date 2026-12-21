@@ -5,7 +5,8 @@ const {
   BIR_D1_DATABASE_ID,
   CF_D1_API_TOKEN,
   KUFAR_PRIORITY_PROFILES = '',
-  KUFAR_GROUP = ''
+  KUFAR_GROUP = '',
+  BIR_ADS_ARCHIVE_ENABLED = '0'
 } = process.env;
 
 if (!CF_ACCOUNT_ID || !BIR_D1_DATABASE_ID || !CF_D1_API_TOKEN) {
@@ -95,7 +96,7 @@ const group = KUFAR_GROUP === '0' || KUFAR_GROUP === '1'
   : null;
 
 try {
-  const result = await scan({BIR_DB: db}, group, priorityProfiles);
+  const result = await scan({BIR_DB: db, BIR_ADS_ARCHIVE_ENABLED}, group, priorityProfiles);
   console.log(JSON.stringify(result));
 } finally {
   console.log(JSON.stringify({kufarBridgeD1Usage:usage}));
