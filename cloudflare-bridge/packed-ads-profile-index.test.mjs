@@ -4,6 +4,7 @@ import {
   encodeProfileArchiveIndex,
   encodeProfileArchiveIndexBlocks,
   decodeProfileArchiveIndex,
+  loadProfileArchiveIndex,
   updateProfileArchiveIndex,
   saveProfileArchiveIndex
 } from "./packed-ads-profile-index.mjs";
@@ -80,4 +81,24 @@ test("large profile index splits into bounded blocks and preserves all IDs", asy
     restored.push(...value.activeIds);
   }
   assert.deepEqual(restored.sort(),active.sort());
+});
+
+test("loader joins multiple profile index blocks and rejects gaps", async () => {
+  const active = Array.from({length:6500},(_,i)=>"active-"+String(i).padStart(5,"0"));
+  const inactive = Array.from({length:800},(_,i)=>"inactive-"+String(i).padStart(5,"0"));
+  const blocks = await encodeProfileArchiveIndexBlocks(active,inactive);
+  const rows = blocks.map((block,block_no)=>({
+    profile_id:"profile-x",block_no,payload_hex:block.payloadHex,sha256:block.sha256,
+    archived_count:block.archivedCount,active_count:block.activeCount,inactive_count:block.inactiveCount
+  }));
+  const db = {prepare(sql) { return {bind(...args) { return {async all() {
+    return {results:rows.filter(row=>args.includes(row.profile_id))};
+  }}; }}; }};
+  const loaded = await loadProfileArchiveIndex(db,"profile-x");
+  assert.deepEqual([...loaded.activeIds].sort(),active.sort());
+  assert.deepEqual([...loaded.inactiveIds].sort(),inactive.sort());
+  const brokenRows=rows.map(row=>({...row}));
+  if(brokenRows.length>1)brokenRows[1].block_no=9;
+  const brokenDb={prepare(sql){return {bind(...args){return {async all(){return {results:brokenRows.filter(row=>args.includes(row.profile_id))};}};}};}};
+  if(brokenRows.length>1)await assert.rejects(()=>loadProfileArchiveIndex(brokenDb,"profile-x"),/block sequence gap/);
 });
