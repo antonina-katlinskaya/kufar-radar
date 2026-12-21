@@ -1,4 +1,4 @@
-name: Bir compact copy - offline packed ad profile index model (bounded blocks)
+name: Bir compact copy - offline packed ad profile index model (bounded blocks, manifest-sized)
 on:
   push:
     branches: [model/dec21-full-compact-candidate-20261221]
