@@ -19,11 +19,19 @@ from pathlib import Path
 import bir_compact_copy_plan as plan
 
 ACCOUNT = "25c0a116485e5071b744b0c84ec068a5"
-TARGET = "7a01f5dc-f5f3-4ce7-a341-86f2381f702a"
-TARGET_NAME = "bir-compact-copy-20261218"
+TARGET = os.environ.get("CF_D1_TARGET_DATABASE_ID", "7a01f5dc-f5f3-4ce7-a341-86f2381f702a")
+TARGET_NAME = os.environ.get("CF_D1_TARGET_DATABASE_NAME", "bir-compact-copy-20261218")
 SOURCE_HASH = "06bb74ccb83cdb7b7ced0264880f24873a0bde952ca94f66d7a0051d44b728a6"
 BACKUP_RUN = "50226566119"
-TARGET_TABLES = ("kufar_profiles", "kufar_ads_live")
+TARGET_TABLES = ("kufar_profiles",)
+ADS_ARCHIVE_DDL = (
+    "CREATE TABLE kufar_ads_cold_blocks(bucket_id INTEGER NOT NULL,block_no INTEGER NOT NULL,membership BLOB NOT NULL,payload BLOB NOT NULL,sha256 TEXT NOT NULL,row_count INTEGER NOT NULL,PRIMARY KEY(bucket_id,block_no)) WITHOUT ROWID",
+    "CREATE TABLE kufar_ads_profile_index(profile_id TEXT NOT NULL,block_no INTEGER NOT NULL,payload BLOB NOT NULL,sha256 TEXT NOT NULL,archived_count INTEGER NOT NULL,active_count INTEGER NOT NULL,inactive_count INTEGER NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(profile_id,block_no)) WITHOUT ROWID"
+)
+ADS_ARCHIVE_OBJECTS = {
+    ("table", "kufar_ads_cold_blocks", "kufar_ads_cold_blocks"),
+    ("table", "kufar_ads_profile_index", "kufar_ads_profile_index")
+}
 N = 200
 WRITE_BUDGET = 3500
 READ_BUDGET = 10000
@@ -208,6 +216,7 @@ def verify(expected, progress, objects):
     assert actual==objects, "Candidate schema/index inventory differs"
     result={}
     meter={"reads":0,"writes":0}
+    assert query("SELECT COUNT(*) AS n FROM kufar_ads_live")["results"]==[{"n":0}], "Packed candidate must keep row-based ads table empty"
     for table,(keys,fields,rows) in expected.items():
         aliases=[f"c{i}" for i in range(len(fields))]
         sql="SELECT "+",".join(plan.q(col)+" AS "+plan.q(alias) for col,alias in zip(fields,aliases))+" FROM "+plan.q(table)+" ORDER BY "+",".join(map(plan.q,keys))
