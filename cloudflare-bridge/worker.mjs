@@ -167,9 +167,10 @@ async function scanProfile(env,profile) {
   }
   let nextPending=[...pendingMissing],confirmedArchivedMissing=[];
   if(!cursor){
-    const liveRows=(await db.prepare('SELECT ad_id FROM kufar_ads_live WHERE profile_id=? AND present=1').bind(profile).all()).results;
+    const liveRows=(await db.prepare('SELECT ad_id,present FROM kufar_ads_live WHERE profile_id=?').bind(profile).all()).results;
     const liveIds=new Set(liveRows.map(x=>String(x.ad_id)));
-    const knownActive=new Set([...archiveIndex.activeIds,...liveIds]);
+    const liveActiveIds=new Set(liveRows.filter(x=>Number(x.present)===1).map(x=>String(x.ad_id)));
+    const knownActive=new Set([...archiveIndex.activeIds,...liveActiveIds]);
     const missing=[...knownActive].filter(id=>!seenIds.has(id));
     nextPending=missing;
     for(const id of missing){
@@ -181,7 +182,8 @@ async function scanProfile(env,profile) {
   }
   await batches(db,writes);
   if(archiveEnabled){
-    const remove=[...new Set(rehydratedIds)];
+    const liveOverlap=[...new Set([...archiveIndex.activeIds,...archiveIndex.inactiveIds].filter(id=>liveIds.has(id)))];
+    const remove=[...new Set([...rehydratedIds,...liveOverlap])];
     if(remove.length||confirmedArchivedMissing.length){
       await updateProfileArchiveIndex(db,profile,archiveIndex,{remove,markInactive:confirmedArchivedMissing},now);
     }
