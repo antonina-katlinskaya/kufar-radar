@@ -1,4 +1,6 @@
 const VERSION = 1;
+const MAX_IDS_PER_BLOCK = 3000;
+const MAX_COMPRESSED_BYTES = 30000;
 
 function hex(bytes) {
   return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
@@ -21,16 +23,13 @@ function normalizeIds(values) {
   return ids.sort();
 }
 
-export async function encodeProfileArchiveIndex(activeValues, inactiveValues) {
-  const active = normalizeIds(activeValues);
-  const inactive = normalizeIds(inactiveValues);
-  const activeSet = new Set(active);
-  if (inactive.some(id => activeSet.has(id))) throw new Error("Profile index active/inactive overlap");
+async function encodeBlock(active, inactive) {
   const raw = new TextEncoder().encode(JSON.stringify({v: VERSION, active, inactive}));
   const digest = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", raw)));
   const zipped = new Uint8Array(await new Response(
     new Blob([raw]).stream().pipeThrough(new CompressionStream("gzip"))
   ).arrayBuffer());
+  if (zipped.length > MAX_COMPRESSED_BYTES) throw new Error("Packed profile index block exceeds safe size");
   return {
     payloadHex: hex(zipped),
     sha256: digest,
@@ -38,6 +37,33 @@ export async function encodeProfileArchiveIndex(activeValues, inactiveValues) {
     activeCount: active.length,
     inactiveCount: inactive.length
   };
+}
+
+export async function encodeProfileArchiveIndex(activeValues, inactiveValues) {
+  const active = normalizeIds(activeValues);
+  const inactive = normalizeIds(inactiveValues);
+  const activeSet = new Set(active);
+  if (inactive.some(id => activeSet.has(id))) throw new Error("Profile index active/inactive overlap");
+  return encodeBlock(active, inactive);
+}
+
+export async function encodeProfileArchiveIndexBlocks(activeValues, inactiveValues) {
+  const active = normalizeIds(activeValues);
+  const inactive = normalizeIds(inactiveValues);
+  const activeSet = new Set(active);
+  if (inactive.some(id => activeSet.has(id))) throw new Error("Profile index active/inactive overlap");
+  const entries = [
+    ...active.map(id => ({active: true, id})),
+    ...inactive.map(id => ({active: false, id}))
+  ];
+  const blocks = [];
+  for (let start = 0; start < entries.length; start += MAX_IDS_PER_BLOCK) {
+    const part = entries.slice(start, start + MAX_IDS_PER_BLOCK);
+    const a = part.filter(x => x.active).map(x => x.id);
+    const i = part.filter(x => !x.active).map(x => x.id);
+    blocks.push(await encodeBlock(a, i));
+  }
+  return blocks;
 }
 
 export async function decodeProfileArchiveIndex(row) {
@@ -67,47 +93,69 @@ export async function decodeProfileArchiveIndex(row) {
 
 export async function loadProfileArchiveIndexes(db, profileIds) {
   const ids = [...new Set([...profileIds].map(String))];
-  const found = new Map();
+  const grouped = new Map();
   for (let i = 0; i < ids.length; i += 80) {
     const part = ids.slice(i, i + 80);
     const rows = (await db.prepare(
-      "SELECT profile_id,hex(payload) AS payload_hex,sha256,archived_count,active_count,inactive_count " +
-      "FROM kufar_ads_profile_index WHERE profile_id IN (" + part.map(() => "?").join(",") + ")"
+      "SELECT profile_id,block_no,hex(payload) AS payload_hex,sha256,archived_count,active_count,inactive_count " +
+      "FROM kufar_ads_profile_index WHERE profile_id IN (" + part.map(() => "?").join(",") + ") ORDER BY profile_id,block_no"
     ).bind(...part).all()).results || [];
-    for (const row of rows) found.set(String(row.profile_id), await decodeProfileArchiveIndex(row));
+    for (const row of rows) {
+      const profile = String(row.profile_id);
+      const index = await decodeProfileArchiveIndex(row);
+      const state = grouped.get(profile) || {activeIds: new Set(), inactiveIds: new Set(), sha256: null, nextBlock: 0};
+      if (Number(row.block_no) !== state.nextBlock++) throw new Error("Packed profile index block sequence gap: "+profile);
+      for (const id of index.activeIds) {
+        if (state.activeIds.has(id) || state.inactiveIds.has(id)) throw new Error("Duplicate ad_id in profile index blocks: "+id);
+        state.activeIds.add(id);
+      }
+      for (const id of index.inactiveIds) {
+        if (state.activeIds.has(id) || state.inactiveIds.has(id)) throw new Error("Duplicate ad_id in profile index blocks: "+id);
+        state.inactiveIds.add(id);
+      }
+      state.sha256 = index.sha256;
+      grouped.set(profile, state);
+    }
   }
-  return found;
+  for (const state of grouped.values()) delete state.nextBlock;
+  return grouped;
 }
 
 export async function loadProfileArchiveIndex(db, profileId) {
-  const row = await db.prepare(
-    "SELECT hex(payload) AS payload_hex,sha256,archived_count,active_count,inactive_count " +
-    "FROM kufar_ads_profile_index WHERE profile_id=?"
-  ).bind(String(profileId)).first();
-  if (!row) return {activeIds: new Set(), inactiveIds: new Set(), sha256: null};
-  return decodeProfileArchiveIndex(row);
+  const found = await loadProfileArchiveIndexes(db, [String(profileId)]);
+  return found.get(String(profileId)) || {activeIds: new Set(), inactiveIds: new Set(), sha256: null};
 }
 
 /**
- * Upsert a single compressed profile index row. The BLOB is emitted as a
- * validated hex literal, so the adapter also works in the GitHub D1 REST runner.
- * Identical indexes are no-ops and do not consume D1 write quota.
+ * Store bounded compressed index blocks. BLOBs are emitted as validated hex
+ * literals so the adapter also works in the GitHub D1 REST runner.
  */
-export async function saveProfileArchiveIndex(db, profileId, encoded, updatedAt) {
-  if (!/^[0-9a-f]+$/i.test(encoded.payloadHex) || encoded.payloadHex.length % 2) {
-    throw new Error("Invalid encoded profile index BLOB");
+export async function saveProfileArchiveIndex(db, profileId, encodedBlocks, updatedAt) {
+  const blocks = Array.isArray(encodedBlocks) ? encodedBlocks : [encodedBlocks];
+  const existing = (await db.prepare(
+    "SELECT block_no FROM kufar_ads_profile_index WHERE profile_id=? ORDER BY block_no"
+  ).bind(String(profileId)).all()).results || [];
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (!/^[0-9a-f]+$/i.test(block.payloadHex) || block.payloadHex.length % 2) {
+      throw new Error("Invalid encoded profile index BLOB");
+    }
+    const sql = "INSERT INTO kufar_ads_profile_index(profile_id,block_no,payload,sha256,archived_count,active_count,inactive_count,updated_at) " +
+      "VALUES(?,?,X'" + block.payloadHex + "',?,?,?,?,?) " +
+      "ON CONFLICT(profile_id,block_no) DO UPDATE SET payload=excluded.payload,sha256=excluded.sha256," +
+      "archived_count=excluded.archived_count,active_count=excluded.active_count," +
+      "inactive_count=excluded.inactive_count,updated_at=excluded.updated_at " +
+      "WHERE kufar_ads_profile_index.sha256<>excluded.sha256 OR " +
+      "kufar_ads_profile_index.archived_count<>excluded.archived_count";
+    await db.prepare(sql).bind(
+      String(profileId), i, block.sha256, block.archivedCount,
+      block.activeCount, block.inactiveCount, String(updatedAt)
+    ).run();
   }
-  const sql = "INSERT INTO kufar_ads_profile_index(profile_id,payload,sha256,archived_count,active_count,inactive_count,updated_at) " +
-    "VALUES(?,X'" + encoded.payloadHex + "',?,?,?,?,?) " +
-    "ON CONFLICT(profile_id) DO UPDATE SET payload=excluded.payload,sha256=excluded.sha256," +
-    "archived_count=excluded.archived_count,active_count=excluded.active_count," +
-    "inactive_count=excluded.inactive_count,updated_at=excluded.updated_at " +
-    "WHERE kufar_ads_profile_index.sha256<>excluded.sha256 OR " +
-    "kufar_ads_profile_index.archived_count<>excluded.archived_count";
-  return db.prepare(sql).bind(
-    String(profileId), encoded.sha256, encoded.archivedCount,
-    encoded.activeCount, encoded.inactiveCount, String(updatedAt)
-  ).run();
+  if (existing.some(row => Number(row.block_no) >= blocks.length)) {
+    await db.prepare("DELETE FROM kufar_ads_profile_index WHERE profile_id=? AND block_no>=?")
+      .bind(String(profileId), blocks.length).run();
+  }
 }
 
 export async function updateProfileArchiveIndex(db, profileId, state, changes, updatedAt) {
@@ -122,7 +170,7 @@ export async function updateProfileArchiveIndex(db, profileId, state, changes, u
     const key = String(id);
     if (inactive.delete(key)) active.add(key);
   }
-  const encoded = await encodeProfileArchiveIndex([...active], [...inactive]);
+  const encoded = await encodeProfileArchiveIndexBlocks([...active], [...inactive]);
   await saveProfileArchiveIndex(db, profileId, encoded, updatedAt);
-  return {activeIds: active, inactiveIds: inactive, sha256: encoded.sha256};
+  return {activeIds: active, inactiveIds: inactive, sha256: encoded[0]?.sha256 ?? null};
 }
