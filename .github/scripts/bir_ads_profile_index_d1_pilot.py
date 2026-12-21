@@ -8,7 +8,7 @@ import bir_compact_copy_plan as p
 from bir_ads_packed_model import load_snapshot, fingerprint, pack_block, MAX_ROWS, MAX_COMPRESSED_BYTES
 
 DB_ID=os.environ["CF_D1_TEST_DATABASE_ID"]
-DB_NAME="bir-packed-profile-index-pilot-20261221"
+DB_NAME="bir-packed-cost-pilot-20261221"
 TABLE="kufar_ads_live"
 SAMPLE_ROWS=500
 BUCKET_BITS=10
