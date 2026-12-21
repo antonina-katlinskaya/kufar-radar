@@ -139,7 +139,10 @@ async function scanProfile(env,profile) {
   for(let i=0;i<ids.length;i+=100){const part=ids.slice(i,i+100);const q=await db.prepare(`SELECT rowid AS rowid,ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present FROM kufar_ads_live WHERE ad_id IN (${part.map(()=>'?').join(',')})`).bind(...part).all();for(const x of q.results)previous.set(x.ad_id,x);}
   const archiveEnabled=env.BIR_ADS_ARCHIVE_ENABLED==='1';
   const archiveIndex=archiveEnabled?await loadProfileArchiveIndex(db,profile):{activeIds:new Set(),inactiveIds:new Set()};
-  const archiveIds=[...new Set([...ids,...archiveIndex.activeIds])];
+  // Only hydrate rows on the current page. The compact profile index is sufficient
+  // for full-cycle disappearance checks; loading every archived row per page
+  // would multiply D1 reads for large profiles.
+  const archiveIds=ids;
   const profileIndexes=archiveEnabled?new Map([[String(profile),archiveIndex]]):new Map();
   await mergePackedAds(db,archiveIds,previous,env.BIR_ADS_ARCHIVE_ENABLED,profileIndexes);
   const writes=[],proposalRows=[],rehydratedIds=[];let added=0,changed=0;
