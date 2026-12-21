@@ -10,6 +10,7 @@ import json
 from datetime import datetime, timezone
 
 import bir_compact_copy_plan as p
+import bir_compact_copy_bootstrap as b
 from bir_ads_packed_model import fingerprint, pack_block, MAX_ROWS, MAX_COMPRESSED_BYTES
 
 ADS = "kufar_ads_live"
@@ -180,7 +181,7 @@ def make_archive_parts(archive, start_part_id, part_size=100):
                 "rows": len(chunk),
                 "source_rows": source_rows,
                 "estimated_row_and_index_writes": len(chunk),
-                "sha256": hashlib.sha256(p.sql_bytes(lines)).hexdigest()
+                "sha256": hashlib.sha256(b.sql_bytes(lines)).hexdigest()
             }
             parts.append(part)
             prepared[part_id] = {
