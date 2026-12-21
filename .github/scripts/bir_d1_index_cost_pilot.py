@@ -59,8 +59,10 @@ def quota():
  return {"checked_at":now.isoformat(),"used_reads":used[0],"used_writes":used[1],"reserve_reads":rr,"reserve_writes":rw,"pilot_read_budget":BUDGET_READ,"pilot_write_budget":BUDGET_WRITE,"allowed":used[0]+rr+BUDGET_READ<=5000000 and used[1]+rw+BUDGET_WRITE<=100000}
 def import_sql(db,sql):
  etag=hashlib.md5(sql).hexdigest();init=api(f"/d1/database/{db}/import","POST",{"action":"init","etag":etag})
- _,headers=req(init["upload_url"],"PUT",raw=sql)
- if headers.get("ETag","").strip('"')!=etag:raise RuntimeError("Upload ETag mismatch")
+ upload=urllib.request.Request(init["upload_url"],data=sql,method="PUT")
+ with urllib.request.urlopen(upload,timeout=90) as response:
+  if not 200<=response.status<300:raise RuntimeError("Signed import upload failed")
+  if response.headers.get("ETag","").strip('"')!=etag:raise RuntimeError("Upload ETag mismatch")
  result=api(f"/d1/database/{db}/import","POST",{"action":"ingest","etag":etag,"filename":init["filename"]})
  for _ in range(120):
   if result.get("status")!="active":break
