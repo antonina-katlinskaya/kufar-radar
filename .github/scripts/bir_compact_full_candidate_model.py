@@ -76,6 +76,16 @@ def main():
             return int(part["estimated_row_and_index_writes"])+2+(int(part["rows"]) if part["table"] in autoincrement else 0)
         baseline_write_model=sum(write_cost(part) for part in data_parts)
         other_write_model=sum(write_cost(part) for part in data_parts if part["table"] not in (PROFILE,ADS))
+        other_table_costs={}
+        other_table_rows={}
+        for part in data_parts:
+            if part["table"] in (PROFILE,ADS):continue
+            other_table_costs[part["table"]]=other_table_costs.get(part["table"],0)+write_cost(part)
+            other_table_rows[part["table"]]=other_table_rows.get(part["table"],0)+int(part["rows"])
+        other_table_write_ranking=[
+            {"table":table,"rows":other_table_rows[table],"conservative_writes":cost}
+            for table,cost in sorted(other_table_costs.items(),key=lambda item:item[1],reverse=True)
+        ]
         profile_hot_write_model=sum(write_cost(part) for part in profile_parts)
         ads_packed_write_model=sum(write_cost(part) for part in ads_parts)
         direct_profile_archive_write_model=direct_count+3*len(direct_blocks)
@@ -170,6 +180,7 @@ def main():
           "baseline_conservative_write_model":baseline_write_model,
           "compact_conservative_write_model":compact_write_model,
           "other_tables_write_model":other_write_model,
+          "other_table_write_ranking":other_table_write_ranking,
           "hot_profiles_write_model":profile_hot_write_model,
           "direct_profile_archive_write_model":direct_profile_archive_write_model,
           "bucket_profile_archive_write_model":bucket_profile_archive_write_model,
