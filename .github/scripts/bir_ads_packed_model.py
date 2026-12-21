@@ -173,6 +173,27 @@ def run():
                 inactive_blocks += 1
                 start = end
         mixed_hot_cold_writes = len(active_rows) * baseline_per_row + inactive_blocks
+        direct_prefix_rows = 24000
+        assert len(source_rows) > direct_prefix_rows
+        remaining_rows = source_rows[direct_prefix_rows:]
+        remaining_active = [r for r in remaining_rows if r[present_pos] == 1]
+        remaining_inactive = [r for r in remaining_rows if r[present_pos] == 0]
+        remaining_buckets = collections.defaultdict(list)
+        for row in remaining_inactive:
+            remaining_buckets[fingerprint(row[ad_pos])[0]].append(row)
+        remaining_inactive_blocks = 0
+        for rows in remaining_buckets.values():
+            start = 0
+            while start < len(rows):
+                end = min(start + MAX_ROWS, len(rows))
+                while True:
+                    payload, _ = pack_block(rows[start:end])
+                    if len(payload) <= MAX_COMPRESSED_BYTES:
+                        break
+                    end = start + max(1, (end-start)//2)
+                remaining_inactive_blocks += 1
+                start = end
+        remaining_mixed_writes = len(remaining_active) * baseline_per_row + remaining_inactive_blocks
         report = {
             "status": "offline_packed_block_verified",
             "source_sha256": source_hash,
@@ -187,6 +208,14 @@ def run():
             "mixed_active_plus_cold_estimated_writes": mixed_hot_cold_writes,
             "mixed_active_plus_cold_writes_per_source_row": round(mixed_hot_cold_writes / len(source_rows), 6),
             "mixed_active_plus_cold_reduction_factor": round((len(source_rows)*baseline_per_row) / mixed_hot_cold_writes, 2),
+            "already_loaded_direct_prefix_rows": direct_prefix_rows,
+            "remaining_rows_to_transfer": len(remaining_rows),
+            "remaining_active_rows_direct": len(remaining_active),
+            "remaining_inactive_rows_packed": len(remaining_inactive),
+            "remaining_inactive_block_writes": remaining_inactive_blocks,
+            "remaining_mixed_transfer_write_model": remaining_mixed_writes,
+            "remaining_mixed_writes_per_row": round(remaining_mixed_writes / len(remaining_rows), 6),
+            "remaining_mixed_reduction_vs_four_per_row": round((len(remaining_rows)*baseline_per_row) / remaining_mixed_writes, 2),
             "bucket_count_used": len(buckets),
             "packed_block_rows_max": MAX_ROWS,
             "max_compressed_payload_limit": MAX_COMPRESSED_BYTES,
