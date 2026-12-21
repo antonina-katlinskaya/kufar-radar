@@ -1,7 +1,7 @@
 name: Bir compact copy - full candidate size model (tuple count fix)
 on:
   push:
-    branches: [work/packed-ads-profile-index-20261221]
+    branches: [model/dec21-full-compact-candidate-20261221]
     paths: [".github/workflows/bir-compact-full-candidate-model.yml"]
 permissions:
   contents: read
