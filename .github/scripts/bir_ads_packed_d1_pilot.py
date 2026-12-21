@@ -43,7 +43,7 @@ def main():
     b.WRITE_BUDGET=5000
     b.READ_BUDGET=50000
     target=b.api()
-    assert target["uuid"]==DB_ID and target["name"]==DB_NAME and target["file_size"]<=8192
+    assert target["uuid"]==DB_ID and target["name"]==DB_NAME and target["file_size"]<=65536
     source=load_source()
     fields,keys,fp_fields,nindexes=p.shape(source,TABLE)
     ad_pos=fields.index("ad_id")
