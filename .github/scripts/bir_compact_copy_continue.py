@@ -228,7 +228,7 @@ def main():
         profile_parts,profiles,archived=profile_plan(db,manifest,direct,grouped)
         ads_manifest_rows=next(x["rows"] for x in manifest["tables"] if x["table"]==ADS)
         ads_archive=ap.build_ads_archive(db,expected_rows=ads_manifest_rows)
-        ads_parts,ads_prepared=ap.make_archive_parts(ads_archive,max(x["part"] for x in profile_parts)+1,part_size=100)
+        ads_parts,ads_prepared=ap.make_archive_parts(ads_archive,max(x["part"] for x in profile_parts)+1,part_size=250)
         parts=[x for x in manifest["parts"] if x["stage"]=="data" and x["table"] not in (PROFILE,ADS)]+profile_parts+ads_parts
         assert len({x["part"] for x in parts})==len(parts)
         tables=[x["table"] for x in manifest["tables"] if x["table"] not in (PROFILE,ADS)]+[PROFILE,ap.BLOCKS,ap.PROFILE_INDEX]
