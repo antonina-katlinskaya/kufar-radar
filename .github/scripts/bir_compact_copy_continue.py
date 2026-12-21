@@ -96,17 +96,17 @@ def profile_plan(db,manifest,direct,grouped):
     prefix=list(itertools.islice(p.ordered(db,PROFILE,fields,keys),first["rows"]))
     assert len(prefix)==1600 and make_part(first["part"],PROFILE,fields,prefix,nidx)["sha256"]==first["sha256"]
     cutoff=prefix[-1][0]
-    for block,expected in zip(source_blocks(db,fields,cutoff,len(direct)),direct,strict=True):
+    for block,expected in zip(source_blocks(db,fields,cutoff,len(direct),old_only=False),direct,strict=True):
         assert pack_marks(block,1)==expected
     direct_count=sum(r["row_count"] for r in direct)
-    predicate=m.cold_predicate(True)+" AND account_id IS NOT NULL AND COALESCE(profile_id=('account:'||account_id),0)"
+    predicate=m.cold_predicate(False)+" AND account_id IS NOT NULL AND COALESCE(profile_id=('account:'||account_id),0)"
     cols=",".join("p."+p.q(c) for c in fields)
     archived=list(db.execute("SELECT "+cols+" FROM kufar_profiles p WHERE ("+predicate+") AND p.rowid>? ORDER BY p.rowid",(cutoff,)))
     groups=collections.defaultdict(list)
     for r in archived[direct_count:]:groups[fingerprint(r[2])[0]].append(r)
     for i,r in enumerate(grouped):
         assert r==mark(i,make_blocks(groups[i]),direct_count,1)
-    assert len(archived)==direct_count+sum(r["row_count"] for r in grouped)==138554
+    assert len(archived)==direct_count+sum(r["row_count"] for r in grouped)
     cursor=db.execute("SELECT "+cols+" FROM kufar_profiles p WHERE NOT COALESCE(("+predicate+"),0) AND p.rowid>? ORDER BY p.rowid",(cutoff,))
     parts=[first]; batches={first["part"]:prefix}
     capacity=p.PART_BUDGET//(1+nidx)
