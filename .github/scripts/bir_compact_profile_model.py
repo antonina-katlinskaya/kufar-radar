@@ -9,7 +9,7 @@ import bir_compact_copy_plan as p
 
 TABLE="kufar_profiles"
 BLOCK_ROWS=128
-SNAPSHOT_DATE="2026-12-18"
+SNAPSHOT_DATE=os.environ.get("BIR_SNAPSHOT_DATE","2026-12-18")
 EXPECTED_REFS={"kufar_ads_live","kufar_bridge_seen_state","kufar_bridge_state","kufar_employee_profile_map","kufar_import_scans","kufar_profile_cycle_seen","kufar_reference_snapshot"}
 
 def pack(rows):
