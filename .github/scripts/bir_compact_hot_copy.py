@@ -3,6 +3,7 @@ Run on isolated candidate, never on production. Exact immutable backup and
 readback of each quota-bounded batch; bulky historical tables remain deferred.
 """
 import json, os
+from datetime import datetime, timezone
 from pathlib import Path
 import bir_compact_copy_bootstrap as b
 import bir_compact_copy_plan as p
@@ -79,7 +80,8 @@ def main():
             assert b.query("SELECT COUNT(*) AS n FROM "+table)["results"]==[{"n":n}]
     inventory()
     state="batch_limit";completed=0
-    for _ in range(12):
+    max_batches=96 if b.paid_window(datetime.now(timezone.utc)) else 12
+    for _ in range(max_batches):
         pending=bool(progress and progress[-1][-1]==0);i=len(progress)-int(pending)
         if i==len(batches):state="hot_snapshot_rows_verified";break
         prepared,cost=batches[i]
