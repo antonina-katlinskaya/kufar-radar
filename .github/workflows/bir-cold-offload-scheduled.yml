@@ -1,0 +1,62 @@
+name: Bir - automatic verified cold payload archiving
+on:
+  workflow_dispatch:
+  schedule:
+    # Run heavy archiving during the ordinary Minsk night pause.
+    - cron: '20 23 * * *'
+    - cron: '35 20,2 * * *'
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: bir-compact-copy-candidate
+  cancel-in-progress: false
+jobs:
+  archive:
+    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Select a bounded nightly mode
+        id: mode
+        run: |
+          python - <<'PY'
+          import os,datetime
+          now=datetime.datetime.now(datetime.timezone.utc)
+          paid=datetime.datetime(2026,12,22,tzinfo=datetime.timezone.utc)<=now<datetime.datetime(2027,1,21,tzinfo=datetime.timezone.utc)
+          # After Paid ends only one conservative nightly free-quota attempt.
+          ready=paid or os.getenv("GITHUB_EVENT_NAME")=="workflow_dispatch" or now.hour==23
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              f.write("ready="+str(ready).lower()+"\nlimit="+str(2000 if paid else 500)+"\n")
+          PY
+      - name: Verify reader software
+        if: steps.mode.outputs.ready == 'true'
+        run: |
+          pip install -r requirements.txt pysqlite3==0.6.0 cryptography
+          python -m pytest -q
+      - name: Require recent independently restored Bir backup
+        if: steps.mode.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run list -R "$GITHUB_REPOSITORY" -w bir-backup-readback-audit.yml -s success -L 1 --json updatedAt,conclusion > /tmp/backup.json
+          python - <<'PY'
+          import json,datetime
+          runs=json.load(open("/tmp/backup.json"))
+          assert runs and runs[0]["conclusion"]=="success"
+          assert datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(runs[0]["updatedAt"].replace("Z","+00:00"))<datetime.timedelta(days=2)
+          PY
+      - name: Archive and verify inactive payloads before replacing them by references
+        if: steps.mode.outputs.ready == 'true'
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          COMPACT_PAID_WINDOW: "2026-12-22"
+          OFFLOAD_LIMIT: ${{ steps.mode.outputs.limit }}
+        run: python .github/scripts/bir_cold_offload.py
