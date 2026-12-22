@@ -38,7 +38,8 @@ jobs:
           CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
         run: |
           cat > /tmp/bir_cutover_control.py <<'PY'
-          import json,os,sys,time,subprocess,urllib.request
+          import json,os,sys,time,subprocess,urllib.request,urllib.parse,hashlib,gzip
+          from datetime import datetime,timezone,timedelta
           from pathlib import Path
           root="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]
           repo=os.environ["GITHUB_REPOSITORY"]
@@ -65,7 +66,37 @@ jobs:
               assert all(r["success"] for r in out)
               return out
           def schema(db):return query(db,"SELECT type,name,sql FROM sqlite_schema WHERE type IN ('trigger','view') ORDER BY type,name")[0]["results"]
-          def bookmark():return cf("/d1/database/"+source+"/time_travel/bookmark")["bookmark"]
+          def bookmark_at(when):
+              stamp=when.isoformat(timespec="seconds").replace("+00:00","Z")
+              return cf("/d1/database/"+source+"/time_travel/bookmark?"+urllib.parse.urlencode({"timestamp":stamp}))["bookmark"]
+          def historical_now():
+              return bookmark_at(datetime.now(timezone.utc)-timedelta(seconds=15))
+          def verify_historical(st):
+              current=historical_now()
+              if current!=st["frozen_bookmark"]:print("SOURCE_HISTORICAL_BOOKMARK_CHANGED",flush=True)
+              return current==st["frozen_bookmark"]
+          def source_digest():
+              # Native read-only export, no D1 per-row query scans. Compare uncompressed SQL,
+              # including schema, full row contents and rowids represented by the export.
+              body={"output_format":"polling","dump_options":{"compatibility":"sqlite3_cli_only"}}
+              for _ in range(180):
+                  r=cf("/d1/database/"+source+"/export","POST",body)
+                  if r["status"]=="complete":break
+                  assert r["status"]=="active",r["status"]
+                  body["current_bookmark"]=r["at_bookmark"]
+                  time.sleep(3)
+              else:raise RuntimeError("Source verification export timed out")
+              with urllib.request.urlopen(r["result"]["signed_url"],timeout=180) as f:raw=f.read()
+              if raw.startswith(b"\x1f\x8b"):raw=gzip.decompress(raw)
+              assert raw
+              return hashlib.sha256(raw).hexdigest()
+          def verify_source(st,stage):
+              verify_historical(st)
+              expected=st["source_sql_sha256"]
+              actual=source_digest()
+              assert actual==expected,"Source SQL content changed or native dump not deterministic; no switch: "+stage
+              verify_historical(st)
+              print("SOURCE_CONTENT_VERIFIED",stage,actual,flush=True)
           def wp(n,p):return "/workers/scripts/"+n+"/"+p
           def settings(n):return cf(wp(n,"settings"),worker=True)
           def route(n,db,archive):
@@ -141,21 +172,30 @@ jobs:
                   if not active:break
                   time.sleep(10)
               else:raise RuntimeError("Writers still running; restore schedules")
-              bm=bookmark();time.sleep(90);assert bookmark()==bm,"Source writes continued after pause"
-              st["frozen_bookmark"]=bm;save(st);print("SOURCE_QUIESCENT",flush=True)
+              # The current Time Travel bookmark may advance without a proven row change.
+              # Compare explicit historical timestamps, then independently check full content.
+              time.sleep(20)
+              bm=historical_now();time.sleep(90)
+              after=historical_now()
+              if after!=bm:print("SOURCE_HISTORICAL_BOOKMARK_CHANGED; full SQL verification required",flush=True)
+              st["frozen_bookmark"]=after;save(st);print("SOURCE_QUEUE_DRAINED; full SQL verification required",flush=True)
           elif phase=="prepare":
-              st=json.loads(path.read_text());assert bookmark()==st["frozen_bookmark"]
+              st=json.loads(path.read_text())
+              st["source_sql_sha256"]=Path("bir-source-sql.sha256").read_text().strip()
+              assert len(st["source_sql_sha256"])==64
+              save(st)
+              verify_source(st,"before_candidate_write")
               assert schema(target)==st["schema"]
               query(target,batch=["DROP "+x["type"].upper()+' "'+x["name"]+'"' for x in st["schema"]])
               assert not schema(target)
           elif phase=="switch":
               st=json.loads(path.read_text());restore_schema(st)
-              assert bookmark()==st["frozen_bookmark"]
+              verify_source(st,"before_routing")
               assert json.loads(Path("bir-cutover-delta-report.json").read_text())["status"]=="delta_verified"
               assert gh("git/ref/heads/main")["object"]["sha"]==oldhead
               st["route_attempted"]=True;save(st)
               for n in workers:route(n,target,True)
-              assert bookmark()==st["frozen_bookmark"]
+              verify_source(st,"after_worker_routing_before_main")
               gh("git/refs/heads/main","PATCH",("-f","sha="+newhead,"-F","force=false"))
               assert gh("git/ref/heads/main")["object"]["sha"]==newhead
               st["switched"]=True;save(st);print("CUTOVER_ROUTED",flush=True)
@@ -208,6 +248,8 @@ jobs:
           with open("bir-backup.enc","rb") as f: saved=f.read()
           restored=gzip.decompress(AESGCM(key).decrypt(saved[20:32],saved[32:],b"bir-backup-v1"))
           assert restored==raw
+          from pathlib import Path
+          Path("bir-source-sql.sha256").write_text(hashlib.sha256(restored).hexdigest())
           db=sqlite3.connect(":memory:")
           db.executescript(restored.decode("utf-8"))
           assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
