@@ -101,11 +101,52 @@ def new_database():
     return db
 
 
+def violation_chat(owner_db):
+    """Resolve the sole business subscriber; never fall back to the owner."""
+    owner = owner_db.get_state('telegram_chat_id')
+    if not owner:
+        raise RuntimeError('Личный чат владельца не настроен; отправка нарушений заблокирована')
+    try:
+        subscribers = json.loads(owner_db.get_state('telegram_chat_ids_v1', '[]') or '[]')
+    except (TypeError, ValueError):
+        raise RuntimeError('Некорректный список подписчиков; отправка нарушений заблокирована') from None
+    if not isinstance(subscribers, list):
+        raise RuntimeError('Некорректный список подписчиков; отправка нарушений заблокирована')
+    recipients = list(dict.fromkeys(str(v).strip() for v in subscribers
+                                    if v is not None and str(v).strip()
+                                    and str(v).strip() != str(owner).strip()))
+    if len(recipients) != 1:
+        raise RuntimeError('Не определён единственный получатель нарушений; сообщения остаются в очереди')
+    return recipients[0]
+
+
+def deliver_price_alert(owner_db, db, telegram, item, chat):
+    detected = datetime.fromisoformat(str(item['created_at'])).replace(tzinfo=timezone.utc)
+    original_time = detected.astimezone(MINSK).strftime('%d.%m.%Y %H:%M')
+    message = item['message'] + f'\n🕒 Обнаружено радаром: {original_time}'
+    alert_id = f"kufar-price-alert:{item['id']}"
+    # Reuse the main radar's delivery receipts to prevent repeats when the queue
+    # acknowledgement fails and to make the actual destination auditable.
+    existing = owner_db.query(
+        'SELECT message_id FROM telegram_delivery_receipts WHERE alert_id=? AND chat_id=?',
+        [alert_id, chat],
+    )
+    if not existing:
+        response = telegram.send(chat, message, keyboard=buttons(item['ad_id'], item['bir_id']), parse_mode='HTML')
+        if not response.get('ok') or not response.get('result', {}).get('message_id'):
+            raise RuntimeError('Telegram не подтвердил доставку нарушения')
+        owner_db.execute(
+            'INSERT INTO telegram_delivery_receipts '
+            '(alert_id,chat_id,message_id,queued_at,sent_at,category,text) '
+            'VALUES(?,?,?,?,?,?,?) ON CONFLICT(alert_id,chat_id) DO NOTHING',
+            [alert_id, chat, response['result']['message_id'], item['created_at'],
+             datetime.now(timezone.utc).isoformat(), 'violation', message],
+        )
+    db.execute("UPDATE kufar_price_alert_queue SET status='sent',sent_at=datetime('now'),attempts=attempts+1,error=NULL WHERE id=?", [item['id']])
+
+
 def main():
     owner_db = D1()
-    chat = owner_db.get_state('telegram_chat_id')
-    if not chat:
-        raise RuntimeError('Личный чат старого бота не найден')
     db = new_database()
     run_started = datetime.now(timezone.utc).isoformat()
     state_rows = db.query("SELECT value FROM service_state WHERE key='price_alerts_last_checked' LIMIT 1")
@@ -183,16 +224,11 @@ def main():
     pending = [] if quiet_hours else db.query(
         "SELECT id,message,ad_id,bir_id,created_at FROM kufar_price_alert_queue WHERE status='pending' ORDER BY id LIMIT 10"
     )
+    chat = violation_chat(owner_db) if pending else None
     telegram = Telegram() if pending else None
     sent = 0
     for item in pending:
-        detected = datetime.fromisoformat(str(item['created_at'])).replace(tzinfo=timezone.utc)
-        original_time = detected.astimezone(MINSK).strftime('%d.%m.%Y %H:%M')
-        message = item['message'] + f'\\n🕒 Обнаружено радаром: {original_time}'
-        response = telegram.send(chat, message, keyboard=buttons(item['ad_id'], item['bir_id']), parse_mode='HTML')
-        if not response.get('ok'):
-            raise RuntimeError('Старый Telegram бот не подтвердил доставку')
-        db.execute("UPDATE kufar_price_alert_queue SET status='sent',sent_at=datetime('now'),attempts=attempts+1,error=NULL WHERE id=?", [item['id']])
+        deliver_price_alert(owner_db, db, telegram, item, chat)
         sent += 1
     if quiet_hours:
         print('TELEGRAM_QUIET_HOURS: price alerts retained until 08:00 Minsk')
