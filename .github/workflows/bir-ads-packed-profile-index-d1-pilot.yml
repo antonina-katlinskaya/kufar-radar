@@ -4,6 +4,8 @@ on:
     # D1 daily quota resets at 00:00 UTC; run 30 minutes later (03:30 Minsk).
     - cron: "30 0 * * *"
   workflow_dispatch:
+  issue_comment:
+    types: [created]
 permissions:
   contents: read
   actions: write
@@ -12,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   pilot:
-    if: github.repository == 'antonina-katlinskaya/kufar-radar'
+    if: github.repository == 'antonina-katlinskaya/kufar-radar' && (github.event_name != 'issue_comment' || (github.event.issue.pull_request && github.event.comment.body == '/run-bir-packed-pilot' && github.event.comment.user.login == 'antonina-katlinskaya'))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
