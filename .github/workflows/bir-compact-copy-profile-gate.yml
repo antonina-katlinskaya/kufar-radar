@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
     paths: [".github/scripts/bir_profile_archive_gate.py", ".github/workflows/bir-compact-copy-profile-gate.yml"]
+  issue_comment:
+    types: [created]
 permissions:
   contents: read
   actions: read
@@ -13,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   validate:
-    if: github.repository == 'antonina-katlinskaya/kufar-radar' && github.ref == 'refs/heads/main'
+    if: github.repository == 'antonina-katlinskaya/kufar-radar' && github.ref == 'refs/heads/main' && (github.event_name != 'issue_comment' || (github.event.issue.pull_request && github.event.comment.body == '/run-bir-profile-gate' && github.event.comment.user.login == 'antonina-katlinskaya'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
