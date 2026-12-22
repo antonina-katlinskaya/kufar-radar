@@ -1,0 +1,54 @@
+name: Bir compact cutover - isolated fresh delta copy
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-cutover-delta-copy.yml"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bir-compact-copy-candidate
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install pysqlite3==0.6.0 cryptography
+      - name: Verify exact independently restored snapshot and prior copy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh run view 51157937826 -R "$GITHUB_REPOSITORY" --json conclusion --jq '.conclusion' | grep -x success
+          gh run view 51090351933 -R "$GITHUB_REPOSITORY" --json conclusion --jq '.conclusion' | grep -x success
+          gh run download 51090351933 -R "$GITHUB_REPOSITORY" -n bir-live-delta-copy -D prior
+          gh run download 50986594555 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D old
+          gh run download 51157937826 -R "$GITHUB_REPOSITORY" -n bir-cutover-fresh-encrypted-backup -D fresh
+        # A separate step downloads the JSON report; the immutable snapshot is never changed.
+      - name: Download preflight report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 51157937826 -R "$GITHUB_REPOSITORY" -n bir-cutover-preflight-report -D preflight
+      - name: Sync only isolated compact candidate with verified batches and quota gate
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          COMPACT_PAID_WINDOW: "2026-12-22"
+        run: |
+          python -m py_compile .github/scripts/bir_cutover_delta_copy.py
+          python .github/scripts/bir_cutover_delta_copy.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bir-cutover-delta-report
+          path: bir-cutover-delta-report.json
+          retention-days: 14
+          if-no-files-found: error
