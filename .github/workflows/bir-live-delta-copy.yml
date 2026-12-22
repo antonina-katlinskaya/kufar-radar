@@ -1,0 +1,69 @@
+name: Bir compact copy - audited incremental sync
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-live-delta-copy.yml"]
+  schedule:
+    - cron: '5 */3 * * *'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bir-compact-copy-candidate
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      status: ${{ steps.result.outputs.status }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install pysqlite3==0.6.0 cryptography
+      - name: Require fully verified baseline and offline delta audit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run view 51086330072 -R "$GITHUB_REPOSITORY" --json conclusion --jq '.conclusion' | grep -x success
+          gh run view 51089593530 -R "$GITHUB_REPOSITORY" --json conclusion --jq '.conclusion' | grep -x success
+          gh run download 50226566119 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D old
+          gh run download 50986594555 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D fresh
+      - name: Synchronize only isolated candidate and verify every changed row
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          COMPACT_PAID_WINDOW: "2026-12-22"
+        run: python .github/scripts/bir_live_delta_copy.py
+      - name: Read synchronization result
+        id: result
+        if: always()
+        run: |
+          python - <<'PY'
+          import json,os,pathlib,datetime
+          p=pathlib.Path("bir-live-delta-report.json")
+          s=json.loads(p.read_text())["status"] if p.exists() else "waiting"
+          if datetime.datetime.now(datetime.timezone.utc)>=datetime.datetime(2027,1,21,tzinfo=datetime.timezone.utc):s="expired"
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:f.write("status="+s+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('bir-live-delta-report.json') != ''
+        with:
+          name: bir-live-delta-copy
+          path: bir-live-delta-report.json
+          retention-days: 14
+  stop-schedule:
+    needs: sync
+    if: needs.sync.outputs.status == 'delta_verified' || needs.sync.outputs.status == 'expired'
+    permissions:
+      actions: write
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable bir-live-delta-copy.yml -R "$GITHUB_REPOSITORY"
