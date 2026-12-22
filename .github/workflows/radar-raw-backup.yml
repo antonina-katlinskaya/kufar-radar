@@ -1,0 +1,84 @@
+name: Radar lossless compression - verified encrypted backup
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/radar-raw-backup.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: radar-raw-compaction
+  cancel-in-progress: false
+jobs:
+  backup:
+    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography pysqlite3==0.6.0
+      - name: Export and verify encrypted backup
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          RADAR_D1_DATABASE_ID: 43422bcb-fce7-4ddc-adc7-e9bf457f2837
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request,time,gzip,hashlib
+          import pysqlite3 as sqlite3
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          assert os.environ["RADAR_D1_DATABASE_ID"]=="43422bcb-fce7-4ddc-adc7-e9bf457f2837"
+          token=os.environ["CF_D1_API_TOKEN"]
+          assert len(token)>=24
+          url="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database/"+os.environ["RADAR_D1_DATABASE_ID"]+"/export"
+          body={"output_format":"polling","dump_options":{"compatibility":"sqlite3_cli_only"}}
+          for _ in range(180):
+              req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=60) as r: d=json.load(r)
+              assert d["success"]
+              result=d["result"]
+              if result["status"]=="complete": break
+              assert result["status"]=="active"
+              body["current_bookmark"]=result["at_bookmark"]
+              time.sleep(3)
+          else: raise RuntimeError("Export timed out")
+          with urllib.request.urlopen(result["result"]["signed_url"],timeout=180) as r: raw=r.read()
+          if raw.startswith(b"\x1f\x8b"): raw=gzip.decompress(raw)
+          salt=os.urandom(16); nonce=os.urandom(12)
+          key=hashlib.scrypt(token.encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+          encrypted=b"RDR1"+salt+nonce+AESGCM(key).encrypt(nonce,gzip.compress(raw),b"radar-backup-v1")
+          with open("radar-backup.enc","wb") as f: f.write(encrypted)
+          with open("radar-backup.enc","rb") as f: saved=f.read()
+          restored=gzip.decompress(AESGCM(key).decrypt(saved[20:32],saved[32:],b"radar-backup-v1"))
+          assert restored==raw
+          db=sqlite3.connect(":memory:")
+          db.executescript(restored.decode("utf-8"))
+          assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+          for table in ("bir_objects","bir_versions","kufar_ads","kufar_versions","events"):
+              count=db.execute("SELECT COUNT(*) FROM "+table).fetchone()[0]
+              assert count>0
+              print(table,count)
+          report={"database":os.environ["RADAR_D1_DATABASE_ID"],"encrypted_sha256":hashlib.sha256(saved).hexdigest(),"restored_integrity":"ok","source_bytes":len(raw),"tables":{}}
+          from radar.radar_raw_storage import pack_text
+          for table in ("kufar_ads","kufar_versions","bir_objects","bir_versions"):
+              n=db.execute("SELECT COUNT(*) FROM "+table).fetchone()[0]
+              total=db.execute("SELECT COALESCE(SUM(length(CAST(raw_json AS BLOB))),0) FROM "+table).fetchone()[0]
+              sample=db.execute("SELECT raw_json FROM "+table+" WHERE rowid % ?=0 AND raw_json IS NOT NULL ORDER BY rowid LIMIT 150",(max(1,n//150),)).fetchall()
+              before=sum(len(r[0].encode()) for r in sample)
+              after=sum(len(pack_text(r[0]).encode()) for r in sample)
+              report["tables"][table]={"rows":n,"raw_bytes":total,"sample_rows":len(sample),"sample_before":before,"sample_after":after}
+          with open("radar-backup-report.json","w") as f:json.dump(report,f)
+          print(json.dumps(report),flush=True)
+          print("Encrypted backup restored and integrity verified")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: radar-encrypted-backup
+          path: |
+            radar-backup.enc
+            radar-backup-report.json
+          retention-days: 14
+          if-no-files-found: error
