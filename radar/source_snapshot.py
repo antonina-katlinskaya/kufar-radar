@@ -9,7 +9,7 @@ from .models import BirListing, KufarListing
 
 HISTORY_DB_ID = os.getenv(
     'CF_HISTORY_D1_DATABASE_ID',
-    'd8dd0219-8070-4f48-980d-312eba26209e',
+    '7a01f5dc-f5f3-4ce7-a341-86f2381f702a',
 )
 MAX_BIR_AGE = timedelta(minutes=35)
 MAX_KUFAR_AGE = timedelta(minutes=75)
