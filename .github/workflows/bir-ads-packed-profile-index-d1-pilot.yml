@@ -63,7 +63,7 @@ jobs:
           if-no-files-found: error
   stop-own-schedule:
     needs: pilot
-    if: needs.pilot.outputs.pilot_status == 'native_d1_packed_archive_and_profile_index_verified' || needs.pilot.outputs.pilot_status == 'test_database_not_empty'
+    if: needs.pilot.outputs.pilot_status == 'native_d1_packed_archive_and_profile_index_verified' || needs.pilot.outputs.pilot_status == 'native_d1_existing_test_candidate_verified' || needs.pilot.outputs.pilot_status == 'native_d1_verified_write_budget_exceeded' || needs.pilot.outputs.pilot_status == 'test_database_not_empty'
     permissions:
       actions: write
     runs-on: ubuntu-24.04
