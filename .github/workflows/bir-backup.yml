@@ -79,13 +79,13 @@ jobs:
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
-          BIR_D1_DATABASE_ID: d8dd0219-8070-4f48-980d-312eba26209e
+          BIR_D1_DATABASE_ID: 7a01f5dc-f5f3-4ce7-a341-86f2381f702a
         run: |
           python - <<'PY'
           import os,json,urllib.request,time,gzip,hashlib
           import pysqlite3 as sqlite3
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          assert os.environ["BIR_D1_DATABASE_ID"]=="d8dd0219-8070-4f48-980d-312eba26209e"
+          assert os.environ["BIR_D1_DATABASE_ID"]=="7a01f5dc-f5f3-4ce7-a341-86f2381f702a"
           token=os.environ["CF_D1_API_TOKEN"]
           assert len(token)>=24
           url="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database/"+os.environ["BIR_D1_DATABASE_ID"]+"/export"
