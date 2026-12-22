@@ -5,6 +5,7 @@ Only the unarchived profile suffix gets deterministic new part IDs/hashes.
 """
 import collections, gzip, hashlib, itertools, json, os, tempfile
 from pathlib import Path
+from datetime import datetime, timezone
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import bir_compact_copy_bootstrap as b
 import bir_compact_copy_plan as p
@@ -176,18 +177,23 @@ def verify_range(prepared,empty=False):
     columns=",".join(p.q(c)+" AS "+p.q(a) for c,a in zip(fp,aliases))
     order=" ORDER BY "+",".join(map(p.q,keys))
     prefix="SELECT "+columns+" FROM "+p.q(table)+" WHERE "
+    # Keep readback exact but avoid thousands of tiny round trips for short rows.
+    page_size=20
+    if b.paid_window(datetime.now(timezone.utc)):
+        largest=max(len(json.dumps(row,ensure_ascii=True,default=str).encode()) for row in expected)
+        page_size=max(20,min(200,120000//max(1,largest)))
     prev=None;got=[]
     while True:
         lower=first if prev is None else prev
         where=key_clause(keys,">=" if prev is None else ">")+" AND "+key_clause(keys,"<=")
-        rs=b.query(prefix+where+order+" LIMIT 20",lower+last)["results"]
+        rs=b.query(prefix+where+order+" LIMIT "+str(page_size),lower+last)["results"]
         rows=[tuple(x[a] for a in aliases) for x in rs]
         if empty:
             assert not rows,"Unledgered candidate rows in next part"
             return
         assert rows==expected[len(got):len(got)+len(rows)],"Exact snapshot range differs"
         got+=rows
-        if not rows or len(rows)<20:break
+        if not rows or len(rows)<page_size:break
         prev=values(rows[-1])
     assert got==expected,"Incomplete or extra rows in candidate range"
 
@@ -210,10 +216,48 @@ def select_next(parts,ledger):
     candidates=next_candidates(parts,ledger)
     return candidates[0] if candidates else (None,False)
 
+def packed_hot_gate(db, parts, profiles, archived, remote):
+    # Prove the complementary two compressed datasets and hot batches still
+    # match the immutable source. Do not begin ordinary tables until complete.
+    import bir_ads_packed_candidate_copy as a
+    from bir_compact_hot_copy import LEDGER, CHUNK
+    assert archived==240622
+    assert ("table",LEDGER,LEDGER) in remote
+    af,ak,ap,an=p.shape(db,ADS)
+    ads=list(p.ordered(db,ADS,af,ak))
+    packed,cold,hot=a.make_plan(ads,af)
+    batches=[packed[i:i+a.BATCH] for i in range(0,len(packed),a.BATCH)]
+    cols=("batch_id","source_sha256","batch_sha256","block_count","index_count","ad_count","verified")
+    got=b.query("SELECT "+",".join(cols)+" FROM "+a.LEDGER+" ORDER BY batch_id")["results"]
+    assert [tuple(r[k] for k in cols) for r in got]==[a.descriptor(i,batch,1) for i,batch in enumerate(batches)]
+    assert cold==12519 and hot==13978
+    assert b.query("SELECT COUNT(*) AS n,COALESCE(SUM(row_count),0) AS ads FROM "+a.BLOCK)["results"]==[{"n":1393,"ads":cold}]
+    assert b.query("SELECT COUNT(*) AS n,COALESCE(SUM(archived_count),0) AS ads FROM "+a.INDEX)["results"]==[{"n":18,"ads":cold}]
+    pf,pk,pp,pn=p.shape(db,PROFILE)
+    assert af==ap and pf==pp
+    pending_profiles=[r for part in parts if part["table"]==PROFILE and part["rows"]!=0 for r in profiles[part["part"]]][1600:]
+    pending_ads=[r for r in ads[a.PREFIX:] if r[af.index("present")]==1]
+    assert len(pending_profiles)==5647 and len(pending_ads)==13978
+    expected=[]
+    for table,fields,rows in ((PROFILE,pf,pending_profiles),(ADS,af,pending_ads)):
+        for start in range(0,len(rows),CHUNK):
+            part=rows[start:start+CHUNK]
+            expected.append((len(expected),table,b.sha(b.sql_bytes(insert_lines(table,fields,part))),len(part),b.SOURCE_HASH,1))
+    cols=("batch_id","table_name","batch_sha256","row_count","source_sha256","verified")
+    got=[tuple(r[k] for k in cols) for r in b.query("SELECT "+",".join(cols)+" FROM "+LEDGER+" ORDER BY batch_id")["results"]]
+    assert len(got)<=len(expected) and all(r in (expected[i],(*expected[i][:-1],0)) for i,r in enumerate(got))
+    if got!=expected:
+        return None
+    assert b.query("SELECT COUNT(*) AS n FROM "+PROFILE)["results"]==[{"n":1600+len(pending_profiles)}]
+    assert b.query("SELECT COUNT(*) AS n FROM "+ADS)["results"]==[{"n":a.PREFIX+len(pending_ads)}]
+    return cold+len(pending_ads)+len(pending_profiles)
+
 def main():
     assert os.environ["CF_ACCOUNT_ID"]==b.ACCOUNT and os.environ["GITHUB_REPOSITORY"]=="antonina-katlinskaya/kufar-radar"
-    max_parts=int(os.environ.get("COMPACT_MAX_PARTS","4"))
-    assert 1<=max_parts<=6
+    remaining_mode=os.environ.get("COMPACT_REMAINING_ONLY")=="1"
+    paid=b.paid_window(datetime.now(timezone.utc))
+    max_parts=int(os.environ.get("COMPACT_MAX_PARTS","4")) if paid else min(6,int(os.environ.get("COMPACT_MAX_PARTS","4")))
+    assert 1<=max_parts<=(128 if remaining_mode and paid else 6)
     b.query=metered_query;b.import_native=metered_import
     target=b.api();assert target["name"]==b.TARGET_NAME and target["uuid"]==b.TARGET
     assert target["file_size"]<450_000_000
@@ -229,7 +273,15 @@ def main():
         assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
         _,_,_,objects,_=b.prepare(db,manifest)
         remote={(r["type"],r["name"],r["tbl_name"]) for r in b.query("SELECT type,name,tbl_name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name!='_cf_KV'")["results"]}
-        assert remote==objects|ARCHIVE_OBJECTS|BUCKET_OBJECTS,"Candidate schema not as expected"
+        expected_objects=objects|ARCHIVE_OBJECTS|BUCKET_OBJECTS
+        if remaining_mode:
+            import bir_ads_packed_candidate_copy as a
+            from bir_compact_hot_copy import LEDGER
+            expected_objects=expected_objects|{("table",t,t) for t in a.DDL}
+            if remote==expected_objects:
+                return report("waiting_hot_copy")
+            expected_objects.add(("table",LEDGER,LEDGER))
+        assert remote==expected_objects,"Candidate schema not as expected"
         verify_archive_inventory()
         direct=read_marks();inventory(direct)
         grouped=marks();bucket_inventory(grouped,sum(r["row_count"] for r in direct))
@@ -240,24 +292,34 @@ def main():
         planned={t:sum(x["rows"] for x in parts if x["table"]==t) for t in tables}
         assert sum(planned.values())+archived==manifest["source_rows"]
         ledger=read_ledger();sums=validate_ledger(ledger,parts,tables)
+        complementary=0
+        if remaining_mode:
+            assert sums[PROFILE]==1600 and sums[ADS]==24000
+            complementary=packed_hot_gate(db,profile_parts,profiles,archived,remote)
+            if complementary is None:
+                return report("waiting_hot_copy")
         # SQLite AUTOINCREMENT may add a sqlite_sequence write for every insert.
         # The original manifest counted row/index keys but omitted this overhead.
         autoincrement={r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND upper(sql) LIKE '%AUTOINCREMENT%'")}
         costs={x["part"]:x["estimated_row_and_index_writes"]+2+(x["rows"] if x["table"] in autoincrement else 0) for x in parts}
         done={r[0] for r in ledger if not r[3].startswith(PENDING)}
-        remaining_model=sum(costs[x["part"]] for x in parts if x["part"] not in done)
+        eligible=[x for x in parts if not remaining_mode or x["table"] not in (PROFILE,ADS)]
+        remaining_model=sum(costs[x["part"]] for x in eligible if x["part"] not in done)
         if validate_only:
-            verified=sum(r[4] for r in ledger if not r[3].startswith(PENDING))+archived
+            verified=sum(r[4] for r in ledger if not r[3].startswith(PENDING))+archived+complementary
             return report("validated_remaining_plan",snapshot_rows=manifest["source_rows"],verified_snapshot_rows=verified,archived_profiles=archived,remaining_snapshot_rows=manifest["source_rows"]-verified,remaining_write_model=remaining_model,planned_tables=planned,loaded_tables=sums)
         completed=[];status="batch_complete"
         for _ in range(max_parts):
             candidates=next_candidates(parts,ledger)
+            if remaining_mode:
+                candidates=[(part,pending) for part,pending in candidates if part["table"] not in (PROFILE,ADS)]
             if not candidates:
                 # A snapshot is only complete after total-count verification.
                 # Allow a later run if the read reserve does not permit the full audit.
                 if not allowed(0,sum(planned.values())+10000):
                     status="snapshot_loaded_count_audit_deferred";break
                 for t,n in planned.items():
+                    if remaining_mode and t in (PROFILE,ADS):continue
                     assert b.query("SELECT COUNT(*) AS n FROM "+p.q(t))["results"]==[{"n":n}]
                 status="snapshot_rows_verified";break
             selected=None
@@ -293,9 +355,9 @@ def main():
             completed.append({"part":part["part"],"table":part["table"],"rows":part["rows"]})
             print("COMPACT_VERIFIED",json.dumps({"part":part["part"],"usage":METER,"rows":part["rows"]}),flush=True)
             assert b.api()["file_size"]<450_000_000
-        verified=sum(r[4] for r in ledger if not r[3].startswith(PENDING))+archived
+        verified=sum(r[4] for r in ledger if not r[3].startswith(PENDING))+archived+complementary
         return report(status,new_verified_parts=completed,snapshot_rows=manifest["source_rows"],
                       verified_snapshot_rows=verified,archived_profiles=archived,planned_tables=planned,
                       loaded_tables=sums,remaining_snapshot_rows=manifest["source_rows"]-verified,
-                      candidate_size=b.api()["file_size"],remaining_write_model=sum(costs[x["part"]] for x in parts if x["part"] not in {r[0] for r in ledger if not r[3].startswith(PENDING)}),live_catchup_and_cutover="not_started")
+                      candidate_size=b.api()["file_size"],remaining_write_model=sum(costs[x["part"]] for x in eligible if x["part"] not in {r[0] for r in ledger if not r[3].startswith(PENDING)}),live_catchup_and_cutover="not_started")
 if __name__=="__main__":main()
