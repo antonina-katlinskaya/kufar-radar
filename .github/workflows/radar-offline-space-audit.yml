@@ -1,0 +1,110 @@
+name: Radar offline space and duplication audit
+on:
+  push:
+    branches: [radar-offline-space-audit-20261223]
+    paths: [".github/workflows/radar-offline-space-audit.yml"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.repository == 'antonina-katlinskaya/kufar-radar' && github.ref == 'refs/heads/radar-offline-space-audit-20261223'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install pysqlite3==0.6.0 cryptography
+      - name: Obtain previously verified encrypted backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh run view 51087233452 -R "$GITHUB_REPOSITORY" --json conclusion --jq '.conclusion' | grep -x success
+          gh run download 51087233452 -R "$GITHUB_REPOSITORY" -n radar-encrypted-backup -D radar-baseline
+      - name: Restore and test compression locally without any D1 requests
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os,json,gzip,hashlib,tempfile
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          import pysqlite3 as sqlite3
+          from radar.radar_raw_storage import pack_text,unpack_text,PREFIX
+          
+          tables=("kufar_ads","kufar_versions","bir_objects","bir_versions")
+          saved=Path("radar-baseline/radar-backup.enc").read_bytes()
+          assert saved[:4]==b"RDR1"
+          token=os.environ["CF_D1_API_TOKEN"]
+          key=hashlib.scrypt(token.encode(),salt=saved[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+          raw=gzip.decompress(AESGCM(key).decrypt(saved[20:32],saved[32:],b"radar-backup-v1"))
+          def check(db):
+              assert db.execute("PRAGMA integrity_check").fetchall()==[("ok",)]
+          def sizes(db,p):
+              return {"file_bytes":p.stat().st_size,"page_count":db.execute("PRAGMA page_count").fetchone()[0],"free_pages":db.execute("PRAGMA freelist_count").fetchone()[0],"page_size":db.execute("PRAGMA page_size").fetchone()[0]}
+          def footprint(db):
+              try:
+                  return [{"name":n,"bytes":v} for n,v in db.execute("SELECT name,SUM(pgsize) FROM dbstat GROUP BY name ORDER BY SUM(pgsize) DESC")]
+              except sqlite3.DatabaseError:
+                  return None
+          def digest_rows(db,t):
+              h=hashlib.sha256();count=0
+              for rid,value in db.execute("SELECT rowid,raw_json FROM "+t+" ORDER BY rowid"):
+                  decoded=unpack_text(value)
+                  b=json.dumps((rid,decoded),ensure_ascii=False,separators=(",",":")).encode("utf-8")
+                  h.update(len(b).to_bytes(8,"big"));h.update(b);count+=1
+              return count,h.hexdigest()
+          with tempfile.TemporaryDirectory() as tmp:
+              p=Path(tmp)/"radar.sqlite"
+              db=sqlite3.connect(p)
+              db.executescript(raw.decode("utf-8"));db.commit();check(db)
+              db.execute("VACUUM");before=sizes(db,p)
+              baseline_footprint=footprint(db)
+              stats={}
+              counts_before={r[0]:db.execute('SELECT COUNT(*) FROM "'+r[0].replace('"','""')+'"').fetchone()[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+              for t in tables:
+                  first=digest_rows(db,t)
+                  rows=packed=original_bytes=stored_bytes=already_packed=invalid=0
+                  duplicates=unique_bytes=0;seen=set();position=-1
+                  while True:
+                      page=db.execute("SELECT rowid,raw_json FROM "+t+" WHERE rowid>? ORDER BY rowid LIMIT 100",(position,)).fetchall()
+                      if not page:break
+                      for rid,value in page:
+                          rows+=1;position=rid
+                          if not isinstance(value,str):continue
+                          previous=unpack_text(value)
+                          payload=previous.encode("utf-8")
+                          original_bytes+=len(payload)
+                          identity=hashlib.sha256(payload).digest()
+                          if identity in seen:duplicates+=1
+                          else:seen.add(identity);unique_bytes+=len(payload)
+                          if value.startswith(PREFIX):already_packed+=1
+                          try:new=pack_text(value)
+                          except (ValueError,TypeError):new=value;invalid+=1
+                          assert unpack_text(new)==previous
+                          stored_bytes+=len(new.encode("utf-8"))
+                          if new!=value:
+                              db.execute("UPDATE "+t+" SET raw_json=? WHERE rowid=?",(new,rid));packed+=1
+                      db.commit()
+                  assert digest_rows(db,t)==first
+                  stats[t]={"rows":rows,"already_packed":already_packed,"newly_packed":packed,"original_raw_bytes":original_bytes,"stored_raw_bytes":stored_bytes,"duplicate_payload_rows":duplicates,"unique_unpacked_raw_bytes":unique_bytes,"invalid_unchanged":invalid,"raw_roundtrip_verified":True}
+              check(db)
+              before_vacuum=sizes(db,p)
+              db.execute("VACUUM");check(db)
+              after=sizes(db,p)
+              counts_after={t:db.execute('SELECT COUNT(*) FROM "'+t.replace('"','""')+'"').fetchone()[0] for t in counts_before}
+              assert counts_before==counts_after
+              report={"status":"offline_verified","source_backup_run":51087233452,"backup_sha256":hashlib.sha256(saved).hexdigest(),"backup_sql_bytes":len(raw),"restore_before_compression":before,"compressed_before_vacuum":before_vacuum,"compressed_after_vacuum":after,"baseline_footprint":baseline_footprint,"compressed_footprint":footprint(db),"tables":stats,"all_row_counts_preserved":True,"production_reads":0,"production_writes":0,"deletions":0}
+              db.close()
+          Path("radar-offline-space-report.json").write_text(json.dumps(report,indent=2))
+          print("RADAR_OFFLINE_SPACE_AUDIT",json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: radar-offline-space-report
+          path: radar-offline-space-report.json
+          retention-days: 14
+          if-no-files-found: error
