@@ -1,0 +1,49 @@
+name: Bir cutover - live control inventory
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-cutover-control-inventory.yml"]
+permissions:
+  contents: read
+  actions: write
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inventory actual schedulers and database routing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+        run: |
+          python - <<'PY'
+          import json,os,subprocess,urllib.request,urllib.error
+          repo=os.environ["GITHUB_REPOSITORY"]
+          original="d8dd0219-8070-4f48-980d-312eba26209e"
+          candidate="7a01f5dc-f5f3-4ce7-a341-86f2381f702a"
+          def gh(path):
+              return json.loads(subprocess.check_output(["gh","api",path],text=True))
+          workflows=gh("repos/"+repo+"/actions/workflows?per_page=100")["workflows"]
+          runs=gh("repos/"+repo+"/actions/runs?status=in_progress&per_page=100")["workflow_runs"]+gh("repos/"+repo+"/actions/runs?status=queued&per_page=100")["workflow_runs"]
+          print("WORKFLOWS",json.dumps([{"path":w["path"],"state":w["state"]} for w in workflows]))
+          print("ACTIVE",json.dumps([{"name":r["name"],"id":r["id"],"status":r["status"]} for r in runs]))
+          for var in ("CF_D1_DATABASE_ID",):
+              v=os.getenv(var,"")
+              print("ROUTE",var,"original" if v==original else "candidate" if v==candidate else "other" if v else "unset")
+          for name in ("CF_D1_API_TOKEN","CF_API_TOKEN","CF_WORKERS_API_TOKEN"):
+              token=os.getenv(name)
+              if not token:continue
+              for worker in ("bir-history-residential","kufar-bir-bridge"):
+                  url="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/workers/scripts/"+worker+"/settings"
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={"Authorization":"Bearer "+token}),timeout=15) as r:
+                          print("WORKER_READ",name,worker,r.status,json.load(r)["success"])
+                  except urllib.error.HTTPError as e:print("WORKER_READ",name,worker,e.code,False)
+          PY
+          git grep -l 'd8dd0219-8070-4f48-980d-312eba26209e' -- ':!*.lock' || true
