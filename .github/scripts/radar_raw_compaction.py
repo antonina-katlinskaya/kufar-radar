@@ -3,7 +3,7 @@
 No deletion, no schema changes, no modification of business fields. Requires
 an independently restored encrypted backup and the deployed transparent reader.
 """
-import json, os, sys
+import json, os, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
@@ -105,6 +105,7 @@ def main():
                     assert nchanged in (0,1)
                     if nchanged:committed.append(entry)
                     else:skipped+=1
+                time.sleep(0.75)  # Yield resources to the production Radar.
                 if committed:
                     marks=",".join("?" for _ in committed)
                     got={r["rid"]:r["raw_json"] for r in sql("SELECT rowid AS rid,raw_json FROM "+table+" WHERE rowid IN ("+marks+")",[r[0] for r in committed])["results"]}
@@ -114,6 +115,7 @@ def main():
             next_pos=str(page[-1]["rid"])
             checkpoint(key,pos,next_pos);pos=next_pos
             examined+=len(page)
+            time.sleep(0.5)
             if examined%1000==0:print("RADAR_RAW_PROGRESS",json.dumps({"table":table,"examined":examined,"compressed":changed,"bytes_saved":saved,"size":get_size(),"usage":METER}),flush=True)
             assert get_size()<510_000_000,"Unexpected database growth: stop"
         tables[table]=pos
