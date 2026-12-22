@@ -1,0 +1,56 @@
+name: Bir compact cutover - fresh reader parity
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-cutover-reader-parity.yml"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bir-compact-copy-candidate
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pysqlite3==0.6.0 cryptography
+      - name: Obtain verified cutover delta and its exact source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh run view 51161557375 -R "$GITHUB_REPOSITORY" --json conclusion --jq '.conclusion' | grep -x success
+          gh run download 51161557375 -R "$GITHUB_REPOSITORY" -n bir-cutover-delta-report -D sync
+          mv sync/bir-cutover-delta-report.json sync/bir-live-delta-report.json
+          gh run download 51157937826 -R "$GITHUB_REPOSITORY" -n bir-cutover-fresh-encrypted-backup -D fresh
+      - name: Repeat established read-only business parity with exact fresh snapshot
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          PYTHONPATH=.github/scripts python - <<'PY'
+          import json
+          from pathlib import Path
+          import bir_candidate_runtime_smoke as smoke
+          report=json.loads(Path("sync/bir-live-delta-report.json").read_text())
+          assert report["status"]=="delta_verified"
+          assert report["verified_batches"]==report["total_batches"]==35
+          assert report["verified_changed_or_inserted_rows"]==6151
+          assert report["production_writes"]==0
+          assert report["synced_export_sha256"]=="b89009b51aba9427407fb24bb3fcba9cb6346f8623404c4c18156d5d2358b86c"
+          smoke.d.NEW_SHA=report["synced_export_sha256"]
+          smoke.main()
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bir-cutover-reader-parity
+          path: bir-runtime-smoke.json
+          retention-days: 14
+          if-no-files-found: error
