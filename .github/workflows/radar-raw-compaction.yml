@@ -62,7 +62,7 @@ jobs:
               if any(a["name"]=="radar-raw-compaction-report" and not a["expired"] for a in old):
                   subprocess.check_call(["gh","run","download",str(r["databaseId"]),"-R",repo,"-n","radar-raw-compaction-report","-D","/tmp/previous-radar-raw"])
                   data=json.load(open("/tmp/previous-radar-raw/radar-raw-compaction-report.json"))
-                  if data["compressed_and_verified"]>=100 and data["after"]<=data["before"]+2_000_000:limit=15000
+                  if data["compressed_and_verified"]>=100 and data["after"]<=data["before"]+2_000_000:limit=20000
                   break
           finish(True,"Verified backup, live reader and paced migration approved",limit)
           PY
