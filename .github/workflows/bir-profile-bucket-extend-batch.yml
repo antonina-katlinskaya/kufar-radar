@@ -1,6 +1,8 @@
 name: Bir profile archive - append remaining unreferenced buckets
 on:
   workflow_dispatch:
+  issue_comment:
+    types: [created]
 permissions:
   contents: read
   actions: read
@@ -9,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   extend:
-    if: github.repository == 'antonina-katlinskaya/kufar-radar' && github.ref == 'refs/heads/main'
+    if: github.repository == 'antonina-katlinskaya/kufar-radar' && github.ref == 'refs/heads/main' && (github.event_name != 'issue_comment' || (github.event.issue.pull_request && github.event.comment.body == '/run-bir-profile-bucket-extension' && github.event.comment.user.login == 'antonina-katlinskaya'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
