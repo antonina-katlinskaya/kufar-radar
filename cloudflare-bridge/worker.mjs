@@ -28,10 +28,12 @@ async function mergePackedAds(db, ids, previous, enabled) {
   for (const [id, row] of archived) previous.set(id, row);
 }
 
-function restorePackedAd(db, old, patch = {}) {
+export function restorePackedAd(db, old, patch = {}) {
   const row = {...old, ...patch};
-  return db.prepare('INSERT INTO kufar_ads_live(rowid,ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-    .bind(row.rowid,row.ad_id,row.profile_id,row.observed_at,row.list_time,row.price_eur,row.price_byn,row.area,row.rooms,row.floor,row.address,row.title,row.url,row.raw_json,row.first_seen,row.last_seen,row.present);
+  // The immutable archive retains original rowid; SQLite may have reused it
+  // for a different hot record. Rehydrate by stable ad_id, allocating a new rowid.
+  return db.prepare('INSERT INTO kufar_ads_live(ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .bind(row.ad_id,row.profile_id,row.observed_at,row.list_time,row.price_eur,row.price_byn,row.area,row.rooms,row.floor,row.address,row.title,row.url,row.raw_json,row.first_seen,row.last_seen,row.present);
 }
 function yearBuilt(raw) {
   const value=param(raw?.ad_parameters,'year_built');

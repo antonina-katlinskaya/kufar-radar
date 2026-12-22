@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {gzipSync} from "node:zlib";
 import {createHash} from "node:crypto";
 import {adFingerprint,lookupPackedAds,packedAdsFields} from "./packed-ads-archive.mjs";
+import {restorePackedAd} from "./worker.mjs";
 
 const row=(id,profile="11093294")=>[
   Number(id),String(id),profile,"2026-12-18T00:00:00Z",null,100000,350000,48.6,1,5,
@@ -72,4 +73,10 @@ test("checksum corruption fails closed",async()=>{
     }
   };
   await assert.rejects(()=>lookupPackedAds(broken,["123456"]),/checksum mismatch/);
+});
+
+test("rehydration allocates a new rowid instead of colliding with newer hot rows",()=>{
+  const old=Object.fromEntries(packedAdsFields.map((k,i)=>[k,row("123456")[i]]));
+  const db={prepare(sql){assert.ok(!sql.includes("(rowid,"));return {bind(...params){assert.equal(params.length,16);assert.equal(params[0],old.ad_id);assert.equal(params.at(-3),old.first_seen);assert.equal(params.at(-1),1);return params;}};}};
+  restorePackedAd(db,old,{present:1});
 });
