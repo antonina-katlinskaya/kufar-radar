@@ -1,6 +1,9 @@
 name: Bir compact copy - read-only runtime parity
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-candidate-runtime-smoke.yml"]
   workflow_run:
     workflows: ["Bir compact copy - audited incremental sync"]
     types: [completed]
