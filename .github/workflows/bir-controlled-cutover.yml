@@ -1,0 +1,453 @@
+name: Bir cutover - controlled maintenance
+on:
+  workflow_dispatch:
+  push:
+    branches: [bir-compact-cutover-staged-20261223]
+    paths: [".github/workflows/bir-controlled-cutover.yml"]
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: bir-compact-copy-candidate
+  cancel-in-progress: false
+jobs:
+  preflight:
+    if: github.ref == 'refs/heads/bir-compact-cutover-staged-20261223' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install pysqlite3==0.6.0 cryptography
+      - name: Obtain the exact original archive baseline and last verified candidate baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh run view 51182862293 -R "$GITHUB_REPOSITORY" --json conclusion --jq '.conclusion' | grep -x success
+          gh run download 51182862293 -R "$GITHUB_REPOSITORY" -n bir-final-catchup-report -D sync
+          gh run download 50226566119 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D original
+          gh run download 51181124271 -R "$GITHUB_REPOSITORY" -n bir-cutover-fresh-encrypted-backup -D baseline
+      - name: Guarded pause of source writers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
+        run: |
+          cat > /tmp/bir_cutover_control.py <<'PY'
+          import json,os,sys,time,subprocess,urllib.request
+          from pathlib import Path
+          root="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]
+          repo=os.environ["GITHUB_REPOSITORY"]
+          source="d8dd0219-8070-4f48-980d-312eba26209e"
+          target="7a01f5dc-f5f3-4ce7-a341-86f2381f702a"
+          oldhead="9b16a5c40d1159241e17da6e25f5e1e41c9c025e"
+          newhead="85c3544cc27751be116c17386b78d3e0a648dd02"
+          workers=["bir-history-residential","kufar-bir-bridge"]
+          pause=["bir-history.yml","radar.yml","bir-detail-nightly.yml","bir-cold-offload-scheduled.yml","maintenance-recovery.yml","bir-backup.yml","realt-scheduled-owner.yml"]
+          path=Path("cutover-control.json")
+          def gh(p,m="GET",args=()):
+              s=subprocess.check_output(["gh","api","--method",m,"repos/"+repo+"/"+p,*args],text=True)
+              return json.loads(s) if s.strip() else {}
+          def cf(p,m="GET",data=None,worker=False,raw=False):
+              headers={"Authorization":"Bearer "+os.environ["CF_WORKERS_API_TOKEN" if worker else "CF_D1_API_TOKEN"]}
+              if data is not None:
+                  if isinstance(data,bytes):headers["Content-Type"]="multipart/form-data; boundary=bircutover20261223"
+                  else:data=json.dumps(data).encode();headers["Content-Type"]="application/json"
+              with urllib.request.urlopen(urllib.request.Request(root+p,data=data,headers=headers,method=m),timeout=40) as r:b=r.read()
+              if raw:return b
+              z=json.loads(b);assert z["success"],str(z.get("errors",[]));return z["result"]
+          def query(db,sql=None,batch=None):
+              out=cf("/d1/database/"+db+"/query","POST",{"sql":sql} if batch is None else {"batch":[{"sql":x} for x in batch]})
+              assert all(r["success"] for r in out)
+              return out
+          def schema(db):return query(db,"SELECT type,name,sql FROM sqlite_schema WHERE type IN ('trigger','view') ORDER BY type,name")[0]["results"]
+          def bookmark():return cf("/d1/database/"+source+"/time_travel/bookmark")["bookmark"]
+          def wp(n,p):return "/workers/scripts/"+n+"/"+p
+          def settings(n):return cf(wp(n,"settings"),worker=True)
+          def route(n,db,archive):
+              bindings=[]
+              for b in settings(n)["bindings"]:
+                  if b["name"]=="BIR_DB":bindings.append({"name":"BIR_DB","type":"d1","id":db})
+                  elif b["name"]!="BIR_ADS_ARCHIVE_ENABLED":bindings.append({"name":b["name"],"type":"inherit"})
+              if n=="kufar-bir-bridge" and archive:bindings.append({"name":"BIR_ADS_ARCHIVE_ENABLED","type":"plain_text","text":"1"})
+              payload=json.dumps({"bindings":bindings})
+              data=("--bircutover20261223\r\nContent-Disposition: form-data; name=\"settings\"\r\nContent-Type: application/json\r\n\r\n"+payload+"\r\n--bircutover20261223--\r\n").encode()
+              cf(wp(n,"settings"),"PATCH",data,worker=True)
+              assert any(b["name"]=="BIR_DB" and (b.get("id") or b.get("database_id"))==db for b in settings(n)["bindings"])
+          def save(st):path.write_text(json.dumps(st))
+          def restore_schema(st):
+              got=schema(target);assert all(x in st["schema"] for x in got)
+              missing=[x["sql"] for x in st["schema"] if x not in got]
+              if missing:query(target,batch=missing)
+              assert schema(target)==st["schema"]
+          phase=sys.argv[1]
+          if phase=="freeze":
+              assert gh("git/ref/heads/main")["object"]["sha"]==oldhead
+              ss=schema(source);assert ss==schema(target) and len(ss)==11
+              code=cf("/workers/scripts/kufar-bir-bridge",worker=True,raw=True)
+              assert b"BIR_ADS_ARCHIVE_ENABLED" in code and b"kufar_ads_cold_blocks" in code,"Deployed bridge lacks archive reader; no freeze"
+              st={"schema":ss,"workflows":[],"schedules":{},"switched":False,"route_attempted":False}
+              for n in workers:
+                  assert any(b["name"]=="BIR_DB" and (b.get("id") or b.get("database_id"))==source for b in settings(n)["bindings"])
+                  st["schedules"][n]=[{"cron":x["cron"]} for x in cf(wp(n,"schedules"),worker=True)["schedules"]]
+              for p in pause:
+                  if gh("actions/workflows/"+p)["state"]=="active":st["workflows"].append(p)
+              save(st)
+              for p in st["workflows"]:gh("actions/workflows/"+p+"/disable","PUT")
+              for n in workers:cf(wp(n,"schedules"),"PUT",[],worker=True)
+              for n in workers:assert not cf(wp(n,"schedules"),worker=True)["schedules"]
+              until=time.monotonic()+180
+              while time.monotonic()<until:
+                  active=[]
+                  for status in ("queued","in_progress","waiting","pending"):
+                      active.extend(r for r in gh("actions/runs?status="+status+"&per_page=100")["workflow_runs"] if r["path"].split("/")[-1].split("@")[0] in pause)
+                  if not active:break
+                  time.sleep(10)
+              else:raise RuntimeError("Writers still running; restore schedules")
+              bm=bookmark();time.sleep(90);assert bookmark()==bm,"Source writes continued after pause"
+              st["frozen_bookmark"]=bm;save(st);print("SOURCE_QUIESCENT",flush=True)
+          elif phase=="prepare":
+              st=json.loads(path.read_text());assert bookmark()==st["frozen_bookmark"]
+              assert schema(target)==st["schema"]
+              query(target,batch=["DROP "+x["type"].upper()+' "'+x["name"]+'"' for x in st["schema"]])
+              assert not schema(target)
+          elif phase=="switch":
+              st=json.loads(path.read_text());restore_schema(st)
+              assert bookmark()==st["frozen_bookmark"]
+              assert json.loads(Path("bir-cutover-delta-report.json").read_text())["status"]=="delta_verified"
+              assert gh("git/ref/heads/main")["object"]["sha"]==oldhead
+              st["route_attempted"]=True;save(st)
+              for n in workers:route(n,target,True)
+              assert bookmark()==st["frozen_bookmark"]
+              gh("git/refs/heads/main","PATCH",("-f","sha="+newhead,"-F","force=false"))
+              assert gh("git/ref/heads/main")["object"]["sha"]==newhead
+              st["switched"]=True;save(st);print("CUTOVER_ROUTED",flush=True)
+          elif phase=="cleanup" and path.exists():
+              st=json.loads(path.read_text());current=gh("git/ref/heads/main")["object"]["sha"]
+              if current==newhead:st["switched"]=True
+              elif current!=oldhead:raise RuntimeError("Unexpected main; no mixed writer restart")
+              if not st["switched"] and st["route_attempted"]:
+                  for n in workers:route(n,source,False)
+              restore_schema(st)
+              for n in workers:cf(wp(n,"schedules"),"PUT",st["schedules"][n],worker=True)
+              for p in st["workflows"]:
+                  if st["switched"] and p in ("bir-cold-offload-scheduled.yml","maintenance-recovery.yml"):continue
+                  gh("actions/workflows/"+p+"/enable","PUT")
+              print("CUTOVER_STATUS",json.dumps({"switched":st["switched"],"schedules_restored":True,"old_database_preserved":True}),flush=True)
+          
+          PY
+          python /tmp/bir_cutover_control.py freeze
+      - name: Export and verify encrypted backup
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          BIR_D1_DATABASE_ID: d8dd0219-8070-4f48-980d-312eba26209e
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request,time,gzip,hashlib
+          import pysqlite3 as sqlite3
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          assert os.environ["BIR_D1_DATABASE_ID"]=="d8dd0219-8070-4f48-980d-312eba26209e"
+          token=os.environ["CF_D1_API_TOKEN"]
+          assert len(token)>=24
+          url="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database/"+os.environ["BIR_D1_DATABASE_ID"]+"/export"
+          body={"output_format":"polling","dump_options":{"compatibility":"sqlite3_cli_only"}}
+          for _ in range(180):
+              req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=60) as r: d=json.load(r)
+              assert d["success"]
+              result=d["result"]
+              if result["status"]=="complete": break
+              assert result["status"]=="active"
+              body["current_bookmark"]=result["at_bookmark"]
+              time.sleep(3)
+          else: raise RuntimeError("Export timed out")
+          with urllib.request.urlopen(result["result"]["signed_url"],timeout=180) as r: raw=r.read()
+          if raw.startswith(b"\x1f\x8b"): raw=gzip.decompress(raw)
+          salt=os.urandom(16); nonce=os.urandom(12)
+          key=hashlib.scrypt(token.encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+          encrypted=b"BIR1"+salt+nonce+AESGCM(key).encrypt(nonce,gzip.compress(raw),b"bir-backup-v1")
+          with open("bir-backup.enc","wb") as f: f.write(encrypted)
+          with open("bir-backup.enc","rb") as f: saved=f.read()
+          restored=gzip.decompress(AESGCM(key).decrypt(saved[20:32],saved[32:],b"bir-backup-v1"))
+          assert restored==raw
+          db=sqlite3.connect(":memory:")
+          db.executescript(restored.decode("utf-8"))
+          assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+          for table in ("bir_objects","bir_events","bir_scans","kufar_ads_live","kufar_bridge_events"):
+              count=db.execute("SELECT COUNT(*) FROM "+table).fetchone()[0]
+              assert count>0
+              print(table,count)
+          print("Encrypted backup restored and integrity verified")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bir-cutover-fresh-encrypted-backup
+          path: bir-backup.enc
+          retention-days: 7
+          if-no-files-found: error
+      - name: Compare latest export with candidate baseline and check packed historical identities
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          PYTHONPATH=.github/scripts python - <<'PY'
+          import hashlib,json,os,tempfile
+          from pathlib import Path
+          import bir_live_delta_plan as d
+          import bir_compact_copy_plan as p
+
+          report=json.loads(Path("sync/bir-cutover-delta-report.json").read_text())
+          assert report["status"]=="delta_verified" and report["synced_export_sha256"]=="e7c28b6688a22e00a635425990ae041586e1a5614bd2af30e89e6676fa1d516d"
+          assert report["verified_batches"]==report["total_batches"]
+          fresh_sha=hashlib.sha256(Path("bir-backup.enc").read_bytes()).hexdigest()
+          def stamp(db):
+              return db.execute("SELECT MAX(checked_at) FROM bir_scans WHERE status='ok'").fetchone()[0]
+          with tempfile.TemporaryDirectory() as t:
+              root=Path(t)
+              baseline=d.restore("baseline/bir-backup.enc",root/"baseline.sqlite","e7c28b6688a22e00a635425990ae041586e1a5614bd2af30e89e6676fa1d516d")
+              fresh=d.restore("bir-backup.enc",root/"fresh.sqlite",fresh_sha)
+              original=d.restore("original/bir-backup.enc",root/"original.sqlite",d.OLD_SHA)
+              assert stamp(fresh)>=stamp(baseline), "No newer successful Bir scan in fresh export"
+              baseline.execute("ATTACH DATABASE ? AS fresh",(str(root/"fresh.sqlite"),))
+              original.execute("ATTACH DATABASE ? AS fresh",(str(root/"fresh.sqlite"),))
+              a={(kind,n):ddl for kind,n,_,ddl in p.schema(baseline)}
+              z={(kind,n):ddl for kind,n,_,ddl in p.schema(fresh)}
+              changes=[{"type":kind,"name":n,"change":"added" if (kind,n) not in a else "removed" if (kind,n) not in z else "changed"} for kind,n in sorted(set(a)|set(z)) if a.get((kind,n))!=z.get((kind,n))]
+              tables=sorted(n for kind,n in set(a)&set(z) if kind=="table")
+              rows=[d.table_diff(baseline,fresh,t) for t in tables]
+              impact=d.archive_impact(original)
+              out={"status":"fresh_delta_inventory_verified","baseline_scan":stamp(baseline),"fresh_scan":stamp(fresh),"baseline_sha256":"e7c28b6688a22e00a635425990ae041586e1a5614bd2af30e89e6676fa1d516d","fresh_export_sha256":fresh_sha,"schema_changes":changes,"tables":rows,"archive_impact":impact,"production_writes":0,"candidate_writes":0,"cutover":"not_performed"}
+              Path("bir-cutover-preflight.json").write_text(json.dumps(out,indent=2))
+              print("BIR_CUTOVER_PREFLIGHT",json.dumps(out),flush=True)
+              baseline.close();original.close();fresh.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('bir-cutover-preflight.json') != ''
+        with:
+          name: bir-cutover-preflight-report
+          path: bir-cutover-preflight.json
+          retention-days: 14
+
+      - name: Verify frozen source and prepare isolated candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
+        run: python /tmp/bir_cutover_control.py prepare
+      - name: Synchronize verified new changes to isolated candidate only
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          COMPACT_PAID_WINDOW: "2026-12-22"
+        run: |
+          set -eu
+          mkdir -p old fresh preflight prior
+          cp baseline/bir-backup.enc old/bir-backup.enc
+          cp bir-backup.enc fresh/bir-backup.enc
+          cp bir-cutover-preflight.json preflight/bir-cutover-preflight.json
+          cp sync/bir-cutover-delta-report.json prior/bir-live-delta-report.json
+          export FINAL_FRESH_SHA="$(sha256sum fresh/bir-backup.enc | cut -d' ' -f1)"
+          cat > /tmp/final_catchup.py <<'PY'
+          """Catch up the isolated candidate from its prior verified snapshot to the fresh cutover preflight.
+          
+          Only candidate D1 mutations, no source changes, no triggers or cutover.
+          Restartable ledger with pending readback; deterministic snapshot identity.
+          """
+          import json,os,tempfile
+          from pathlib import Path
+          from datetime import datetime,timezone
+          import bir_compact_copy_bootstrap as b
+          import bir_compact_copy_plan as p
+          import bir_compact_copy_continue as c
+          import bir_live_delta_plan as d
+          
+          BASE_SHA="e7c28b6688a22e00a635425990ae041586e1a5614bd2af30e89e6676fa1d516d"
+          FRESH_SHA=os.environ["FINAL_FRESH_SHA"]
+          LEDGER="bir_cutover_switch_delta_progress"
+          DDL="CREATE TABLE bir_cutover_switch_delta_progress(batch_id INTEGER PRIMARY KEY,table_name TEXT NOT NULL,digest TEXT NOT NULL,source_sha256 TEXT NOT NULL,target_sha256 TEXT NOT NULL,row_count INTEGER NOT NULL,verified INTEGER NOT NULL CHECK(verified IN(0,1)))"
+          CHUNK=256
+          COLS=("batch_id","table_name","digest","source_sha256","target_sha256","row_count","verified")
+          ARCHIVES={"kufar_profiles":240622,"kufar_ads_live":12519}
+          
+          def select_columns(alias,cols):
+              return ",".join(alias+"."+p.q(k) for k in cols)
+          def plan(old,fresh):
+              changes=[]
+              metadata={}
+              for typ,t,_,_ in p.schema(old):
+                  if typ!="table":continue
+                  info=d.table_diff(old,fresh,t)
+                  assert not info.get("schema_changed") and not info["missing_in_new"]
+                  assert info["rowid_moved"]==0 or t=="service_state"
+                  fields,keys,fp,nidx=p.shape(old,t)
+                  assert "rowid" in fp
+                  name=p.q(t)
+                  join=" AND ".join("o."+p.q(k)+" IS n."+p.q(k) for k in info["keys"])
+                  cond=" OR ".join("(o."+p.q(k)+" IS NOT n."+p.q(k)+" OR typeof(o."+p.q(k)+")<>typeof(n."+p.q(k)+"))" for k in fp)
+                  src_fields=select_columns("n",fields)
+                  full_new=list(old.execute("SELECT "+src_fields+","+select_columns("n",fp)+" FROM fresh."+name+" n LEFT JOIN main."+name+" o ON "+join+" WHERE o.rowid IS NULL ORDER BY n.rowid"))
+                  updates=list(old.execute("SELECT "+src_fields+","+select_columns("n",fp)+","+select_columns("o",fp)+" FROM fresh."+name+" n JOIN main."+name+" o ON "+join+" WHERE "+cond+" ORDER BY n.rowid"))
+                  assert len(full_new)==info["inserted"]
+                  assert len(updates)>=info["changed"] and len(updates)<=info["changed"]+info["rowid_moved"]
+                  metadata[t]=info
+                  def split(row):
+                      return tuple(row[:len(fields)]),tuple(row[len(fields):len(fields)+len(fp)]),tuple(row[len(fields)+len(fp):])
+                  if t=="service_state" and info["rowid_moved"]:
+                      old_values=list(p.ordered(old,t,fp,["rowid"]))
+                      new_values=list(p.ordered(fresh,t,fp,["rowid"]))
+                      writable=list(p.ordered(fresh,t,fields,["rowid"]))
+                      lines=["DELETE FROM "+name]+c.insert_lines(t,fields,writable)
+                      changes.append((t,fp,lines,old_values,new_values,4*len(new_values)*(1+nidx)+50,True))
+                      continue
+                  inserts=[split(r) for r in full_new]
+                  changed=[split(r) for r in updates]
+                  for group,is_insert in ((inserts,True),(changed,False)):
+                      for off in range(0,len(group),CHUNK):
+                          batch=group[off:off+CHUNK]
+                          expected=[r[1] for r in batch]
+                          prior=[] if is_insert else [r[2] for r in batch]
+                          if is_insert:
+                              lines=c.insert_lines(t,fields,[r[0] for r in batch])
+                          else:
+                              lines=[]
+                              for vals,new,prev in batch:
+                                  rid=prev[fp.index("rowid")]
+                                  assert rid==new[fp.index("rowid")]
+                                  assignments=",".join(p.q(k)+"="+p.literal(v) for k,v in zip(fields,vals) if k!="rowid" and k not in info["keys"])
+                                  assert assignments
+                                  lines.append("UPDATE "+name+" SET "+assignments+" WHERE rowid="+str(rid))
+                              assert all(len(x.encode())<p.MAX_SQL_BYTES for x in lines)
+                          changes.append((t,fp,lines,prior,expected,len(batch)*(2+2*nidx)+5,False))
+              return changes,metadata
+          
+          def verify(batch,after):
+              t,fp,lines,prior,expected,cost,whole=batch
+              match=expected if after else prior
+              keys=[r[fp.index("rowid")] for r in expected]
+              names=["c"+str(i) for i in range(len(fp))]
+              cols=",".join(p.q(col)+" AS "+p.q(alias) for col,alias in zip(fp,names))
+              prefix="SELECT "+cols+" FROM "+p.q(t)
+              if whole:
+                  rows=b.query(prefix+" ORDER BY rowid")["results"]
+                  got=[tuple(r[k] for k in names) for r in rows]
+              else:
+                  got=[]
+                  for pos in range(0,len(keys),40):
+                      ids=keys[pos:pos+40]
+                      rows=b.query(prefix+" WHERE rowid IN ("+",".join("?" for _ in ids)+") ORDER BY rowid",ids)["results"]
+                      got.extend(tuple(r[k] for k in names) for r in rows)
+              assert got==match, "Candidate delta row mismatch: "+t
+          
+          def main():
+              assert os.environ["CF_ACCOUNT_ID"]==b.ACCOUNT and os.environ["GITHUB_REPOSITORY"]=="antonina-katlinskaya/kufar-radar"
+              target=b.api()
+              assert target["uuid"]==b.TARGET and target["name"]==b.TARGET_NAME and target["file_size"]<450_000_000
+              # Remote query and import are bound only to the isolated candidate.
+              b.query=c.metered_query;b.import_native=c.metered_import
+              assert b.paid_window(datetime.now(timezone.utc)), "Paid migration window not enabled"
+              assert c.allowed(0,50000), "Quota reserve gate blocked import"
+              with tempfile.TemporaryDirectory() as tmp:
+                  old=d.restore("old/bir-backup.enc",Path(tmp)/"old.sqlite",BASE_SHA)
+                  fresh=d.restore("fresh/bir-backup.enc",Path(tmp)/"fresh.sqlite",FRESH_SHA)
+                  old.execute("ATTACH DATABASE ? AS fresh",(str(Path(tmp)/"fresh.sqlite"),))
+                  preflight=json.loads(Path("preflight/bir-cutover-preflight.json").read_text())
+                  assert preflight["status"]=="fresh_delta_inventory_verified"
+                  assert preflight["baseline_sha256"]==BASE_SHA and preflight["fresh_export_sha256"]==FRESH_SHA
+                  assert preflight["production_writes"]==preflight["candidate_writes"]==0
+                  assert all(v==0 for v in preflight["archive_impact"].values()),"Archive change requires special catch-up"
+                  prior_report=json.loads(Path("prior/bir-live-delta-report.json").read_text())
+                  assert prior_report["status"]=="delta_verified" and prior_report["synced_export_sha256"]==BASE_SHA
+                  assert prior_report["verified_batches"]==prior_report["total_batches"]
+                  old_schema={(typ,n):ddl for typ,n,_,ddl in p.schema(old)}
+                  new_schema={(typ,n):ddl for typ,n,_,ddl in p.schema(fresh)}
+                  assert old_schema==new_schema
+                  changes,metadata=plan(old,fresh)
+                  assert sum(v["old_rows"] for v in metadata.values())==637185
+                  assert metadata=={v["table"]:v for v in preflight["tables"]}
+                  assert len(changes)<250
+                  objects={(typ,n,table) for typ,n,table,_ in p.schema(old) if typ in ("table","index")}
+                  import bir_ads_packed_candidate_copy as a
+                  from bir_compact_hot_copy import LEDGER as HOT
+                  required=objects|c.ARCHIVE_OBJECTS|c.BUCKET_OBJECTS|{("table",t,t) for t in a.DDL}|{("table",HOT,HOT),("table","bir_compact_copy_progress","bir_compact_copy_progress")}
+                  remote={(r["type"],r["name"],r["tbl_name"]) for r in b.query("SELECT type,name,tbl_name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name!='_cf_KV'")["results"]}
+                  ledger_obj=("table",LEDGER,LEDGER)
+                  assert remote in (required|{("table","bir_live_delta_progress","bir_live_delta_progress"),("table","bir_cutover_delta_progress","bir_cutover_delta_progress"),("table","bir_cutover_final_delta_progress","bir_cutover_final_delta_progress")},required|{("table","bir_live_delta_progress","bir_live_delta_progress"),("table","bir_cutover_delta_progress","bir_cutover_delta_progress"),("table","bir_cutover_final_delta_progress","bir_cutover_final_delta_progress"),ledger_obj})
+                  def mark(i,verified):
+                      t,fp,lines,prior,expected,cost,whole=changes[i]
+                      return (i,t,b.sha(b.sql_bytes(lines)),BASE_SHA,FRESH_SHA,len(expected),verified)
+                  def marks():
+                      return [tuple(r[k] for k in COLS) for r in b.query("SELECT "+",".join(COLS)+" FROM "+LEDGER+" ORDER BY batch_id")["results"]]
+                  if ledger_obj not in remote:
+                      # The immutable snapshot was independently verified by the last transfer.
+                      assert 310775808<=int(target["file_size"])<=311000000,"Unexpected candidate baseline size"
+                      for t,info in metadata.items():
+                          assert b.query("SELECT COUNT(*) AS n FROM "+p.q(t))["results"]==[{"n":info["old_rows"]-ARCHIVES.get(t,0)}]
+                      assert c.allowed(30,10000)
+                      b.import_native(b.sql_bytes([DDL]))
+                  current=marks()
+                  assert len(current)<=len(changes) and all(r in (mark(i,0),mark(i,1)) for i,r in enumerate(current)) and all(r[-1]==1 for r in current[:-1])
+                  status="batch_limit"
+                  for _ in range(128):
+                      pending=bool(current and current[-1][-1]==0)
+                      i=len(current)-int(pending)
+                      if i==len(changes):status="delta_verified";break
+                      batch=changes[i]
+                      if not c.allowed(2 if pending else batch[5]+2,30000):status="quota_stop";break
+                      if not pending:
+                          verify(batch,False)
+                          if not c.allowed(batch[5]+2,30000):status="quota_stop";break
+                          meta=b.import_native(b.sql_bytes(batch[2]+["INSERT INTO "+LEDGER+" VALUES("+",".join(map(p.literal,mark(i,0)))+")"]))
+                          assert meta["rows_written"]<=batch[5]+1,"Unexpected cost, resume pending verification"
+                          current.append(mark(i,0))
+                          assert marks()==current
+                      verify(batch,True)
+                      ack=b.query("UPDATE "+LEDGER+" SET verified=1 WHERE batch_id=? AND verified=0",(i,))
+                      assert ack["meta"]["changes"]==1
+                      current[i]=mark(i,1)
+                      assert marks()==current
+                      assert b.api()["file_size"]<450_000_000
+                      if (i+1)%10==0:print("BIR_DELTA_PROGRESS",i+1,len(changes),c.METER,flush=True)
+                  if len(current)==len(changes) and all(r[-1] for r in current):
+                      if c.allowed(1000,sum(v["new_rows"] for v in metadata.values())+10000):
+                          for t,info in metadata.items():
+                              assert b.query("SELECT COUNT(*) AS n FROM "+p.q(t))["results"]==[{"n":info["new_rows"]-ARCHIVES.get(t,0)}]
+                          status="delta_verified"
+                      else:status="final_count_audit_deferred"
+                  out={"status":status,"baseline_run":51181124271,"synced_export_run":int(os.environ["GITHUB_RUN_ID"]),"synced_export_sha256":FRESH_SHA,"verified_batches":sum(1 for r in current if r[-1]),"total_batches":len(changes),"verified_changed_or_inserted_rows":sum(r[5] for r in current if r[-1]),"latest_logical_rows":sum(v["new_rows"] for v in metadata.values()),"candidate_size":b.api()["file_size"],"candidate_usage":c.METER,"production_writes":0,"cutover":"not_performed"}
+                  Path("bir-cutover-delta-report.json").write_text(json.dumps(out,indent=2))
+                  print("BIR_CUTOVER_DELTA",json.dumps(out),flush=True)
+                  old.close();fresh.close()
+          if __name__=="__main__":main()
+          
+          PY
+          PYTHONPATH=.github/scripts python /tmp/final_catchup.py
+          test -f bir-cutover-delta-report.json
+          python -c 'import json; assert json.load(open("bir-cutover-delta-report.json"))["status"]=="delta_verified"'
+      - name: Restore protection and switch verified routing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
+        run: python /tmp/bir_cutover_control.py switch
+      - name: Always restore schedules and recover from incomplete switch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_WORKERS_API_TOKEN: ${{ secrets.CF_WORKERS_API_TOKEN }}
+        run: |
+          if [ -f /tmp/bir_cutover_control.py ]; then python /tmp/bir_cutover_control.py cleanup; fi
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('bir-cutover-delta-report.json') != ''
+        with:
+          name: bir-controlled-cutover-report
+          path: bir-cutover-delta-report.json
+          retention-days: 14
