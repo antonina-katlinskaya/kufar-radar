@@ -122,6 +122,22 @@ jobs:
                                   print("QUEUED_SCHEDULE_CANCEL_REQUESTED",rid,flush=True)
                               except subprocess.CalledProcessError:
                                   print("CANCEL_RETRY_OR_WRITER_STARTED",rid,flush=True)
+                                  # A single known orphan from October has no jobs or artifacts.
+                                  # Do not ignore a queued writer: remove it through GitHub only
+                                  # after checking its exact identity and disabled workflow.
+                                  if rid==37655538588 and r.get("created_at")=="2026-10-07T16:57:32Z" and r.get("event")=="schedule" and r.get("status")=="queued" and not jobs and r["path"].split("/")[-1].split("@")[0]=="bir-history.yml":
+                                      try:
+                                          gh("actions/runs/"+str(rid)+"/force-cancel","POST")
+                                          cancellation_requested.add(rid)
+                                          print("ORPHAN_FORCE_CANCEL_REQUESTED",rid,flush=True)
+                                      except subprocess.CalledProcessError:
+                                          fresh=gh("actions/runs/"+str(rid))
+                                          assert fresh["status"]=="queued" and fresh["event"]=="schedule" and fresh["created_at"]=="2026-10-07T16:57:32Z"
+                                          assert gh("actions/workflows/bir-history.yml")["state"]!="active"
+                                          assert not gh("actions/runs/"+str(rid)+"/jobs?per_page=100")["jobs"]
+                                          assert not gh("actions/runs/"+str(rid)+"/artifacts?per_page=100")["artifacts"]
+                                          gh("actions/runs/"+str(rid),"DELETE")
+                                          print("EMPTY_ORPHAN_RUN_METADATA_REMOVED",rid,flush=True)
                   if not active:break
                   time.sleep(10)
               else:raise RuntimeError("Writers still running; restore schedules")
