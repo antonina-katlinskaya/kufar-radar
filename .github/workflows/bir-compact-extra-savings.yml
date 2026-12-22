@@ -1,0 +1,132 @@
+name: Bir compact - offline additional lossless savings audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-compact-extra-savings.yml"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bir-compact-copy-candidate
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install pysqlite3==0.6.0 cryptography
+      - name: Export and verify encrypted backup
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          BIR_D1_DATABASE_ID: 7a01f5dc-f5f3-4ce7-a341-86f2381f702a
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request,time,gzip,hashlib
+          import pysqlite3 as sqlite3
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          assert os.environ["BIR_D1_DATABASE_ID"]=="7a01f5dc-f5f3-4ce7-a341-86f2381f702a"
+          token=os.environ["CF_D1_API_TOKEN"]
+          assert len(token)>=24
+          url="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database/"+os.environ["BIR_D1_DATABASE_ID"]+"/export"
+          body={"output_format":"polling","dump_options":{"compatibility":"sqlite3_cli_only"}}
+          for _ in range(180):
+              req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=60) as r: d=json.load(r)
+              assert d["success"]
+              result=d["result"]
+              if result["status"]=="complete": break
+              assert result["status"]=="active"
+              body["current_bookmark"]=result["at_bookmark"]
+              time.sleep(3)
+          else: raise RuntimeError("Export timed out")
+          with urllib.request.urlopen(result["result"]["signed_url"],timeout=180) as r: raw=r.read()
+          if raw.startswith(b"\x1f\x8b"): raw=gzip.decompress(raw)
+          salt=os.urandom(16); nonce=os.urandom(12)
+          key=hashlib.scrypt(token.encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+          encrypted=b"BIR1"+salt+nonce+AESGCM(key).encrypt(nonce,gzip.compress(raw),b"bir-backup-v1")
+          with open("bir-backup.enc","wb") as f: f.write(encrypted)
+          with open("bir-backup.enc","rb") as f: saved=f.read()
+          restored=gzip.decompress(AESGCM(key).decrypt(saved[20:32],saved[32:],b"bir-backup-v1"))
+          assert restored==raw
+          db=sqlite3.connect(":memory:")
+          db.executescript(restored.decode("utf-8"))
+          assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+          for table in ("bir_objects","bir_events","bir_scans","kufar_ads_live","kufar_bridge_events"):
+              count=db.execute("SELECT COUNT(*) FROM "+table).fetchone()[0]
+              assert count>0
+              print(table,count)
+          print("Encrypted backup restored and integrity verified")
+          PY
+      - name: Audit exact duplication, verified reversible compression and page allocation offline
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          PYTHONPATH=.github/scripts python - <<'PY'
+          import base64,gzip,hashlib,json,sqlite3,tempfile
+          from pathlib import Path
+          import bir_live_delta_plan as d
+          def q(s):return '"'+s.replace('"','""')+'"'
+          with tempfile.TemporaryDirectory() as t:
+              path=Path(t)/"candidate.sqlite"
+              digest=hashlib.sha256(Path("bir-backup.enc").read_bytes()).hexdigest()
+              db=d.restore("bir-backup.enc",path,digest)
+              assert db.execute("SELECT COUNT(*) FROM bir_cutover_delta_progress WHERE verified=1").fetchone()[0]==35
+              tables=[x[0] for x in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+              sizes=[]
+              for name in tables:
+                  count=db.execute("SELECT COUNT(*) FROM "+q(name)).fetchone()[0]
+                  sizes.append({"table":name,"rows":count})
+              db.commit()
+              local=sqlite3.connect(str(path))
+              try:
+                  pages=[{"object":n,"bytes":b} for n,b in local.execute("SELECT name,SUM(pgsize) FROM dbstat GROUP BY name ORDER BY SUM(pgsize) DESC")]
+              except sqlite3.DatabaseError:
+                  pages=[]
+              local.close()
+              cols={"kufar_ads_live":["raw_json","title","url","address"],"bir_objects":["listing_json","detail_json"],"kufar_bridge_events":["old_value","new_value"],"bir_events":["old_value","new_value"],"kufar_match_proposals":["address"],"kufar_import_scans":["error"],"kufar_profiles":["company","contact_names"],"kufar_reference_snapshot":["title","address"]}
+              stats=[]
+              for table,fields in cols.items():
+                  for col in fields:
+                      seen=set()
+                      total=unique=dup=cnt=0
+                      gz_saved=blob_saved=0
+                      eligible=already=0
+                      for (value,) in db.execute("SELECT "+q(col)+" FROM "+q(table)+" WHERE "+q(col)+" IS NOT NULL"):
+                          if not isinstance(value,(str,bytes)):continue
+                          val=value.encode("utf-8") if isinstance(value,str) else value
+                          cnt+=1
+                          total+=len(val)
+                          if val in seen:dup+=1
+                          else:seen.add(val);unique+=len(val)
+                          # Simulate a reversible per-value codec, excluding existing JSON wrappers.
+                          if col in ("raw_json","listing_json","detail_json") and len(val)>=256:
+                              try: obj=json.loads(val)
+                              except (ValueError,UnicodeError):continue
+                              if isinstance(obj,dict) and any(k in obj for k in ("_radar_raw_v","_radar_raw_ref","_radar_return_sha256")):
+                                  already+=1;continue
+                              enc=gzip.compress(val,compresslevel=6,mtime=0)
+                              assert gzip.decompress(enc)==val
+                              eligible+=1
+                              # BLOB model and text wrapper model are alternatives, not additive.
+                              blob_saved+=max(0,len(val)-len(enc)-32)
+                              gz_saved+=max(0,len(val)-len(base64.b64encode(enc))-128)
+                      stats.append({"table":table,"column":col,"count":cnt,"unique_values":len(seen),"duplicate_values":dup,"total_bytes":total,"duplicate_payload_bytes":total-unique,"gzip_blob_model_saved_bytes":blob_saved,"gzip_text_model_saved_bytes":gz_saved,"compression_eligible":eligible,"already_encoded":already})
+              page_size=db.execute("PRAGMA page_size").fetchone()[0]
+              out={"status":"offline_lossless_savings_measured","snapshot_sha256":digest,"local_rebuilt_bytes":db.execute("PRAGMA page_count").fetchone()[0]*page_size,"local_freelist_bytes":db.execute("PRAGMA freelist_count").fetchone()[0]*page_size,"page_allocation":pages,"table_counts":sizes,"columns":stats,"notes":"Payload and codec estimates are not additive, exclude exact schema/reference/index overhead and do not prove live runtime compatibility. No source or candidate writes.","production_writes":0,"candidate_writes":0}
+              Path("bir-extra-savings-report.json").write_text(json.dumps(out,indent=2))
+              print("BIR_EXTRA_SAVINGS",json.dumps(out),flush=True)
+              db.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bir-extra-savings-report
+          path: bir-extra-savings-report.json
+          retention-days: 14
+          if-no-files-found: error
