@@ -83,10 +83,10 @@ def main():
         pending=bool(progress and progress[-1][-1]==0);i=len(progress)-int(pending)
         if i==len(batches):state="hot_snapshot_rows_verified";break
         prepared,cost=batches[i]
-        if not c.allowed(2 if pending else cost+2,25000):state="quota_stop";break
+        if not c.allowed(2 if pending else cost+2,70000):state="quota_stop";break
         if not pending:
             c.verify_range(prepared,empty=True)
-            if not c.allowed(cost+2,25000):state="quota_stop";break
+            if not c.allowed(cost+2,70000):state="quota_stop";break
             sql=prepared[3]+["INSERT INTO "+LEDGER+" VALUES("+",".join(map(p.literal,mark(i,0)))+")"]
             meta=b.import_native(b.sql_bytes(sql))
             assert meta["rows_written"]<=cost+1,"Write cost exceeded; pending readback required"
