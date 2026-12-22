@@ -1,0 +1,54 @@
+name: Bir compact copy - read-only runtime parity
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Bir compact copy - audited incremental sync"]
+    types: [completed]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bir-candidate-runtime-smoke
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pysqlite3==0.6.0 cryptography
+      - name: Read verified delta status
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -e
+          id="${RUN_ID:-51090351933}"
+          gh run download "$id" -R "$GITHUB_REPOSITORY" -n bir-live-delta-copy -D sync
+          python - <<'PY'
+          import json,os
+          r=json.load(open("sync/bir-live-delta-report.json"))
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:f.write("ready="+str(r["status"]=="delta_verified").lower()+"\n")
+          PY
+      - name: Download exact audited source for reader comparison
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 50986594555 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D fresh
+      - name: Compare active business reads without switching or notification
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: python .github/scripts/bir_candidate_runtime_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('bir-runtime-smoke.json') != ''
+        with:
+          name: bir-candidate-runtime-smoke
+          path: bir-runtime-smoke.json
+          retention-days: 14
