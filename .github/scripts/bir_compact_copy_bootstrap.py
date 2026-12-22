@@ -83,6 +83,35 @@ def dynamic_reserve(days, hour):
     writes,wr=calculate([v[1] for v in days.values()],30_000,5_000,5_000)
     return reads,writes,{"remaining_hours_rounded_up":hours,"read_forecast":rd,"write_forecast":wr}
 
+# Explicit opt-in for this one migration; never changes the regular collector budget.
+PAID_WINDOW_START = datetime(2026, 12, 22, tzinfo=timezone.utc)
+PAID_WINDOW_END = datetime(2027, 1, 21, tzinfo=timezone.utc)
+PAID_READ_CAP = 1_000_000_000
+PAID_WRITE_CAP = 5_000_000
+_paid_usage_cache = None
+
+def paid_window(now):
+    return os.getenv("COMPACT_PAID_WINDOW")=="2026-12-22" and PAID_WINDOW_START <= now < PAID_WINDOW_END
+
+def paid_quota(now, usage):
+    global _paid_usage_cache
+    # Account-wide rolling 31 days, not just candidate consumption. Keep the
+    # cap far below included paid usage and include metered in-run consumption.
+    if _paid_usage_cache is None or now-_paid_usage_cache[0]>=timedelta(seconds=60):
+        groups=usage(now-timedelta(days=31),now)
+        hours=[datetime.fromisoformat(g["dimensions"]["datetimeHour"].replace("Z","+00:00")) for g in groups]
+        if max(hours)<now.replace(minute=0,second=0,microsecond=0)-timedelta(hours=1):
+            raise RuntimeError("Paid quota telemetry stale; no import permitted")
+        reads=sum(int(g["sum"]["rowsRead"]) for g in groups)
+        writes=sum(int(g["sum"]["rowsWritten"]) for g in groups)
+        if reads<0 or writes<0:
+            raise RuntimeError("Invalid paid usage")
+        _paid_usage_cache=(now,reads,writes)
+    _,reads,writes=_paid_usage_cache
+    allowed=reads+READ_BUDGET<=PAID_READ_CAP and writes+WRITE_BUDGET<=PAID_WRITE_CAP
+    print(json.dumps({"quota_before":{"reads_31d":reads,"writes_31d":writes,"read_cap":PAID_READ_CAP,"write_cap":PAID_WRITE_CAP,"read_budget":READ_BUDGET,"write_budget":WRITE_BUDGET,"reserve_policy":"paid_window_bounded","allowed":allowed}}),flush=True)
+    return allowed
+
 def quota():
     now=datetime.now(timezone.utc)
     start=now.replace(hour=0,minute=0,second=0,microsecond=0)
@@ -102,6 +131,8 @@ def quota():
             except (RuntimeError,KeyError,IndexError) as e:
                 print("Quota API unavailable using",token_name,type(e).__name__,flush=True)
         raise RuntimeError("No verified quota inventory; no import permitted")
+    if paid_window(now):
+        return paid_quota(now,usage)
     groups=usage(start,now)
     prior=usage(start-timedelta(days=7),start)
     days={}
