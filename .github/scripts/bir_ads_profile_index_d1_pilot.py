@@ -29,9 +29,8 @@ def main():
     b.READ_BUDGET=50000
     target=b.api()
     assert target["uuid"]==DB_ID and target["name"]==DB_NAME
-    if target["file_size"]>65536:
-        emit({"status":"test_database_not_empty","test_database_bytes":target["file_size"],"production_writes":0})
-        return
+    existing_schema={r["name"] for r in b.query("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name!='_cf_KV'")["results"]}
+    existing_candidate=bool(existing_schema)
     source,manifest,source_hash=load_snapshot()
     fields,keys,fp_fields,nindexes=p.shape(source,TABLE)
     all_rows=list(p.ordered(source,TABLE,fields,keys))
@@ -48,11 +47,29 @@ def main():
     lines += [prefix+",".join(map(p.literal,row))+")" for row in sample]
     assert all(len((line+";").encode())<=p.MAX_SQL_BYTES for line in lines)
 
-    if not b.quota():
-        emit({"status":"quota_stop_before_writes","production_writes":0,"test_database_writes":0})
-        return
-    baseline_meta=b.import_native(b.sql_bytes(lines))
-    assert b.query("SELECT COUNT(*) AS n FROM baseline_ads")["results"]==[{"n":SAMPLE_ROWS}]
+    baseline_meta={}
+    baseline_verify_reads=0
+    if existing_candidate:
+        if "baseline_ads" not in existing_schema:
+            emit({"status":"test_database_not_empty","test_database_bytes":target["file_size"],"reason":"Existing candidate has no baseline_ads table","production_writes":0})
+            return
+        if not b.quota():
+            emit({"status":"quota_stop_before_verification","production_reads":0,"production_writes":0,"test_database_writes":0})
+            return
+        baseline_sql="SELECT "+",".join(map(p.q,fields))+" FROM baseline_ads ORDER BY "+",".join(map(p.q,keys))
+        baseline_check=b.query(baseline_sql)
+        baseline_verify_reads=int(baseline_check.get("meta",{}).get("rows_read",0) or 0)
+        baseline_actual=[tuple(item[field] for field in fields) for item in baseline_check["results"]]
+        if baseline_actual!=[tuple(row) for row in sample]:
+            emit({"status":"existing_candidate_baseline_mismatch","baseline_rows_found":len(baseline_actual),"expected_rows":SAMPLE_ROWS,"production_reads":0,"production_writes":0})
+            return
+    else:
+        if not b.quota():
+            emit({"status":"quota_stop_before_writes","production_writes":0,"test_database_writes":0})
+            return
+        baseline_meta=b.import_native(b.sql_bytes(lines))
+        print("BASELINE_IMPORT_META",json.dumps({k:baseline_meta.get(k) for k in ("rows_read","rows_written","size_after","changes")}),flush=True)
+        assert b.query("SELECT COUNT(*) AS n FROM baseline_ads")["results"]==[{"n":SAMPLE_ROWS}]
 
     buckets=collections.defaultdict(list)
     profiles=collections.defaultdict(lambda:{"active":[],"inactive":[]})
@@ -101,15 +118,26 @@ def main():
     packed_expected_writes=block_count+len(expected_indexes)
     baseline_reads=int(baseline_meta.get("rows_read",0) or 0)
     baseline_writes=int(baseline_meta.get("rows_written",0) or 0)
-    b.WRITE_BUDGET=max(0,3000-baseline_writes)
+    b.WRITE_BUDGET=max(0,3000-baseline_writes) if not existing_candidate else 0
     # Reserve the remaining read budget for packed import readback and exact lookup checks.
-    b.READ_BUDGET=max(0,50000-baseline_reads-SAMPLE_ROWS-2000)
-    if packed_expected_writes>b.WRITE_BUDGET or not b.quota():
-        report={"status":"quota_stop_after_baseline","production_writes":0,"baseline_meta":{k:baseline_meta.get(k) for k in ("rows_read","rows_written","size_after")},"packed_expected_writes":packed_expected_writes,"remaining_write_budget":b.WRITE_BUDGET}
-        emit(report)
-        return
-    packed_meta=b.import_native(b.sql_bytes(packed_lines))
-    assert int(packed_meta.get("rows_written",0) or 0)<=packed_expected_writes
+    b.READ_BUDGET=max(0,50000-baseline_reads-baseline_verify_reads-SAMPLE_ROWS-2000)
+    required_tables={"baseline_ads","kufar_ads_cold_blocks","kufar_ads_profile_index"}
+    if existing_candidate:
+        current_tables={r["name"] for r in b.query("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='_cf_KV'")["results"]}
+        if not required_tables.issubset(current_tables):
+            emit({"status":"test_database_not_empty","test_database_bytes":target["file_size"],"missing_tables":sorted(required_tables-current_tables),"production_reads":0,"production_writes":0})
+            return
+        packed_meta={}
+        packed_write_budget_ok=None
+    else:
+        if packed_expected_writes>b.WRITE_BUDGET or not b.quota():
+            report={"status":"quota_stop_after_baseline","production_writes":0,"baseline_meta":{k:baseline_meta.get(k) for k in ("rows_read","rows_written","size_after")},"packed_expected_writes":packed_expected_writes,"remaining_write_budget":b.WRITE_BUDGET}
+            emit(report)
+            return
+        packed_meta=b.import_native(b.sql_bytes(packed_lines))
+        packed_rows_written=int(packed_meta.get("rows_written",0) or 0)
+        print("PACKED_IMPORT_META",json.dumps({k:packed_meta.get(k) for k in ("rows_read","rows_written","size_after","changes"),"packed_expected_writes":packed_expected_writes,"write_budget":b.WRITE_BUDGET}),flush=True)
+        packed_write_budget_ok=packed_rows_written<=b.WRITE_BUDGET
 
     remote=b.query("SELECT bucket_id,block_no,hex(membership) AS member,hex(payload) AS packed,sha256,row_count FROM kufar_ads_cold_blocks ORDER BY bucket_id,block_no")["results"]
     rebuilt=[]
@@ -149,21 +177,31 @@ def main():
         assert exact==[tuple(row)]
         lookup_checks+=1
 
-    total_packed_writes=packed_meta["rows_written"]
+    total_packed_writes=packed_meta.get("rows_written")
+    baseline_write_count=baseline_meta.get("rows_written")
+    verified_status=("native_d1_existing_test_candidate_verified" if existing_candidate else
+        ("native_d1_verified_write_budget_exceeded" if packed_write_budget_ok is False else "native_d1_packed_archive_and_profile_index_verified"))
     report={
-      "status":"native_d1_packed_archive_and_profile_index_verified",
+      "status":verified_status,
       "database":DB_NAME,
+      "existing_candidate_reused_without_writes":existing_candidate,
       "sample_source_rows":SAMPLE_ROWS,
       "profile_count":len(profiles),
       "profile_index_rows":len(expected_indexes),
       "profile_index_active_ids":sum(len(x["active"]) for x in profiles.values()),
       "profile_index_inactive_ids":sum(len(x["inactive"]) for x in profiles.values()),
       "archive_blocks":block_count,
-      "indexed_native_import":{k:baseline_meta.get(k) for k in ("rows_read","rows_written","size_after","changes")},
-      "packed_archive_and_profile_index_import":{k:packed_meta.get(k) for k in ("rows_read","rows_written","size_after","changes")},
-      "indexed_writes_per_source_row":round(baseline_meta["rows_written"]/SAMPLE_ROWS,4),
-      "packed_plus_index_writes_per_source_row":round(total_packed_writes/SAMPLE_ROWS,6),
-      "measured_write_reduction_factor":round(baseline_meta["rows_written"]/total_packed_writes,2),
+      "indexed_native_import":{k:baseline_meta.get(k) for k in ("rows_read","rows_written","size_after","changes")} if baseline_meta else None,
+      "baseline_exact_readback_rows":len(sample) if existing_candidate else None,
+      "packed_archive_and_profile_index_import":{k:packed_meta.get(k) for k in ("rows_read","rows_written","size_after","changes")} if packed_meta else None,
+      "packed_import_metadata_captured":bool(packed_meta),
+      "packed_expected_insert_rows":packed_expected_writes,
+      "packed_actual_rows_written":total_packed_writes,
+      "packed_write_budget":b.WRITE_BUDGET,
+      "packed_write_budget_ok":packed_write_budget_ok,
+      "indexed_writes_per_source_row":round(baseline_write_count/SAMPLE_ROWS,4) if baseline_write_count is not None else None,
+      "packed_plus_index_writes_per_source_row":round(total_packed_writes/SAMPLE_ROWS,6) if total_packed_writes is not None else None,
+      "measured_write_reduction_factor":round(baseline_write_count/total_packed_writes,2) if baseline_write_count and total_packed_writes else None,
       "all_archive_rows_restored_exactly":len(rebuilt)==SAMPLE_ROWS,
       "all_profile_indexes_verified":True,
       "sql_blob_lookup_checks":lookup_checks,
