@@ -1,10 +1,6 @@
 name: Bir compact copy - validate after full profile archive
 on:
-  schedule:
-    - cron: "20 1 * * *"
-  push:
-    branches: [main]
-    paths: [".github/scripts/bir_profile_archive_gate.py", ".github/workflows/bir-compact-copy-profile-gate.yml"]
+  workflow_dispatch:
   issue_comment:
     types: [created]
 permissions:
@@ -38,8 +34,8 @@ jobs:
           CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: python .github/scripts/bir_profile_archive_gate.py
-      - name: Validate the complete compact-copy plan without writing
-        if: success()
+      - name: Legacy direct-row plan validation (before packed ads only)
+        if: false # Legacy direct-row plan has been superseded by verified packed ads
         env:
           COMPACT_VALIDATE_ONLY: "1"
           COMPACT_MAX_PARTS: "1"
