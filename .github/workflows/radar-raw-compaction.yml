@@ -1,0 +1,116 @@
+name: Radar lossless compression - bounded live migration
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/radar-raw-compaction.yml"]
+  schedule:
+    - cron: '40 */3 * * *'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  # Never run heavy candidate restore and in-place Radar migration together.
+  group: bir-compact-copy-candidate
+  cancel-in-progress: false
+jobs:
+  compact:
+    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    outputs:
+      status: ${{ steps.result.outputs.status }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Require verified backup and recent successful Radar with decoder
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json,os,subprocess,datetime,pathlib
+          repo=os.environ["GITHUB_REPOSITORY"]
+          def api(path):
+              return json.loads(subprocess.check_output(["gh","api",path],text=True))
+          def finish(ok,reason,limit=2000):
+              print(reason,flush=True)
+              with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+                  f.write(f"ready={str(ok).lower()}\nlimit={limit}\n")
+          now=datetime.datetime.now(datetime.timezone.utc)
+          if now>=datetime.datetime(2027,1,21,tzinfo=datetime.timezone.utc):
+              finish(False,"Paid migration window ended");raise SystemExit
+          backup=api(f"repos/{repo}/actions/runs/51087233452")
+          assert backup["conclusion"]=="success" and backup["head_sha"]=="f2e284407b44998307f7cfaf072992b371bbb299"
+          artifacts=api(f"repos/{repo}/actions/runs/51087233452/artifacts")["artifacts"]
+          assert any(a["name"]=="radar-encrypted-backup" and not a["expired"] and a["size_in_bytes"]>0 for a in artifacts)
+          reader="917548f0ef978aa0b36e1eb9d15e736a67650f56"
+          runs=json.loads(subprocess.check_output(["gh","run","list","-R",repo,"-w","radar.yml","-s","success","-L","10","--json","headSha,updatedAt,databaseId"],text=True))
+          good=False
+          for r in runs:
+              if now-datetime.datetime.fromisoformat(r["updatedAt"].replace("Z","+00:00"))>datetime.timedelta(hours=3):continue
+              head=r["headSha"]
+              if head==reader or api(f"repos/{repo}/compare/{reader}...{head}")["status"] in ("ahead","identical"):
+                  good=True;break
+          if not good:
+              finish(False,"Waiting for successful Radar after decoder deployment");raise SystemExit
+          if 'RADAR_RAW_COMPRESSION:' not in pathlib.Path(".github/workflows/radar.yml").read_text():
+              finish(False,"Waiting for future writes to use compression");raise SystemExit
+          previous=json.loads(subprocess.check_output(["gh","run","list","-R",repo,"-w","radar-raw-compaction.yml","-s","success","-L","10","--json","databaseId"],text=True))
+          limit=2000
+          for r in previous:
+              old=api(f"repos/{repo}/actions/runs/{r['databaseId']}/artifacts")["artifacts"]
+              if any(a["name"]=="radar-raw-compaction-report" and not a["expired"] for a in old):
+                  subprocess.check_call(["gh","run","download",str(r["databaseId"]),"-R",repo,"-n","radar-raw-compaction-report","-D","/tmp/previous-radar-raw"])
+                  data=json.load(open("/tmp/previous-radar-raw/radar-raw-compaction-report.json"))
+                  if data["compressed_and_verified"]>=100 and data["after"]<=data["before"]+2_000_000:limit=15000
+                  break
+          finish(True,"Verified backup, live reader and paced migration approved",limit)
+          PY
+      - uses: actions/setup-python@v6
+        if: steps.gate.outputs.ready == 'true'
+        with:
+          python-version: "3.12"
+      - name: Install migration dependencies and run roundtrip tests
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          pip install -r requirements.txt pysqlite3==0.6.0 cryptography
+          python -m unittest discover -s tests -p 'test_radar_raw_storage.py' -v
+          python -m py_compile .github/scripts/radar_raw_compaction.py
+      - name: Preserve and verify production JSON in bounded batches
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          COMPACT_PAID_WINDOW: "2026-12-22"
+          RADAR_VERIFIED_BACKUP: "1"
+          RADAR_READER_VERIFIED: "1"
+          RADAR_RAW_MAX_ROWS: ${{ steps.gate.outputs.limit }}
+        run: python .github/scripts/radar_raw_compaction.py
+      - name: Report verified result
+        id: result
+        if: always()
+        run: |
+          python - <<'PY'
+          import json,os,pathlib,datetime
+          p=pathlib.Path("radar-raw-compaction-report.json")
+          status=json.loads(p.read_text())["status"] if p.exists() else "waiting"
+          if datetime.datetime.now(datetime.timezone.utc)>=datetime.datetime(2027,1,21,tzinfo=datetime.timezone.utc):status="expired"
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:f.write("status="+status+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('radar-raw-compaction-report.json') != ''
+        with:
+          name: radar-raw-compaction-report
+          path: radar-raw-compaction-report.json
+          retention-days: 14
+  stop-schedule:
+    needs: compact
+    if: needs.compact.outputs.status == 'complete' || needs.compact.outputs.status == 'expired'
+    permissions:
+      actions: write
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable radar-raw-compaction.yml -R "$GITHUB_REPOSITORY"
