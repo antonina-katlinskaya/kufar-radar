@@ -100,11 +100,28 @@ jobs:
               for p in st["workflows"]:gh("actions/workflows/"+p+"/disable","PUT")
               for n in workers:cf(wp(n,"schedules"),"PUT",[],worker=True)
               for n in workers:assert not cf(wp(n,"schedules"),worker=True)["schedules"]
-              until=time.monotonic()+180
+              until=time.monotonic()+900
+              cancellation_requested=set()
               while time.monotonic()<until:
+                  candidates={}
+                  for status in ("queued","in_progress","waiting","pending","requested"):
+                      for r in gh("actions/runs?status="+status+"&per_page=100")["workflow_runs"]:
+                          if r["path"].split("/")[-1].split("@")[0] in pause:candidates[r["id"]]=r
                   active=[]
-                  for status in ("queued","in_progress","waiting","pending"):
-                      active.extend(r for r in gh("actions/runs?status="+status+"&per_page=100")["workflow_runs"] if r["path"].split("/")[-1].split("@")[0] in pause)
+                  for rid in candidates:
+                      r=gh("actions/runs/"+str(rid))
+                      if r["status"]=="completed":continue
+                      active.append(r)
+                      print("WRITER_DRAIN",json.dumps({k:r.get(k) for k in ("id","name","status","event","created_at")}),flush=True)
+                      if r["status"] in ("queued","waiting","pending","requested") and r.get("event")=="schedule" and rid not in cancellation_requested:
+                          jobs=gh("actions/runs/"+str(rid)+"/jobs?per_page=100")["jobs"]
+                          if all(j["status"] in ("queued","waiting","pending","requested") and not j.get("started_at") for j in jobs):
+                              try:
+                                  gh("actions/runs/"+str(rid)+"/cancel","POST")
+                                  cancellation_requested.add(rid)
+                                  print("QUEUED_SCHEDULE_CANCEL_REQUESTED",rid,flush=True)
+                              except subprocess.CalledProcessError:
+                                  print("CANCEL_RETRY_OR_WRITER_STARTED",rid,flush=True)
                   if not active:break
                   time.sleep(10)
               else:raise RuntimeError("Writers still running; restore schedules")
