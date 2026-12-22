@@ -28,7 +28,7 @@ def marks():
     rows=b.query("SELECT * FROM bir_compact_bucket_progress ORDER BY bucket_id")["results"]
     assert [r["bucket_id"] for r in rows]==list(range(len(rows))) and len(rows)<=BUCKETS
     assert all(r["source_sha256"]==b.SOURCE_HASH and r["verified"] in (0,1) and r["row_count"]>=0 and r["block_count"]>=0 for r in rows)
-    assert [r["verified"] for r in rows]==sorted([r["verified"] for r in rows],reverse=True)
+    # Pending extension buckets may be interleaved with verified buckets; callers resume every pending ID explicitly.
     return rows
 
 def bucket_inventory(ledger,direct_count,require_verified=True):
