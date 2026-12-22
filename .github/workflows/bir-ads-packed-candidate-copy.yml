@@ -1,0 +1,75 @@
+name: Bir compact copy - packed inactive ads and profile index
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/scripts/bir_ads_packed_candidate_copy.py"
+      - ".github/workflows/bir-ads-packed-candidate-copy.yml"
+  schedule:
+    - cron: "15 */3 * * *"
+  workflow_dispatch:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: bir-compact-copy-candidate
+  cancel-in-progress: false
+jobs:
+  copy:
+    if: github.repository == 'antonina-katlinskaya/kufar-radar' && github.ref == 'refs/heads/main' && (github.event_name != 'issue_comment' || (github.event.issue.pull_request && github.event.comment.body == '/run-bir-packed-copy' && github.event.comment.user.login == 'antonina-katlinskaya'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      status: ${{ steps.status.outputs.status }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install offline restore engine
+        run: python -m pip install pysqlite3==0.6.0 cryptography
+      - name: Check candidate copy script syntax
+        run: python -m py_compile .github/scripts/bir_ads_packed_candidate_copy.py
+      - name: Download exact verified snapshot and manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 50226566119 -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+          gh run download 50353365547 -R "$GITHUB_REPOSITORY" -n bir-compact-copy-plan -D plan
+      - name: Copy and verify compressed inactive ads in isolated candidate only
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_D1_ANALYTICS_TOKEN: ${{ secrets.CF_D1_ANALYTICS_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python .github/scripts/bir_ads_packed_candidate_copy.py
+      - name: Read verified transfer status
+        id: status
+        if: always()
+        run: |
+          python - <<'PY'
+          import json,os,pathlib
+          path=pathlib.Path("packed-ads-copy-report.json")
+          status=json.loads(path.read_text())["status"] if path.exists() else "unknown"
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:f.write("status="+status+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('packed-ads-copy-report.json') != ''
+        with:
+          name: bir-packed-ads-candidate-copy
+          path: packed-ads-copy-report.json
+          retention-days: 14
+  stop-schedule:
+    needs: copy
+    if: needs.copy.outputs.status == 'packed_ads_snapshot_verified'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Stop repeating the completed transfer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable bir-ads-packed-candidate-copy.yml -R "$GITHUB_REPOSITORY"
