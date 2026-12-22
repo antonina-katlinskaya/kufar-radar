@@ -6,10 +6,11 @@ from zoneinfo import ZoneInfo
 
 from radar.raw_payload import decode_raw
 from radar.d1 import D1
+from radar.source_snapshot import HISTORY_DB_ID
 from radar.telegram import Telegram
 
 
-NEW_DB_ID = 'd8dd0219-8070-4f48-980d-312eba26209e'
+NEW_DB_ID = HISTORY_DB_ID
 MINSK = ZoneInfo('Europe/Minsk')
 HOUSE_NAMES = {
     '4.2': 'Эверест', '11.1': 'Каспиан', '11.2': 'Медитерранеан',
@@ -96,9 +97,7 @@ def buttons(ad_id, bir_id):
 
 
 def new_database():
-    db = D1()
-    db.url = db.url.rsplit('/', 2)[0] + '/' + NEW_DB_ID + '/query'
-    return db
+    return D1(database_id=NEW_DB_ID)
 
 
 def violation_chat(owner_db):
