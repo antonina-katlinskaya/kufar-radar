@@ -111,7 +111,7 @@ def main():
         db.close()
     current={x["bucket_id"]:x for x in old_marks}
     remote=b.query("SELECT bucket_id,block_number,sha256,membership_sha256,row_count FROM compact_profile_buckets ORDER BY bucket_id,block_number")["results"]
-    remote_by={x["bucket_id"]:[] for x in range(BUCKETS)}
+    remote_by={i:[] for i in range(BUCKETS)}
     for row in remote:remote_by[row["bucket_id"]].append(row)
     pending=[];todo=[];complete=[]
     for i in range(BUCKETS):
