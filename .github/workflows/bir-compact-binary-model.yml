@@ -1,0 +1,136 @@
+name: Bir compact - offline binary payload model
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/bir-compact-binary-model.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: bir-compact-copy-candidate
+  cancel-in-progress: false
+jobs:
+  model:
+    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install pysqlite3==0.6.0 cryptography
+      - name: Export and verify encrypted backup
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          BIR_D1_DATABASE_ID: 7a01f5dc-f5f3-4ce7-a341-86f2381f702a
+        run: |
+          python - <<'PY'
+          import os,json,urllib.request,time,gzip,hashlib
+          import pysqlite3 as sqlite3
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          assert os.environ["BIR_D1_DATABASE_ID"]=="7a01f5dc-f5f3-4ce7-a341-86f2381f702a"
+          token=os.environ["CF_D1_API_TOKEN"]
+          assert len(token)>=24
+          url="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database/"+os.environ["BIR_D1_DATABASE_ID"]+"/export"
+          body={"output_format":"polling","dump_options":{"compatibility":"sqlite3_cli_only"}}
+          for _ in range(180):
+              req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=60) as r: d=json.load(r)
+              assert d["success"]
+              result=d["result"]
+              if result["status"]=="complete": break
+              assert result["status"]=="active"
+              body["current_bookmark"]=result["at_bookmark"]
+              time.sleep(3)
+          else: raise RuntimeError("Export timed out")
+          with urllib.request.urlopen(result["result"]["signed_url"],timeout=180) as r: raw=r.read()
+          if raw.startswith(b"\x1f\x8b"): raw=gzip.decompress(raw)
+          salt=os.urandom(16); nonce=os.urandom(12)
+          key=hashlib.scrypt(token.encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+          encrypted=b"BIR1"+salt+nonce+AESGCM(key).encrypt(nonce,gzip.compress(raw),b"bir-backup-v1")
+          with open("bir-backup.enc","wb") as f: f.write(encrypted)
+          with open("bir-backup.enc","rb") as f: saved=f.read()
+          restored=gzip.decompress(AESGCM(key).decrypt(saved[20:32],saved[32:],b"bir-backup-v1"))
+          assert restored==raw
+          db=sqlite3.connect(":memory:")
+          db.executescript(restored.decode("utf-8"))
+          assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+          for table in ("bir_objects","bir_events","bir_scans","kufar_ads_live","kufar_bridge_events"):
+              count=db.execute("SELECT COUNT(*) FROM "+table).fetchone()[0]
+              assert count>0
+              print(table,count)
+          print("Encrypted backup restored and integrity verified")
+          PY
+      - name: Repack base64 gzip into binary in disposable SQLite and verify exact reconstruction
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          PYTHONPATH=.github/scripts python - <<'PY'
+          import base64,gzip,hashlib,json,tempfile
+          from pathlib import Path
+          import bir_live_delta_plan as d
+          import bir_compact_copy_plan as p
+          marker="__BIR_BINARY_GZIP_MODEL_ONLY__"
+          with tempfile.TemporaryDirectory() as t:
+              path=Path(t)/"model.sqlite"
+              sha=hashlib.sha256(Path("bir-backup.enc").read_bytes()).hexdigest()
+              db=d.restore("bir-backup.enc",path,sha)
+              assert db.execute("SELECT COUNT(*) FROM bir_cutover_delta_progress WHERE verified=1").fetchone()[0]==35
+              assert db.execute("SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0]==0
+              db.execute("VACUUM")
+              def size():return db.execute("PRAGMA page_count").fetchone()[0]*db.execute("PRAGMA page_size").fetchone()[0]
+              before=size()
+              fields,keys,fp,_=p.shape(db,"kufar_ads_live")
+              other=[c for c in fp if c!="raw_json"]
+              old_nonraw=p.digest(db,"kufar_ads_live",other,["rowid"])
+              def raw_digest(rows):
+                  h=hashlib.sha256();count=0
+                  for ad,raw in rows:
+                      b=repr((ad,raw)).encode()
+                      h.update(len(b).to_bytes(8,"big"));h.update(b);count+=1
+                  return count,h.hexdigest()
+              before_raw=raw_digest(db.execute("SELECT ad_id,raw_json FROM kufar_ads_live ORDER BY ad_id"))
+              db.execute("CREATE TABLE bir_binary_gzip_model(ad_id TEXT PRIMARY KEY,payload BLOB NOT NULL) WITHOUT ROWID")
+              rows=db.execute("SELECT ad_id,raw_json,present FROM kufar_ads_live ORDER BY ad_id").fetchall()
+              processed=0;old_b64=0;new_blob=0;inactive=0
+              for ad,raw,present in rows:
+                  obj=json.loads(raw)
+                  enc=obj.get("_radar_raw_gzip")
+                  if not isinstance(enc,str):continue
+                  assert obj.get("_radar_raw_v")==1 and marker not in raw
+                  binary=base64.b64decode(enc,validate=True)
+                  assert base64.b64encode(binary).decode()==enc
+                  decoded=gzip.decompress(binary)
+                  assert hashlib.sha256(decoded).hexdigest()==obj["_radar_raw_sha256"]
+                  assert raw.count('"'+enc+'"')==1
+                  transformed=raw.replace('"'+enc+'"','"'+marker+'"',1)
+                  assert transformed.replace('"'+marker+'"','"'+enc+'"',1)==raw
+                  db.execute("INSERT INTO bir_binary_gzip_model VALUES(?,?)",(ad,binary))
+                  assert db.execute("UPDATE kufar_ads_live SET raw_json=? WHERE ad_id=?",(transformed,ad)).rowcount==1
+                  processed+=1;old_b64+=len(enc);new_blob+=len(binary);inactive+=int(present==0)
+              db.commit()
+              db.execute("VACUUM")
+              after=size()
+              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+              assert p.digest(db,"kufar_ads_live",other,["rowid"])==old_nonraw
+              def restored():
+                  for ad,raw,blob in db.execute("SELECT a.ad_id,a.raw_json,b.payload FROM kufar_ads_live a LEFT JOIN bir_binary_gzip_model b USING(ad_id) ORDER BY a.ad_id"):
+                      if blob is not None:
+                          assert raw.count('"'+marker+'"')==1
+                          raw=raw.replace('"'+marker+'"','"'+base64.b64encode(blob).decode()+'"',1)
+                      yield ad,raw
+              assert raw_digest(restored())==before_raw
+              assert db.execute("SELECT COUNT(*) FROM bir_binary_gzip_model").fetchone()[0]==processed
+              out={"status":"offline_binary_model_verified","rows":processed,"inactive":inactive,"before_bytes":before,"after_bytes":after,"physical_saved_bytes":before-after,"base64_bytes":old_b64,"binary_bytes":new_blob,"logical_raw_json_digest_verified":True,"nonraw_columns_digest_verified":True,"production_writes":0,"candidate_writes":0,"live_reader_compatible":False}
+              Path("bir-binary-model.json").write_text(json.dumps(out,indent=2))
+              print("BIR_BINARY_MODEL",json.dumps(out),flush=True)
+              db.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bir-binary-model-report
+          path: bir-binary-model.json
+          retention-days: 14
+          if-no-files-found: error
