@@ -129,6 +129,9 @@ def main():
             return
         packed_meta={}
         packed_write_budget_ok=None
+        if not b.quota():
+            emit({"status":"quota_stop_before_verification","production_reads":0,"production_writes":0,"test_database_writes":0})
+            return
     else:
         if packed_expected_writes>b.WRITE_BUDGET or not b.quota():
             report={"status":"quota_stop_after_baseline","production_writes":0,"baseline_meta":{k:baseline_meta.get(k) for k in ("rows_read","rows_written","size_after")},"packed_expected_writes":packed_expected_writes,"remaining_write_budget":b.WRITE_BUDGET}
@@ -136,7 +139,7 @@ def main():
             return
         packed_meta=b.import_native(b.sql_bytes(packed_lines))
         packed_rows_written=int(packed_meta.get("rows_written",0) or 0)
-        print("PACKED_IMPORT_META",json.dumps({k:packed_meta.get(k) for k in ("rows_read","rows_written","size_after","changes"),"packed_expected_writes":packed_expected_writes,"write_budget":b.WRITE_BUDGET}),flush=True)
+        print("PACKED_IMPORT_META",json.dumps({**{k:packed_meta.get(k) for k in ("rows_read","rows_written","size_after","changes")},"packed_expected_writes":packed_expected_writes,"write_budget":b.WRITE_BUDGET}),flush=True)
         packed_write_budget_ok=packed_rows_written<=b.WRITE_BUDGET
 
     remote=b.query("SELECT bucket_id,block_no,hex(membership) AS member,hex(payload) AS packed,sha256,row_count FROM kufar_ads_cold_blocks ORDER BY bucket_id,block_no")["results"]
