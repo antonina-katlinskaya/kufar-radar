@@ -51,6 +51,11 @@ def _query_paged(db, table, where='', params=(), order='rowid', page_size=50):
         offset += len(chunk)
 
 
+def _stored_raw(db, raw):
+    value=json.dumps(raw,ensure_ascii=False)
+    encode=getattr(db,'encode_raw',None)
+    return encode(value) if callable(encode) else value
+
 def load_current_kufar(db,profile_id):
     return {r['ad_id']:r for r in _query_paged(db,'kufar_ads','profile_id=?',(profile_id,),'ad_id')}
 
@@ -220,10 +225,10 @@ def save_kufar(db,items,profile_id,*,return_previous_count=False):
             changed.append(x)
         stm.append(("""INSERT INTO kufar_ads(ad_id,profile_id,url,active,first_seen_at,last_seen_at,price_eur,price_byn,area,rooms,floor,address,title,fingerprint,raw_json)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(ad_id) DO UPDATE SET url=excluded.url,active=1,last_seen_at=excluded.last_seen_at,price_eur=excluded.price_eur,price_byn=excluded.price_byn,area=excluded.area,rooms=excluded.rooms,floor=excluded.floor,address=excluded.address,title=excluded.title,fingerprint=excluded.fingerprint,raw_json=excluded.raw_json""",
-          [x.ad_id,profile_id,x.url,1,(old or {}).get('first_seen_at',ts),ts,x.price_eur,x.price_byn,x.area,x.rooms,x.floor,x.address,x.title,f,json.dumps(x.raw,ensure_ascii=False)]))
+          [x.ad_id,profile_id,x.url,1,(old or {}).get('first_seen_at',ts),ts,x.price_eur,x.price_byn,x.area,x.rooms,x.floor,x.address,x.title,f,_stored_raw(db,x.raw)]))
         if audit_changed:
             stm.append(('INSERT INTO kufar_versions(ad_id,observed_at,price_eur,price_byn,area,rooms,floor,address,title,fingerprint,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-              [x.ad_id,ts,x.price_eur,x.price_byn,x.area,x.rooms,x.floor,x.address,x.title,f,json.dumps(x.raw,ensure_ascii=False)]))
+              [x.ad_id,ts,x.price_eur,x.price_byn,x.area,x.rooms,x.floor,x.address,x.title,f,_stored_raw(db,x.raw)]))
 
     for aid,old in cur.items():
         if old.get('active') and aid not in seen:
@@ -257,10 +262,10 @@ def save_bir(db,items):
 
         stm.append(("""INSERT INTO bir_objects(object_key,building_name,official_address,unit_no,active,first_seen_at,last_seen_at,price_regular_eur,price_fast_eur,area,rooms,floor,raw_json)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(object_key) DO UPDATE SET building_name=excluded.building_name,official_address=excluded.official_address,unit_no=excluded.unit_no,active=1,last_seen_at=excluded.last_seen_at,price_regular_eur=excluded.price_regular_eur,price_fast_eur=excluded.price_fast_eur,area=excluded.area,rooms=COALESCE(excluded.rooms,bir_objects.rooms),floor=excluded.floor,raw_json=excluded.raw_json""",
-          [x.object_key,x.building_name,x.official_address,x.unit_no,1,(old or {}).get('first_seen_at',ts),ts,x.price_regular_eur,x.price_fast_eur,x.area,x.rooms,x.floor,json.dumps(x.raw,ensure_ascii=False)]))
+          [x.object_key,x.building_name,x.official_address,x.unit_no,1,(old or {}).get('first_seen_at',ts),ts,x.price_regular_eur,x.price_fast_eur,x.area,x.rooms,x.floor,_stored_raw(db,x.raw)]))
         if data_changed:
             stm.append(('INSERT INTO bir_versions(object_key,observed_at,price_regular_eur,price_fast_eur,area,rooms,floor,official_address,raw_json) VALUES(?,?,?,?,?,?,?,?,?)',
-              [x.object_key,ts,x.price_regular_eur,x.price_fast_eur,x.area,x.rooms,x.floor,x.official_address,json.dumps(x.raw,ensure_ascii=False)]))
+              [x.object_key,ts,x.price_regular_eur,x.price_fast_eur,x.area,x.rooms,x.floor,x.official_address,_stored_raw(db,x.raw)]))
 
     previous_good=db.get_state('last_bir_success') or ts
     for key,old in cur.items():
