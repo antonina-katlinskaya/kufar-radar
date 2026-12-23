@@ -110,8 +110,12 @@ def current_bir_special_price(listing, object_id='unknown'):
     return found[0]
 
 
-def load_bir_snapshot(db):
+def load_bir_snapshot(db, *, skip_checked_at=None):
     scan = latest_bir_scan(db)
+    # Always validate freshness, including the stale/quota failure path,
+    # before considering a previously imported successful scan reusable.
+    if skip_checked_at and str(scan.get('checked_at')) == str(skip_checked_at):
+        return None, scan.get('checked_at')
     rows = db.query(
         "SELECT id,house,listing_json,detail_json,detail_fetched_at "
         "FROM bir_objects WHERE present=1"

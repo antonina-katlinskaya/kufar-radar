@@ -590,14 +590,20 @@ def parse_ts(v):
 
 async def collect_bir(db,force=False):
     source=history_db()
-    items,checked_at=load_bir_snapshot(source)
     last=db.get_state('last_bir_success')
     # The first deployment of the current-listing price source must rebuild the
     # operational BIR snapshot even when the upstream scan timestamp is unchanged.
     # Without this one-time migration the old detail-card prices survive in D1.
     price_source_ready=db.get_state(BIR_CURRENT_SPECIAL_PRICE_STATE,'')=='1'
+    reusable=last if not force and price_source_ready and last else None
+    if reusable:
+        items,checked_at=load_bir_snapshot(source,skip_checked_at=reusable)
+    else:
+        items,checked_at=load_bir_snapshot(source)
     if not force and price_source_ready and last and checked_at and str(last)==str(checked_at):
         return False
+    if items is None:
+        raise RuntimeError('BIR snapshot was unexpectedly skipped')
     save_bir(db,items)
     db.set_state('last_bir_success',str(checked_at or datetime.now(timezone.utc).isoformat()))
     db.set_state('last_bir_count',str(len(items)))
@@ -1402,7 +1408,7 @@ async def run():
     # Existing profiles audit only incremental NEW/EDITED/REAPPEARED cards.
     # A newly added profile seeds old history silently but still audits rows
     # whose Kufar publication/update time is today in Minsk.
-    session=AuditSession(db,[item.ad_id for item in targets])
+    session=AuditSession(db,[item.ad_id for item in targets],only_targets=True)
     all_new=[]
     notify_new=[]
     resolved_price=[]
