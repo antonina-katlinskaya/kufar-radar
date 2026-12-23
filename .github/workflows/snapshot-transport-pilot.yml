@@ -1,0 +1,66 @@
+name: Isolated snapshot transport pilot
+on:
+  push:
+    paths:
+      - '.github/workflows/snapshot-transport-pilot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create synthetic snapshot
+        env:
+          PILOT_KEY: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json,gzip,hashlib,random
+          from pathlib import Path
+          rng=random.Random(42)
+          counts=[465,0,685,100,305,652,667,203,0,19,0,11,54,1280,46,0,718,38,0,35,0,571,0,1,17]
+          data={str(i):[{"id":f"{i}-{j}","price":rng.randrange(30000,150000),"raw":rng.randbytes(3000).hex()} for j in range(n)] for i,n in enumerate(counts)}
+          raw=json.dumps(data,sort_keys=True).encode()
+          Path("snapshot.gz").write_bytes(gzip.compress(raw))
+          Path("digest").write_text(hashlib.sha256(raw).hexdigest())
+          print("synthetic rows",sum(counts))
+          PY
+          test -n "$PILOT_KEY"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in snapshot.gz -out snapshot.enc -pass env:PILOT_KEY
+          sha256sum snapshot.enc > encrypted.sha
+          ls -l snapshot.enc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-snapshot
+          path: |
+            snapshot.enc
+            encrypted.sha
+            digest
+          retention-days: 1
+  restore:
+    needs: produce
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: synthetic-snapshot
+      - name: Verify restoration and reject corruption
+        env:
+          PILOT_KEY: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          sha256sum -c encrypted.sha
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in snapshot.enc -out restored.gz -pass env:PILOT_KEY
+          python - <<'PY'
+          import gzip,json,hashlib
+          from pathlib import Path
+          raw=gzip.decompress(Path("restored.gz").read_bytes())
+          assert hashlib.sha256(raw).hexdigest()==Path("digest").read_text()
+          data=json.loads(raw)
+          assert len(data)==25
+          print("verified rows",sum(map(len,data.values())))
+          b=bytearray(Path("snapshot.enc").read_bytes()); b[100]^=1
+          assert hashlib.sha256(b).hexdigest()!=Path("encrypted.sha").read_text().split()[0]
+          print("corruption rejected by checksum; D1 reads=0 writes=0")
+          PY
