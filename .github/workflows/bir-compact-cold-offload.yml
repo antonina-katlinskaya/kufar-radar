@@ -1,9 +1,8 @@
 name: Bir compact cold payload pilot
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/bir-compact-cold-offload.yml']
+  schedule:
+    - cron: '35 17,20,23 * * *' # 20:35, 23:35, 02:35 Minsk; quota-gated
 permissions:
   contents: write
   actions: read
