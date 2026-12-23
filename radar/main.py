@@ -806,6 +806,24 @@ def active_event_type_counts(db):
     )
     return {r['event_type']:int(r['n']) for r in rows}
 
+def active_event_breakdown(db):
+    """Calculate both existing summaries from a single consistent D1 scan."""
+    rows=db.query(
+      'SELECT field_name,event_type,COUNT(*) AS n FROM events '
+      'WHERE active=1 AND occurred_at>=? GROUP BY field_name,event_type',
+      [settings.live_cutoff_utc]
+    )
+    by_field={}
+    by_type={}
+    for row in rows:
+        n=int(row['n'])
+        field=row['field_name']
+        kind=row['event_type']
+        by_field[field]=by_field.get(field,0)+n
+        by_type[kind]=by_type.get(kind,0)+n
+    return dict(sorted(by_field.items())),dict(sorted(by_type.items()))
+
+
 def process_updates(db,tg):
     offset=int(db.get_state('telegram_offset','0') or 0)
     initial_offset=offset
@@ -1413,8 +1431,7 @@ async def run():
     save_pending_audits(db,pending)
     if policy_recheck:
         db.set_state(AUDIT_POLICY_RECHECK_STATE,'1')
-    active_by_field=active_event_counts(db)
-    active_by_type=active_event_type_counts(db)
+    active_by_field,active_by_type=active_event_breakdown(db)
     actionable_new_count=sum(
       1 for event,_item in all_new
       if event.get('field_name') in ACTIONABLE_FIELDS
