@@ -75,6 +75,9 @@ def main():
     pages=max(10,(limit+99)//100*3)
     read_budget=max(30000,pages*110+limit*20+100)
     write_budget=max(3500,limit*6+100)
+    if COMPACT and limit<=100:
+        # Keep the pilot reservoir small; large legacy runs are unchanged.
+        read_budget,write_budget=12000,1200
     def quota_ok(stage):
         spent_reads=sum(u["reads"] for u in USAGE.values())
         spent_writes=sum(u["writes"] for u in USAGE.values())
@@ -96,9 +99,9 @@ def main():
     state=rows(MAIN,"SELECT value FROM service_state WHERE key=?",[key])
     cursor=json.loads(state[0]["value"]) if state else ["",0]
     if COMPACT and not state:
-        first=rows(MAIN,"SELECT observed_at,rowid FROM kufar_ads_live INDEXED BY kufar_live_present_observed WHERE present=0 AND length(raw_json)>1024 AND json_extract(raw_json,'$._radar_raw_v')=1 ORDER BY observed_at,rowid LIMIT 1")
+        first=rows(MAIN,"SELECT observed_at,rowid FROM (SELECT observed_at,rowid,raw_json FROM kufar_ads_live INDEXED BY kufar_live_present_observed WHERE present=0 ORDER BY observed_at,rowid LIMIT 6000) WHERE length(raw_json)>1024 AND json_extract(raw_json,'$._radar_raw_v')=1 ORDER BY observed_at,rowid LIMIT 1")
         if first:cursor=[first[0]["observed_at"],first[0]["rowid"]-1]
-        else:print(json.dumps({"verified":True,"offloaded":0,"reason":"no eligible gzip payloads"}));return
+        # If the bounded seek found nothing, advance via the ordinary cursor pages.
         if not quota_ok("initial_seek"):return
     selected=[]; scanned=0; next_cursor=cursor
     for _ in range(pages):
@@ -138,6 +141,8 @@ def main():
         entries.append({"ad_id":row["ad_id"],"observed_at":row["observed_at"],"sha256":h,"payload":v,"projection":proj})
         if h in by_hash:assert by_hash[h]==v
         by_hash[h]=v
+    if COMPACT and limit<=100 and (sum(u["reads"] for u in USAGE.values())+4000>read_budget or sum(u["writes"] for u in USAGE.values())+900>write_budget):
+        print(json.dumps({"status":"skipped_local_budget","stage":"before_archive","offloaded":0}));return
     if not quota_ok("before_archive"):return
     ARCHIVE_NAME,ARCHIVE,created=provision(
         lambda page:api("?per_page=100&page="+str(page),full=True),
@@ -164,6 +169,8 @@ def main():
         gh("release","download",tag,"-R",REPO,"-p",name,"-D",r)
         copy=Path(r,name).read_bytes()
         assert sha(copy)==digest and unpack(copy)==package
+    if COMPACT and limit<=100 and (sum(u["reads"] for u in USAGE.values())+1000>read_budget or sum(u["writes"] for u in USAGE.values())+400>write_budget):
+        print(json.dumps({"status":"skipped_local_budget","stage":"before_source","offloaded":0}));return
     if not quota_ok("before_source"):return
     pointers={};statements=[]
     for e in entries:
