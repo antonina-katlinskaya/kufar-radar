@@ -95,6 +95,11 @@ def main():
     key="bir_compact_cold_offload_cursor_v1" if COMPACT else "bir_cold_offload_cursor_v2"
     state=rows(MAIN,"SELECT value FROM service_state WHERE key=?",[key])
     cursor=json.loads(state[0]["value"]) if state else ["",0]
+    if COMPACT and not state:
+        first=rows(MAIN,"SELECT observed_at,rowid FROM kufar_ads_live INDEXED BY kufar_live_present_observed WHERE present=0 AND length(raw_json)>1024 AND json_extract(raw_json,'$._radar_raw_v')=1 ORDER BY observed_at,rowid LIMIT 1")
+        if first:cursor=[first[0]["observed_at"],first[0]["rowid"]-1]
+        else:print(json.dumps({"verified":True,"offloaded":0,"reason":"no eligible gzip payloads"}));return
+        if not quota_ok("initial_seek"):return
     selected=[]; scanned=0; next_cursor=cursor
     for _ in range(pages):
         # SQLite's tuple inequality rescans equal timestamps. Seek each range separately.
@@ -112,7 +117,7 @@ def main():
             break
         for row in page["results"]:
             next_cursor=[row["observed_at"],row["cursor_rowid"]]
-            if row["present"]==0 and len(row["raw_json"])>1024 and '"_radar_raw_ref"' not in row["raw_json"]:
+            if row["present"]==0 and len(row["raw_json"])>1024 and '"_radar_raw_ref"' not in row["raw_json"] and (not COMPACT or json.loads(row["raw_json"]).get("_radar_raw_v")==1):
                 selected.append(row)
                 if len(selected)==limit:break
         if len(selected)==limit:break
