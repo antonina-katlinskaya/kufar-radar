@@ -35,6 +35,8 @@ def _record_usage(database_id, body, results):
             op[dest] += meta[source]
 
 class D1:
+    supports_kufar_snapshot_guard = True
+
     def __init__(self, database_id=None):
         missing = [k for k,v in {
             'CF_ACCOUNT_ID': settings.cf_account_id,

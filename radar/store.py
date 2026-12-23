@@ -1,4 +1,4 @@
-import json, hashlib
+import json, hashlib, secrets
 from datetime import datetime, timezone
 from .models import KufarListing, BirListing
 from .years import kufar_year, bir_year, verified_bir_year
@@ -197,7 +197,112 @@ def _fresh_first_seen_listing(raw, checked_at):
         return False
 
 
+# The certificate covers an exact source snapshot, and is valid only while
+# the corresponding operational stock has not been modified. Invalidation
+# is enforced inside SQLite, including writes from maintenance or other tools.
+_KUFAR_GUARD_PREFIX = 'kufar_snapshot_guard_v1:'
+_KUFAR_GUARD_TRIGGERS = (
+    ('kufar_snapshot_guard_v1_insert', f"""
+        CREATE TRIGGER IF NOT EXISTS kufar_snapshot_guard_v1_insert
+        AFTER INSERT ON kufar_ads WHEN NEW.active=1
+        BEGIN
+          DELETE FROM state WHERE key='{_KUFAR_GUARD_PREFIX}' || NEW.profile_id;
+        END"""),
+    ('kufar_snapshot_guard_v1_update', f"""
+        CREATE TRIGGER IF NOT EXISTS kufar_snapshot_guard_v1_update
+        AFTER UPDATE ON kufar_ads WHEN OLD.active=1 OR NEW.active=1
+        BEGIN
+          DELETE FROM state WHERE key IN (
+            '{_KUFAR_GUARD_PREFIX}' || OLD.profile_id,
+            '{_KUFAR_GUARD_PREFIX}' || NEW.profile_id
+          );
+        END"""),
+    ('kufar_snapshot_guard_v1_delete', f"""
+        CREATE TRIGGER IF NOT EXISTS kufar_snapshot_guard_v1_delete
+        AFTER DELETE ON kufar_ads WHEN OLD.active=1
+        BEGIN
+          DELETE FROM state WHERE key='{_KUFAR_GUARD_PREFIX}' || OLD.profile_id;
+        END"""),
+)
+
+
+def _kufar_guard_ready(db):
+    """Ensure invalidation exists before trusting any persisted certificate.
+
+    Recreating a missing guard invalidates every earlier certificate. A DDL
+    failure is an optimization failure only; the original full scan remains
+    available. Check once per D1 instance, not once per profile.
+    """
+    ready=getattr(db,'_kufar_guard_ready',None)
+    if ready is not None:
+        return ready
+    names=[name for name,_ in _KUFAR_GUARD_TRIGGERS]
+    try:
+        marks=','.join('?' for _ in names)
+        sql=f"SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='kufar_ads' AND name IN ({marks})"
+        found={row['name'] for row in db.query(sql,names)}
+        if found != set(names):
+            db.batch([
+                ("DELETE FROM state WHERE key>=? AND key<?",
+                 [_KUFAR_GUARD_PREFIX,_KUFAR_GUARD_PREFIX[:-1]+';']),
+                *[(ddl,[]) for _,ddl in _KUFAR_GUARD_TRIGGERS],
+            ])
+            found={row['name'] for row in db.query(sql,names)}
+        ready=found==set(names)
+    except Exception as exc:
+        print(f'KUFAR_SNAPSHOT_GUARD_UNAVAILABLE type={type(exc).__name__}')
+        ready=False
+    db._kufar_guard_ready=ready
+    return ready
+
+
+def _snapshot_certificate(items,profile_id):
+    """Hash complete incoming records, not just dates or price fingerprints.
+
+    Duplicate/misowned IDs are not certified. A daily full reconciliation
+    bounds the lifetime of any certificate even if storage was maintained
+    outside the normal workflow. Item ordering alone is irrelevant.
+    """
+    ids=set()
+    for item in items:
+        if item.ad_id in ids or str(item.profile_id)!=str(profile_id):
+            return None
+        ids.add(item.ad_id)
+    digest=hashlib.sha256()
+    for item in sorted(items,key=lambda x:x.ad_id):
+        value=json.dumps(vars(item),sort_keys=True,ensure_ascii=False,
+                         separators=(',',':'),default=str).encode('utf-8')
+        digest.update(str(len(value)).encode('ascii')+b':'+value)
+    return f'valid:{now()[:10]}:{len(items)}:{digest.hexdigest()}'
+
+
 def save_kufar(db,items,profile_id,*,return_previous_count=False):
+    # Production explicitly exposes this capability; legacy/mock DB callers
+    # retain the original implementation and return contract.
+    if getattr(db,'supports_kufar_snapshot_guard',False) is not True:
+        return _save_kufar_full(db,items,profile_id,return_previous_count=return_previous_count)
+    cert=_snapshot_certificate(items,profile_id)
+    if cert is None or not _kufar_guard_ready(db):
+        return _save_kufar_full(db,items,profile_id,return_previous_count=return_previous_count)
+    key=_KUFAR_GUARD_PREFIX+str(profile_id)
+    if db.get_state(key)==cert:
+        print(f'KUFAR_LOCAL_SNAPSHOT_REUSED profile={profile_id} items={len(items)}')
+        return ([],len(items)) if return_previous_count else []
+
+    # Publish a unique provisional marker before reading any local rows.
+    # Any insert, active update or delete removes it, even if performed
+    # concurrently. We may certify only a no-write reconciliation; a
+    # changed profile is scanned normally again on its next appearance.
+    marker='checking:'+secrets.token_hex(16)
+    db.set_state(key,marker)
+    def certify_no_writes():
+        db.execute('UPDATE state SET value=?,updated_at=? WHERE key=? AND value=?',
+                   [cert,now(),key,marker])
+    return _save_kufar_full(db,items,profile_id,return_previous_count=return_previous_count,
+                            _on_no_writes=certify_no_writes)
+
+
+def _save_kufar_full(db,items,profile_id,*,return_previous_count=False,_on_no_writes=None):
     # Read active stock plus only historical IDs present in this incoming snapshot.
     # Preserve the global primary-key lookup within the same profile.
     cur={r['ad_id']:r for r in _query_paged(db,'kufar_ads','profile_id=? AND active=1',(profile_id,),'ad_id')}
@@ -235,6 +340,10 @@ def save_kufar(db,items,profile_id,*,return_previous_count=False):
             stm.append(('UPDATE kufar_ads SET active=0,last_seen_at=? WHERE ad_id=?',[ts,aid]))
 
     for i in range(0,len(stm),75): db.batch(stm[i:i+75])
+    # Even when a legacy UPSERT touches a different profile's global ad ID,
+    # an attempted write must never certify this profile.
+    if not stm and _on_no_writes is not None:
+        _on_no_writes()
     return (changed,prev_active) if return_previous_count else changed
 
 def save_bir(db,items):
