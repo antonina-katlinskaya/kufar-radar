@@ -80,19 +80,42 @@ def strict_tuple_violation(k,reason):
     }
 
 class AuditSession:
-    def __init__(self, db, ad_ids=None):
+    def __init__(self, db, ad_ids=None, *, only_targets=False):
         self.db=db
-        self.candidates=current_bir(db)
+        if only_targets and ad_ids is None:
+            raise ValueError('Explicit target IDs are required for a bounded audit')
+        wanted=list(dict.fromkeys(str(ad_id) for ad_id in (ad_ids or [])))
+        self._only_target_ids=set(wanted) if only_targets else None
+        # The production caller supplies the complete audit target list. If
+        # there is nothing to audit, do not read the inventory or event rows.
+        self.candidates=current_bir(db) if not only_targets or wanted else []
         self.house_years=house_year_index(self.candidates)
-        self.inactive_candidates=inactive_bir(db)
+        # Historical inventory is needed only when a current match is
+        # insufficient. Preserve eager loading for legacy/unbounded callers.
+        self.inactive_candidates=None if only_targets else inactive_bir(db)
         self.active={}
-        for r in db.query('SELECT * FROM events WHERE active=1 AND occurred_at >= ?',[settings.live_cutoff_utc]):
-            self.active.setdefault(r['ad_id'],{})[r['field_name']]=r
+        if only_targets and not wanted:
+            active_rows=[]
+        elif only_targets and len(wanted)<=75:
+            marks=','.join('?' for _ in wanted)
+            # The existing (active,ad_id) index bounds the lookup. Without
+            # INDEXED BY SQLite can choose the date index and scan every
+            # active event, even with a short IN list.
+            active_rows=db.query(
+              f'SELECT * FROM events INDEXED BY idx_events_active '
+              f'WHERE active=1 AND ad_id IN ({marks}) AND occurred_at >= ? '
+              'ORDER BY occurred_at,id',[*wanted,settings.live_cutoff_utc]
+            )
+        else:
+            # Avoid repeated index probing for large target batches.
+            active_rows=db.query('SELECT * FROM events WHERE active=1 AND occurred_at >= ?',[settings.live_cutoff_utc])
+        for r in active_rows:
+            if self._only_target_ids is None or str(r['ad_id']) in self._only_target_ids:
+                self.active.setdefault(r['ad_id'],{})[r['field_name']]=r
         self.preferred={}
         self.passport_confidence={}
         self.passport_updated_at={}
         self.recent_versions={}
-        wanted=list(dict.fromkeys(str(ad_id) for ad_id in (ad_ids or [])))
         if wanted:
             for i in range(0,len(wanted),75):
                 chunk=wanted[i:i+75]
@@ -150,6 +173,9 @@ class AuditSession:
         return str(latest_at)>str(matched_at)
 
     def audit(self,k):
+        scoped=getattr(self,'_only_target_ids',None)
+        if scoped is not None and str(k.ad_id) not in scoped:
+            raise ValueError('Ad is outside the explicit audit target set')
         # Cheap authoritative first filter: if any current BIR object can explain
         # rooms + area (exact or rounded to 0.1) + exact fast-payment price,
         # the Kufar listing is valid. Floor/address/house/unit must not create
@@ -339,6 +365,8 @@ class AuditSession:
               'mismatches':{'review':('требуется проверка','несколько равнозначных помещений BIR')}
             }
 
+        if self.inactive_candidates is None:
+            self.inactive_candidates=inactive_bir(self.db)
         historical=match_new(k,self.inactive_candidates)
         if historical.confidence=='AMBIGUOUS':
             if strict_tuple_complete(k):
@@ -367,6 +395,9 @@ class AuditSession:
         return {'status':'INSUFFICIENT','ad_id':k.ad_id,'reason':'No confident current or historical Bir match','mismatches':{}}
 
     def sync(self,k,result):
+        scoped=getattr(self,'_only_target_ids',None)
+        if scoped is not None and str(k.ad_id) not in scoped:
+            raise ValueError('Ad is outside the explicit audit target set')
         ts=now(); status=result.get('status'); mism=result.get('mismatches') or {}; desired={}
 
         if status=='NO_BIR_OBJECT':
