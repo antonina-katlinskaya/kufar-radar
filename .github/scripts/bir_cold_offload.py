@@ -8,7 +8,8 @@ from radar.archive_shards import provision
 from radar.raw_payload import store_packed_records
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-MAIN="d8dd0219-8070-4f48-980d-312eba26209e"
+COMPACT=os.environ.get("BIR_COMPACT_OFFLOAD")=="1"
+MAIN="7a01f5dc-f5f3-4ce7-a341-86f2381f702a" if COMPACT else "d8dd0219-8070-4f48-980d-312eba26209e"
 TOKEN=os.environ["CF_D1_API_TOKEN"]
 ROOT="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database"
 REPO=os.environ["GITHUB_REPOSITORY"]
@@ -50,6 +51,11 @@ def projection(value):
         full=json.loads(original)
         assert full.get("category")==obj.get("category")
         assert [x for x in (full.get("ad_parameters") or []) if isinstance(x,dict) and x.get("p") in ("category","year_built")]==(obj.get("ad_parameters") or [])
+    if COMPACT:
+        assert obj.get("_radar_raw_v")==1, "Compact offload requires verified gzip"
+        for k in ("account_id","account_parameters"):
+            if k in obj:assert obj[k]==full.get(k)
+        return {k:v for k,v in obj.items() if k not in ("_radar_raw_v","_radar_raw_gzip","_radar_raw_sha256")}
     result={}
     if "category" in obj:result["category"]=obj["category"]
     if "ad_parameters" in obj:
@@ -80,11 +86,13 @@ def main():
             print(json.dumps({"status":"skipped_quota","stage":stage,"verified":False,"offloaded":0,"deleted_rows":0}))
         return allowed
     if not quota_ok("start"):return
-    main_bytes=int(api("/"+MAIN)["file_size"])
+    main_info=api("/"+MAIN)
+    if COMPACT:assert main_info["uuid"]==MAIN and main_info["name"]=="bir-compact-copy-20261218"
+    main_bytes=int(main_info["file_size"])
     print(json.dumps({"main_bytes_before":main_bytes,"effective_offload_limit":limit}))
     # Bound physical reads using the existing inactive/observed index, even when no candidates remain.
     # Advance only after successful verification; wrap on the next run at end of table.
-    key="bir_cold_offload_cursor_v2"
+    key="bir_compact_cold_offload_cursor_v1" if COMPACT else "bir_cold_offload_cursor_v2"
     state=rows(MAIN,"SELECT value FROM service_state WHERE key=?",[key])
     cursor=json.loads(state[0]["value"]) if state else ["",0]
     selected=[]; scanned=0; next_cursor=cursor
@@ -186,6 +194,7 @@ def main():
 def repack():
     # Manual pilot only. All mutations in one D1 transaction per batch.
     assert REPO=="antonina-katlinskaya/kufar-radar"
+    assert not COMPACT, "Legacy repack is disabled for compact D1"
     assert os.environ.get("REPACK_CONFIRM") in ("pilot-100","pilot-500","pilot-1000")
     limit=int(os.environ["REPACK_CONFIRM"].split("-")[1])
     read_budget={100:5000,500:25000,1000:50000}[limit]
