@@ -1,6 +1,10 @@
 import unittest
+import base64
+import copy
+import json
+from unittest.mock import patch
 from datetime import datetime, timezone, timedelta
-from notifications.radar_technical import daytime, pipeline_problem, observe_pipeline
+from notifications.radar_technical import daytime, pipeline_problem, observe_pipeline, Store, merge_technical_state
 
 
 class TechnicalTests(unittest.TestCase):
@@ -51,3 +55,56 @@ class TechnicalTests(unittest.TestCase):
         now=datetime(2026,11,26,12,tzinfo=timezone.utc)
         problem=('bir_database','quota')
         self.assertEqual(observe_pipeline({},problem,now,quota=True),(problem,True))
+
+
+class TechnicalStateConflictTests(unittest.TestCase):
+    def test_three_way_merge_preserves_separate_receipts(self):
+        base = {'schema': 1, 'incidents': {'x': {'active': True}}}
+        local = copy.deepcopy(base)
+        local['incidents']['x']['receipt'] = {'message_id': 14}
+        remote = copy.deepcopy(base)
+        remote['storage_incidents'] = {'archive': {'receipt': {'message_id': 31}}}
+        merged = merge_technical_state(base, local, remote)
+        self.assertEqual(merged['incidents']['x']['receipt']['message_id'], 14)
+        self.assertEqual(merged['storage_incidents']['archive']['receipt']['message_id'], 31)
+
+    def test_three_way_merge_refuses_conflicting_receipts(self):
+        base = {'incidents': {'x': {'active': True}}}
+        local = {'incidents': {'x': {'active': False}}}
+        remote = {'incidents': {'x': {'active': 'unknown'}}}
+        with self.assertRaisesRegex(RuntimeError, 'Concurrent'):
+            merge_technical_state(base, local, remote)
+
+    def test_retry_409_persists_merged_state_and_future_changes(self):
+        base = {'schema': 1, 'incidents': {'x': {'active': True}}}
+        current = copy.deepcopy(base)
+        current['storage_incidents'] = {'archive': {'receipt': {'message_id': 81}}}
+        successful = []
+        requests = []
+        def encoded(value):
+            return base64.b64encode(json.dumps(value).encode()).decode()
+        def fake_api(url, body=None, token=None, method=None, missing=False):
+            if method == 'PUT':
+                requests.append(json.loads(base64.b64decode(body['content'])))
+                if len(requests) == 1:
+                    raise RuntimeError('Remote request failed, HTTP 409')
+                successful.append(copy.deepcopy(requests[-1]))
+                return {'content': {'sha': 'written-' + str(len(successful))}}
+            if url.endswith('?ref=realt-state'):
+                if len(requests) == 0:
+                    return {'sha': 'base-sha', 'content': encoded(base)}
+                return {'sha': 'remote-sha', 'content': encoded(current)}
+            raise AssertionError(url)
+        with patch('notifications.radar_technical.api', side_effect=fake_api), patch('notifications.radar_technical.time.sleep'):
+            with patch.dict('os.environ', {'GITHUB_TOKEN': 'test-token'}):
+                store = Store()
+                store.data['incidents']['x']['receipt'] = {'message_id': 21}
+                store.save()
+                self.assertEqual(successful[0]['incidents']['x']['receipt']['message_id'], 21)
+                self.assertEqual(successful[0]['storage_incidents']['archive']['receipt']['message_id'], 81)
+                self.assertEqual(store.data, successful[0])
+                store.data['incidents']['x']['recovery_pending'] = {'text': 'recovered'}
+                store.save()
+                self.assertEqual(successful[1]['storage_incidents']['archive']['receipt']['message_id'], 81)
+                self.assertEqual(successful[1]['incidents']['x']['recovery_pending']['text'], 'recovered')
+                self.assertEqual(store.baseline, successful[1])
