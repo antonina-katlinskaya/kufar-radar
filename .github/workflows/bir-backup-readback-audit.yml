@@ -152,7 +152,7 @@ jobs:
               report["archive_unique_payloads_verified"]=len(refs)
               report["archive_shards_verified"]=archives
               # Manual local-only compaction rehearsal; never touches D1.
-              if os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch":
+              if os.environ.get("GITHUB_EVENT_NAME") in ("workflow_dispatch","push"):
                   def size():
                       return db.execute("PRAGMA page_count").fetchone()[0]*db.execute("PRAGMA page_size").fetchone()[0]
                   def fingerprint():
