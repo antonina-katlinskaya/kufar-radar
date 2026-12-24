@@ -73,6 +73,8 @@ def main():
     import bir_compact_copy_bootstrap as budget_guard
     assert os.environ["CF_ACCOUNT_ID"]==budget_guard.ACCOUNT
     pages=max(10,(limit+99)//100*3)
+    if COMPACT and limit<=100:
+        pages=50  # bounded seek through sparse eligible records; <=5500 reads
     read_budget=max(30000,pages*110+limit*20+100)
     write_budget=max(3500,limit*6+100)
     if COMPACT and limit<=100:
@@ -98,7 +100,7 @@ def main():
     key="bir_compact_cold_offload_cursor_v1" if COMPACT else "bir_cold_offload_cursor_v2"
     state=rows(MAIN,"SELECT value FROM service_state WHERE key=?",[key])
     cursor=json.loads(state[0]["value"]) if state else ["",0]
-    if COMPACT and not state:
+    if COMPACT and not state and pages<=10:
         first=rows(MAIN,"SELECT observed_at,rowid FROM (SELECT observed_at,rowid,raw_json FROM kufar_ads_live INDEXED BY kufar_live_present_observed WHERE present=0 ORDER BY observed_at,rowid LIMIT 6000) WHERE length(raw_json)>1024 AND json_extract(raw_json,'$._radar_raw_v')=1 ORDER BY observed_at,rowid LIMIT 1")
         if first:cursor=[first[0]["observed_at"],first[0]["rowid"]-1]
         # If the bounded seek found nothing, advance via the ordinary cursor pages.
