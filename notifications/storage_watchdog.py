@@ -5,7 +5,7 @@ from notifications.radar_technical import api, send, daytime, REPO, Store
 from notifications.incident_lifecycle import reconcile
 
 DATABASES = {
-    "Bir History": "d8dd0219-8070-4f48-980d-312eba26209e",
+    "Bir History": "7a01f5dc-f5f3-4ce7-a341-86f2381f702a",
     "Kufar/Bir violations": "43422bcb-fce7-4ddc-adc7-e9bf457f2837",
 }
 WORKFLOWS = {
