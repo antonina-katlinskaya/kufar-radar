@@ -73,11 +73,11 @@ def main():
     import bir_compact_copy_bootstrap as budget_guard
     assert os.environ["CF_ACCOUNT_ID"]==budget_guard.ACCOUNT
     pages=max(10,(limit+99)//100*3)
-    if COMPACT and limit<=100:
+    if COMPACT and limit<=200:
         pages=50  # bounded seek through sparse eligible records; <=5500 reads
     read_budget=max(30000,pages*110+limit*20+100)
     write_budget=max(3500,limit*6+100)
-    if COMPACT and limit<=100:
+    if COMPACT and limit<=200:
         # Keep the pilot reservoir small; large legacy runs are unchanged.
         read_budget,write_budget=12000,1200
     def quota_ok(stage):
@@ -143,7 +143,7 @@ def main():
         entries.append({"ad_id":row["ad_id"],"observed_at":row["observed_at"],"sha256":h,"payload":v,"projection":proj})
         if h in by_hash:assert by_hash[h]==v
         by_hash[h]=v
-    if COMPACT and limit<=100 and (sum(u["reads"] for u in USAGE.values())+4000>read_budget or sum(u["writes"] for u in USAGE.values())+900>write_budget):
+    if COMPACT and limit<=200 and (sum(u["reads"] for u in USAGE.values())+4000>read_budget or sum(u["writes"] for u in USAGE.values())+900>write_budget):
         print(json.dumps({"status":"skipped_local_budget","stage":"before_archive","offloaded":0}));return
     if not quota_ok("before_archive"):return
     ARCHIVE_NAME,ARCHIVE,created=provision(
@@ -171,7 +171,7 @@ def main():
         gh("release","download",tag,"-R",REPO,"-p",name,"-D",r)
         copy=Path(r,name).read_bytes()
         assert sha(copy)==digest and unpack(copy)==package
-    if COMPACT and limit<=100 and (sum(u["reads"] for u in USAGE.values())+1000>read_budget or sum(u["writes"] for u in USAGE.values())+400>write_budget):
+    if COMPACT and limit<=200 and (sum(u["reads"] for u in USAGE.values())+1000>read_budget or sum(u["writes"] for u in USAGE.values())+400>write_budget):
         print(json.dumps({"status":"skipped_local_budget","stage":"before_source","offloaded":0}));return
     if not quota_ok("before_source"):return
     pointers={};statements=[]
