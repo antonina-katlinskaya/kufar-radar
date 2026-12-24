@@ -98,13 +98,22 @@ class TechnicalStateConflictTests(unittest.TestCase):
         with patch('notifications.radar_technical.api', side_effect=fake_api), patch('notifications.radar_technical.time.sleep'):
             with patch.dict('os.environ', {'GITHUB_TOKEN': 'test-token'}):
                 store = Store()
-                store.data['incidents']['x']['receipt'] = {'message_id': 21}
+                entry = store.data['incidents']['x']
+                entry['receipt'] = {'message_id': 21}
                 store.save()
                 self.assertEqual(successful[0]['incidents']['x']['receipt']['message_id'], 21)
                 self.assertEqual(successful[0]['storage_incidents']['archive']['receipt']['message_id'], 81)
-                self.assertEqual(store.data, successful[0])
-                store.data['incidents']['x']['recovery_pending'] = {'text': 'recovered'}
+                self.assertEqual(store.remote_baseline, successful[0])
+                self.assertIs(entry, store.data['incidents']['x'])
+                self.assertEqual(store.baseline, store.data)
+                entry['recovery_pending'] = {'text': 'recovered'}
                 store.save()
                 self.assertEqual(successful[1]['storage_incidents']['archive']['receipt']['message_id'], 81)
                 self.assertEqual(successful[1]['incidents']['x']['recovery_pending']['text'], 'recovered')
-                self.assertEqual(store.baseline, successful[1])
+                self.assertEqual(store.remote_baseline, successful[1])
+                self.assertEqual(store.baseline, store.data)
+                self.assertIs(entry, store.data['incidents']['x'])
+                entry['active'] = False
+                self.assertTrue(store.baseline['incidents']['x']['active'])
+                store.save()
+                self.assertFalse(successful[2]['incidents']['x']['active'])

@@ -174,19 +174,23 @@ class Store:
         if self.data.get('schema') != 1 or not isinstance(self.data.get('incidents'), dict):
             raise RuntimeError('Invalid isolated technical-notification state')
         self.baseline = copy.deepcopy(self.data)
+        self.remote_baseline = copy.deepcopy(self.data)
 
     def save(self):
         # Refresh and merge in case another workflow changed the state branch.
         base = self.baseline
         local = copy.deepcopy(self.data)
+        remote_data = self.remote_baseline
+        sha = self.sha
         for attempt in range(5):
+            merged = merge_technical_state(base, local, remote_data)
             payload = {
                 'message': 'radar: persist technical notification receipt [skip ci]',
                 'branch': BRANCH,
-                'content': base64.b64encode(json.dumps(local, ensure_ascii=False).encode()).decode(),
+                'content': base64.b64encode(json.dumps(merged, ensure_ascii=False).encode()).decode(),
             }
-            if self.sha:
-                payload['sha'] = self.sha
+            if sha:
+                payload['sha'] = sha
             try:
                 response = api(self.url, payload, self.token, 'PUT')
             except RuntimeError as exc:
@@ -196,16 +200,14 @@ class Store:
                 remote = api(self.url + '?ref=' + BRANCH, token=self.token, missing=True)
                 remote_data = (json.loads(base64.b64decode(remote['content']))
                                if remote else {'schema': 1, 'incidents': {}})
-                local = merge_technical_state(base, local, remote_data)
-                base = remote_data
-                self.sha = remote['sha'] if remote else None
+                if remote_data.get('schema') != 1 or not isinstance(remote_data.get('incidents'), dict):
+                    raise RuntimeError('Invalid isolated technical-notification state')
+                sha = remote['sha'] if remote else None
                 continue
             self.sha = response['content']['sha']
-            # Keep the same shared dictionary object for incident_lifecycle callers.
-            persisted = copy.deepcopy(local)
-            self.data.clear()
-            self.data.update(persisted)
-            self.baseline = persisted
+            # Preserve every live nested reference held by incident_lifecycle.
+            self.baseline = copy.deepcopy(local)
+            self.remote_baseline = copy.deepcopy(merged)
             return
 
 def send(text):
