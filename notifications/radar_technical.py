@@ -139,6 +139,31 @@ def api(url, body=None, token=None, method=None, missing=False):
         raise RuntimeError('Remote request failed; credential-bearing URL suppressed') from None
 
 
+def merge_technical_state(base, local, remote):
+    """Three-way merge: never silently discard concurrent notification receipts."""
+    if not all(isinstance(x, dict) for x in (base, local, remote)):
+        if local == base:
+            return copy.deepcopy(remote)
+        if remote == base or local == remote:
+            return copy.deepcopy(local)
+        raise RuntimeError("Concurrent technical state conflict")
+    out = copy.deepcopy(remote)
+    for key in base.keys() | local.keys():
+        if key not in local:
+            if key in remote and remote[key] != base[key]:
+                raise RuntimeError("Concurrent technical state deletion conflict")
+            out.pop(key, None)
+        elif key not in base:
+            if key in remote and remote[key] != local[key]:
+                raise RuntimeError("Concurrent technical state insertion conflict")
+            out[key] = copy.deepcopy(local[key])
+        elif local[key] != base[key]:
+            if key not in remote:
+                raise RuntimeError("Concurrent technical state removal conflict")
+            out[key] = merge_technical_state(base[key], local[key], remote[key])
+    return out
+
+
 class Store:
     def __init__(self):
         self.url = f'https://api.github.com/repos/{REPO}/contents/{STATE_PATH}'
@@ -148,57 +173,39 @@ class Store:
         self.data = json.loads(base64.b64decode(remote['content'])) if remote else {'schema': 1, 'incidents': {}}
         if self.data.get('schema') != 1 or not isinstance(self.data.get('incidents'), dict):
             raise RuntimeError('Invalid isolated technical-notification state')
-
         self.baseline = copy.deepcopy(self.data)
 
     def save(self):
-        # Merge only locally changed keys on a concurrent state update.
-        # Preserve the live dict identity used by incident reconciliation.
-        def merge(base, local, remote):
-            if not all(isinstance(x, dict) for x in (base, local, remote)):
-                if local == base: return copy.deepcopy(remote)
-                if remote == base or local == remote: return copy.deepcopy(local)
-                raise RuntimeError("Concurrent technical state conflict")
-            out = copy.deepcopy(remote)
-            for key in base.keys() | local.keys():
-                if key not in local:
-                    if key in remote and remote[key] != base[key]:
-                        raise RuntimeError("Concurrent technical state deletion conflict")
-                    out.pop(key, None)
-                elif key not in base:
-                    if key in remote and remote[key] != local[key]:
-                        raise RuntimeError("Concurrent technical state insertion conflict")
-                    out[key] = copy.deepcopy(local[key])
-                elif local[key] != base[key]:
-                    if key not in remote:
-                        raise RuntimeError("Concurrent technical state removal conflict")
-                    out[key] = merge(base[key], local[key], remote[key])
-            return out
-
-        payload = {'message': 'radar: persist technical notification receipt [skip ci]',
-                   'branch': BRANCH,
-                   'content': base64.b64encode(json.dumps(self.data, ensure_ascii=False).encode()).decode()}
-        if self.sha:
-            payload['sha'] = self.sha
+        # Refresh and merge in case another workflow changed the state branch.
+        base = self.baseline
+        local = self.data
         for attempt in range(5):
+            payload = {
+                'message': 'radar: persist technical notification receipt [skip ci]',
+                'branch': BRANCH,
+                'content': base64.b64encode(json.dumps(local, ensure_ascii=False).encode()).decode(),
+            }
+            if self.sha:
+                payload['sha'] = self.sha
             try:
                 response = api(self.url, payload, self.token, 'PUT')
-                self.sha = response['content']['sha']
-                self.baseline = copy.deepcopy(self.data)
-                return
             except RuntimeError as exc:
-                if str(exc) != "Remote request failed, HTTP 409" or attempt == 4:
+                if str(exc) != 'Remote request failed, HTTP 409' or attempt == 4:
                     raise
                 time.sleep(0.5 * (attempt + 1))
-                remote = api(self.url + '?ref=' + BRANCH, token=self.token)
-                current = json.loads(base64.b64decode(remote['content']))
-                merged = merge(self.baseline, self.data, current)
-                payload['sha'] = remote['sha']
-                payload['content'] = base64.b64encode(json.dumps(merged, ensure_ascii=False).encode()).decode()
-                # Keep local references intact; future saves must merge remote changes again.
-                self.sha = remote['sha']
-        
-
+                remote = api(self.url + '?ref=' + BRANCH, token=self.token, missing=True)
+                remote_data = (json.loads(base64.b64decode(remote['content']))
+                               if remote else {'schema': 1, 'incidents': {}})
+                local = merge_technical_state(base, local, remote_data)
+                base = remote_data
+                self.sha = remote['sha'] if remote else None
+                continue
+            self.sha = response['content']['sha']
+            # Keep the same shared dictionary object for incident_lifecycle callers.
+            self.data.clear()
+            self.data.update(local)
+            self.baseline = copy.deepcopy(local)
+            return
 
 def send(text):
     token = os.environ['TELEGRAM_BOT_TOKEN']
