@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/bir-compact-cold-offload.yml']
+    paths: ['.github/workflows/bir-compact-cold-offload.yml', '.github/scripts/bir_cold_offload.py']
   schedule:
     - cron: '35 17,20,23 * * *' # 20:35, 23:35, 02:35 Minsk; quota-gated
 permissions:
