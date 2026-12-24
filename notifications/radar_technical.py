@@ -178,7 +178,7 @@ class Store:
     def save(self):
         # Refresh and merge in case another workflow changed the state branch.
         base = self.baseline
-        local = self.data
+        local = copy.deepcopy(self.data)
         for attempt in range(5):
             payload = {
                 'message': 'radar: persist technical notification receipt [skip ci]',
@@ -202,9 +202,10 @@ class Store:
                 continue
             self.sha = response['content']['sha']
             # Keep the same shared dictionary object for incident_lifecycle callers.
+            persisted = copy.deepcopy(local)
             self.data.clear()
-            self.data.update(local)
-            self.baseline = copy.deepcopy(local)
+            self.data.update(persisted)
+            self.baseline = persisted
             return
 
 def send(text):
