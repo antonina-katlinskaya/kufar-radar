@@ -1,10 +1,6 @@
 name: Bir - automatic verified cold payload archiving
 on:
   workflow_dispatch:
-  schedule:
-    # Run heavy archiving during the ordinary Minsk night pause.
-    - cron: '20 23 * * *'
-    - cron: '35 20,2 * * *'
 permissions:
   contents: write
   actions: read
@@ -13,7 +9,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   archive:
-    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    if: ${{ false }} # Retired source retained intact for rollback
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
