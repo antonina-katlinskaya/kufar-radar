@@ -40,4 +40,4 @@ def switch_sql():
     return "; ".join([*guard(SOURCE,TARGET),*unsync("repack_v2_fwd"),f"ALTER TABLE {SOURCE} RENAME TO {OLD}",f"ALTER TABLE {TARGET} RENAME TO {SOURCE}",fx(SOURCE,"repack_v2_new_fx"),*sync(SOURCE,OLD,"repack_v2_rev")])+";"
 
 def rollback_sql():
-    return "; ".join([*guard(SOURCE,OLD),*unsync("repack_v2_rev"),f"ALTER TABLE {SOURCE} RENAME TO {TARGET}",f"ALTER TABLE {OLD} RENAME TO {SOURCE}"])+";"
+    return "; ".join([*guard(SOURCE,OLD),*unsync("repack_v2_rev"),f"ALTER TABLE {SOURCE} RENAME TO {TARGET}",f"ALTER TABLE {OLD} RENAME TO {SOURCE}", "DROP TRIGGER repack_v2_new_fx", *sync(SOURCE,TARGET,"repack_v2_fwd")])+";"
