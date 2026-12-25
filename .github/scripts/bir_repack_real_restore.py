@@ -3,6 +3,7 @@ import hashlib,gzip,json,os,tempfile
 from pathlib import Path
 import pysqlite3 as sqlite3
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from bir_repack_bounded_verify import verify_page
 from bir_repack_views import preserve_views
 from bir_repack_schema import setup_sql,switch_sql,rollback_sql,OLD
 from bir_repack_rehearsal import SOURCE,TARGET,STATE,COLS,copy_batch,compare
@@ -48,7 +49,29 @@ def main():
             db.execute(f"DELETE FROM {TARGET}")
         batches=0
         while copy_batch(local): batches+=1
+        cursor=None
+        checked=0
+        while True:
+            page=verify_page(local,cursor)
+            checked+=page["checked"]
+            if page["done"]: break
+            cursor=page["cursor"]
         result=compare(local)
+        assert checked==result["source_count"]
+        # Verify detection of a mismatch, without committing any altered data.
+        db.execute("SAVEPOINT mismatch_test")
+        db.execute(f"UPDATE {TARGET} SET raw_json='mismatch' WHERE ad_id=(SELECT min(ad_id) FROM {TARGET})")
+        try:
+            # Local.query commits, so use a non-committing adapter here.
+            class ReadOnly:
+                def query(self,sql,params=()):
+                    return [dict(r) for r in db.execute(sql,params)]
+            try: verify_page(ReadOnly())
+            except RuntimeError: pass
+            else: raise AssertionError("Mismatch not detected")
+        finally:
+            db.execute("ROLLBACK TO mismatch_test")
+            db.execute("RELEASE mismatch_test")
         assert result["source_count"]==db.execute("SELECT count(*) FROM kufar_ads_live").fetchone()[0]
         local.batch(switch_sql())
         local.batch(rollback_sql())
@@ -79,6 +102,6 @@ def main():
         assert view_schema()==views and view_counts()==counts
         assert fingerprint()==baseline
         assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
-        print(json.dumps({"verified":True,"rows":result["source_count"],"batches":batches,"protected_tables":len(baseline),"views_verified":len(views),"view_values_verified":True,"index_shapes_verified":True,"production_writes":0,"backup_sha256":hashlib.sha256(raw).hexdigest()}))
+        print(json.dumps({"verified":True,"rows":result["source_count"],"batches":batches,"protected_tables":len(baseline),"bounded_rows_verified":checked,"mismatch_detection":True,"views_verified":len(views),"view_values_verified":True,"index_shapes_verified":True,"production_writes":0,"backup_sha256":hashlib.sha256(raw).hexdigest()}))
         db.close()
 if __name__=="__main__": main()
