@@ -43,7 +43,7 @@ def decode_archive_block(blob):
 
 
 def store_packed_records(query, batches, records):
-    """Idempotently store verified payloads as gzip blocks; retain legacy rows."""
+    """Idempotently store verified payloads; batches must execute each supplied group atomically."""
     query("CREATE TABLE IF NOT EXISTS raw_payload_blocks(id INTEGER PRIMARY KEY,payload BLOB NOT NULL)", [])
     query("CREATE TABLE IF NOT EXISTS raw_payload_lookup(sha256 TEXT PRIMARY KEY,block_id INTEGER NOT NULL,position INTEGER NOT NULL) WITHOUT ROWID", [])
     hashes=list(dict.fromkeys(row["sha256"] for row in records))
@@ -65,12 +65,16 @@ def store_packed_records(query, batches, records):
                     raise ValueError("Archive hash collision or corrupt existing entry")
     fresh=[row for row in records if row["sha256"] not in existing]
     inserted=0
-    for offset in range(0,len(fresh),10):
-        group=fresh[offset:offset+10]
+    # The offloader's D1 batch adapter submits at most ten statements in one
+    # transaction. Keep each block AND all of its lookup rows in that transaction.
+    # If the request fails (or its response is lost), replay verifies committed
+    # records or writes the whole missing block; no partial block can be indexed.
+    for offset in range(0,len(fresh),9):
+        group=fresh[offset:offset+9]
         packed=encode_archive_block(group)
         next_id=query("SELECT COALESCE(MAX(id),0)+1 AS id FROM raw_payload_blocks",[])[0]["id"]
-        query("INSERT INTO raw_payload_blocks(id,payload) VALUES(?,X'"+packed.hex()+"')",[next_id])
-        statements=[{"sql":"INSERT INTO raw_payload_lookup(sha256,block_id,position) VALUES(?,?,?)","params":[row["sha256"],next_id,pos]} for pos,row in enumerate(group)]
+        statements=[{"sql":"INSERT INTO raw_payload_blocks(id,payload) VALUES(?,X'"+packed.hex()+"')","params":[next_id]}]
+        statements.extend({"sql":"INSERT INTO raw_payload_lookup(sha256,block_id,position) VALUES(?,?,?)","params":[row["sha256"],next_id,pos]} for pos,row in enumerate(group))
         list(batches(statements))
         inserted+=len(group)
     restored=read_archive_records(query,hashes)
