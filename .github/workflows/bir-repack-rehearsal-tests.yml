@@ -388,3 +388,109 @@ jobs:
       - name: Remove download
         if: always()
         run: rm -rf backup
+  native-archive-comparison:
+    needs: unit
+    if: github.ref == 'refs/heads/bir-compaction-rehearsal-v2' && contains(github.event.head_commit.message, '[native-local]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography pysqlite3==0.6.0
+      - name: Fetch recent encrypted main backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" -w bir-encrypted-backup -b main -s success -L 1 --json databaseId,createdAt | python -c 'import json,sys,datetime as d; r=json.load(sys.stdin)[0]; age=d.datetime.now(d.timezone.utc)-d.datetime.fromisoformat(r["createdAt"].replace("Z","+00:00")); assert d.timedelta(0)<=age<=d.timedelta(hours=36), "backup too old"; print(r["databaseId"])')
+          echo "Encrypted backup run: $RUN_ID"
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+      - name: Compare native and precompressed originals locally
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os,gzip,base64,hashlib,json,tempfile,sys
+          from pathlib import Path
+          from datetime import datetime,timezone
+          import pysqlite3 as sqlite
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from radar.raw_payload import store_packed_records,read_archive_records,decode_raw
+          sys.path.insert(0,str(Path(".github/scripts").resolve()))
+          os.environ["BIR_COMPACT_OFFLOAD"]="1"
+          os.environ["CF_ACCOUNT_ID"]="local-only"
+          import bir_cold_offload as offload
+          def reject(*a,**kw):raise RuntimeError("No Cloudflare calls permitted")
+          offload.api=offload.gh=reject
+          def h(b):return hashlib.sha256(b).hexdigest()
+          def check(c,m):
+              if not c:raise RuntimeError(m)
+          def size(db):return db.execute("PRAGMA page_count").fetchone()[0]*db.execute("PRAGMA page_size").fetchone()[0]
+          def record(v,stamp):
+              b=v.encode("utf-8");return {"sha256":h(b),"payload":v,"payload_bytes":len(b),"created_at":stamp}
+          def archive(db,records):
+              db.row_factory=sqlite.Row
+              db.execute("PRAGMA auto_vacuum=FULL")
+              db.execute("CREATE TABLE raw_payloads(sha256 TEXT PRIMARY KEY,payload TEXT NOT NULL,payload_bytes INTEGER NOT NULL,created_at TEXT NOT NULL) WITHOUT ROWID")
+              db.commit();before=size(db)
+              def query(sql,p):return [dict(r) for r in db.execute(sql,p)]
+              def batch(items):
+                  check(len(items)<=10,"adapter batch size")
+                  with db:
+                      for it in items: db.execute(it["sql"],it["params"])
+                  return []
+              for start in range(0,len(records),200):
+                  group=records[start:start+200]
+                  check(store_packed_records(query,batch,group)["verified"]==len(group),"archive readback")
+              restored={r["sha256"]:r["payload"] for r in read_archive_records(query,[r["sha256"] for r in records])}
+              check(len(restored)==len(records),"archive count")
+              check(all(restored[r["sha256"]]==r["payload"] for r in records),"archive exact bytes")
+              check(db.execute("PRAGMA integrity_check").fetchone()[0]=="ok","archive integrity")
+              largest=db.execute("SELECT MAX(length(payload)) FROM raw_payload_blocks").fetchone()[0]
+              return restored,size(db)-before,largest
+          raw=Path("backup/bir-backup.enc").read_bytes()
+          check(raw[:4]==b"BIR1","backup format")
+          key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+          dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"bir-backup-v1"))
+          backup_sha=h(raw)
+          del key,raw
+          with tempfile.TemporaryDirectory() as tmp:
+              src=sqlite.connect(str(Path(tmp)/"source.sqlite"))
+              src.executescript(dump.decode("utf-8"));del dump
+              stamp=datetime.now(timezone.utc).isoformat()
+              envelopes={};native={};expected=[]
+              for (v,) in src.execute("SELECT raw_json FROM kufar_ads_live WHERE present=0 ORDER BY observed_at,rowid"):
+                  obj=json.loads(v)
+                  if len(v)<=1024 or "_radar_raw_ref" in obj or obj.get("_radar_raw_v")!=1:continue
+                  proj=offload.projection(v)
+                  original=gzip.decompress(base64.b64decode(obj["_radar_raw_gzip"],validate=True))
+                  check(h(original)==obj["_radar_raw_sha256"],"original hash")
+                  text=original.decode("utf-8")
+                  check(text.encode("utf-8")==original,"exact UTF-8 roundtrip")
+                  a,b=record(v,stamp),record(text,stamp)
+                  envelopes[a["sha256"]]=a;native[b["sha256"]]=b
+                  expected.append((a["sha256"],b["sha256"],proj))
+              check(len(expected)>1000,"real sample")
+              envelope_db=sqlite.connect(str(Path(tmp)/"envelopes.sqlite"))
+              native_db=sqlite.connect(str(Path(tmp)/"native.sqlite"))
+              old,old_bytes,old_largest=archive(envelope_db,list(envelopes.values()))
+              new,new_bytes,new_largest=archive(native_db,list(native.values()))
+              # Both versions use the existing v1 pointer decoder. Only the native bytes
+              # are verified here; exact envelope fallback still requires the independent
+              # encrypted packet and an explicit recovery-format compatibility test.
+              for old_h,native_h,proj in expected:
+                  ptr=json.dumps({"_radar_raw_ref":{"v":1,"archive":"bir-raw-history-01","sha256":native_h},**proj},ensure_ascii=False,separators=(",",":"))
+                  check(decode_raw(ptr,lambda k:new[k])==decode_raw(old[old_h]),"pointer semantic mismatch")
+                  check(h(gzip.decompress(base64.b64decode(json.loads(old[old_h])["_radar_raw_gzip"],validate=True)))==native_h,"native exact hash")
+              report={"backup_sha256":backup_sha,"rows":len(expected),"envelope_unique":len(envelopes),"native_unique":len(native),"envelope_archive_bytes":old_bytes,"native_archive_bytes":new_bytes,"saving_bytes":old_bytes-new_bytes,"max_envelope_block_bytes":old_largest,"max_native_block_bytes":new_largest,"exact_original_bytes_verified":True,"current_pointer_decoder_verified":True,"packet_fallback_compatibility":"not tested","d1_reads":0,"d1_writes":0,"production_writes":0}
+              print(json.dumps(report,sort_keys=True))
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("## Native original archive comparison\n\n```json\n"+json.dumps(report,indent=2)+"\n```\n")
+          PY
+      - name: Remove download
+        if: always()
+        run: rm -rf backup
