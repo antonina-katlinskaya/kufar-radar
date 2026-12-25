@@ -1,6 +1,6 @@
 """Explicit test-only smoke test. Never touches production tables."""
 from bir_repack_rehearsal import D1, SOURCE, TARGET, STATE
-from bir_repack_schema import OLD
+from bir_repack_schema import OLD,switch_sql
 from bir_repack_controller import execute
 import json
 from bir_repack_bounded_verify import verify_page
@@ -61,7 +61,28 @@ def main():
         else:
             raise RuntimeError("Missing row not detected")
         D1().query(f"INSERT INTO {TARGET} SELECT * FROM {SOURCE} WHERE ad_id='001'")
-        check(execute(D1(),"switch")["phase"]=="switched")
+        # Stale verification must reject the actual switch in the same transaction.
+        try:
+            D1().query(epoch_guard(initial_epoch)+switch_sql())
+        except Exception as exc:
+            import urllib.error
+            check(isinstance(exc,urllib.error.HTTPError) and exc.code==400)
+        else:
+            raise RuntimeError("Stale switch accepted")
+        check(execute(D1(),"status")["phase"]=="copy")
+        fresh_epoch=version(D1())
+        cursor=None
+        checked=0
+        while True:
+            page=verify_page(D1(),cursor)
+            checked+=page["checked"]
+            if page["done"]: break
+            cursor=page["cursor"]
+        check(checked==400)
+        switch=D1()
+        switch.query(epoch_guard(fresh_epoch)+switch_sql())
+        check(execute(D1(),"status")["phase"]=="switched")
+        print(json.dumps({"atomic_epoch_switch_verified":True,"reads":switch.reads,"writes":switch.writes}))
         D1().query(f"UPDATE {SOURCE} SET raw_json='after' WHERE ad_id='001'")
         check(execute(D1(),"rollback")["phase"]=="copy")
         check(D1().query(f"SELECT raw_json FROM {SOURCE} WHERE ad_id='001'")[0]["raw_json"]=="after")
