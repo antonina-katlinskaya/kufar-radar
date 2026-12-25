@@ -240,3 +240,151 @@ jobs:
       - name: Remove encrypted download
         if: always()
         run: rm -rf backup
+  real-archive-rehearsal:
+    needs: unit
+    if: github.ref == 'refs/heads/bir-compaction-rehearsal-v2' && contains(github.event.head_commit.message, '[archive-local]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography pysqlite3==0.6.0
+      - name: Fetch recent encrypted main backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" -w bir-encrypted-backup -b main -s success -L 1 --json databaseId,createdAt | python -c 'import json,sys,datetime as d; r=json.load(sys.stdin)[0]; age=d.datetime.now(d.timezone.utc)-d.datetime.fromisoformat(r["createdAt"].replace("Z","+00:00")); assert d.timedelta(0)<=age<=d.timedelta(hours=36), "backup too old"; print(r["databaseId"])')
+          echo "Encrypted backup run: $RUN_ID"
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+      - name: Rehearse real cold offload locally
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import gzip,hashlib,json,os,tempfile,sys
+          from pathlib import Path
+          from datetime import datetime,timezone
+          import pysqlite3 as sqlite
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from radar.raw_payload import store_packed_records,read_archive_records,decode_raw
+          sys.path.insert(0,str(Path(".github/scripts").resolve()))
+          os.environ["BIR_COMPACT_OFFLOAD"]="1"
+          os.environ["CF_ACCOUNT_ID"]="local-only"
+          import bir_cold_offload as offload
+          def reject(*a,**kw): raise RuntimeError("Network forbidden")
+          offload.api=offload.gh=reject
+          def check(ok,label):
+              if not ok: raise RuntimeError(label)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def size(db):return db.execute("PRAGMA page_count").fetchone()[0]*db.execute("PRAGMA page_size").fetchone()[0]
+          def q(n):return '"'+n.replace('"','""')+'"'
+          def fingerprints(db):
+              result={}
+              for (table,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"):
+                  cols=[x[1] for x in db.execute("PRAGMA table_xinfo("+q(table)+")") if table!="kufar_ads_live" or x[1]!="raw_json"]
+                  h=hashlib.sha256();n=0
+                  for row in db.execute("SELECT "+",".join(map(q,cols))+" FROM "+q(table)+" ORDER BY "+",".join(str(i+1) for i in range(len(cols)))):
+                      h.update(repr(row).encode()+b"\n");n+=1
+                  result[table]=(n,h.hexdigest())
+              return result
+          def main():
+              raw=Path("backup/bir-backup.enc").read_bytes()
+              check(raw[:4]==b"BIR1","backup format")
+              key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+              dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"bir-backup-v1"))
+              report={"backup_sha256":sha(raw),"d1_reads":0,"d1_writes":0,"production_writes":0}
+              with tempfile.TemporaryDirectory() as tmp:
+                  db=sqlite.connect(str(Path(tmp)/"main.sqlite"))
+                  db.executescript(dump.decode("utf-8"))
+                  del raw,dump,key
+                  check(db.execute("PRAGMA integrity_check").fetchone()[0]=="ok","initial integrity")
+                  report["restored_main_bytes"]=size(db)
+                  db.execute("PRAGMA auto_vacuum=FULL");db.execute("VACUUM")
+                  before=size(db);report["normalized_main_bytes"]=before
+                  baselines=fingerprints(db)
+                  raw_base={r[0]:sha(r[1].encode()) for r in db.execute("SELECT ad_id,raw_json FROM kufar_ads_live")}
+                  report["total_ads"]=len(raw_base)
+                  counts={};selected=[]
+                  for aid,v,observed,present in db.execute("SELECT ad_id,raw_json,observed_at,present FROM kufar_ads_live ORDER BY observed_at,rowid"):
+                      obj=json.loads(v)
+                      kind="ref" if "_radar_raw_ref" in obj else "gzip" if obj.get("_radar_raw_v")==1 else "other"
+                      k=("active_" if present else "inactive_")+kind
+                      counts[k]=counts.get(k,0)+1
+                      if not present and kind=="gzip" and len(v)>1024:
+                          selected.append({"ad_id":aid,"observed_at":observed,"sha256":sha(v.encode()),"payload":v,"projection":offload.projection(v)})
+                  report["payload_types"]=counts;report["eligible"]=len(selected)
+                  check(selected,"no eligible sample")
+                  archive=sqlite.connect(str(Path(tmp)/"archive.sqlite"));archive.row_factory=sqlite.Row
+                  archive.execute("PRAGMA auto_vacuum=FULL")
+                  archive.execute("CREATE TABLE raw_payloads(sha256 TEXT PRIMARY KEY,payload TEXT NOT NULL,payload_bytes INTEGER NOT NULL,created_at TEXT NOT NULL) WITHOUT ROWID")
+                  archive.commit();archive_start=size(archive)
+                  query=lambda sql,params:[dict(r) for r in archive.execute(sql,params)]
+                  archive_statements=0
+                  def batches(items):
+                      nonlocal archive_statements
+                      check(len(items)<=10,"batch exceeds adapter")
+                      with archive:
+                          result=[{"meta":{"changes":archive.execute(x["sql"],x["params"]).rowcount}} for x in items]
+                      archive_statements+=len(items)
+                      yield from result
+                  stamp=datetime.now(timezone.utc).isoformat()
+                  total_saved=0;packet_bytes=0;converted={}
+                  for start in range(0,len(selected),200):
+                      entries=selected[start:start+200]
+                      unique={e["sha256"]:{"sha256":e["sha256"],"payload":e["payload"],"payload_bytes":len(e["payload"].encode()),"created_at":stamp} for e in entries}
+                      result=store_packed_records(query,batches,list(unique.values()))
+                      check(result["verified"]==len(unique),"archive readback")
+                      package={"v":1,"archive":"bir-raw-history-01","created":stamp,"entries":entries}
+                      salt,nonce=os.urandom(16),os.urandom(12)
+                      encrypted=b"BIP1"+salt+nonce+AESGCM(offload.derive(salt)).encrypt(nonce,gzip.compress(json.dumps(package,ensure_ascii=False,separators=(",",":")).encode()),b"bir-payload-packet-v1")
+                      packet=Path(tmp)/"packet.enc";packet.write_bytes(encrypted);copy=packet.read_bytes()
+                      check(offload.unpack(copy)==package and sha(copy)==sha(encrypted),"packet readback")
+                      packet_bytes+=len(copy);packet.unlink()
+                      pd=sha(encrypted)
+                      asset="payload-"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-"+pd[:16]+".enc"
+                      tag="bir-payload-"+datetime.now(timezone.utc).strftime("%Y-%m")
+                      with db:
+                          for e in entries:
+                              ref={"v":1,"archive":"bir-raw-history-01","sha256":e["sha256"],"release":tag,"asset":asset,"packet_sha256":pd}
+                              pointer=json.dumps({"_radar_raw_ref":ref,**e["projection"]},ensure_ascii=False,separators=(",",":"))
+                              gain=len(e["payload"].encode())-len(pointer.encode())
+                              check(gain>0,"non-shrinking pointer")
+                              cur=db.execute("UPDATE kufar_ads_live SET raw_json=? WHERE ad_id=? AND present=0 AND raw_json=?",(pointer,e["ad_id"],e["payload"]))
+                              check(cur.rowcount==1,"source CAS");total_saved+=gain
+                              converted[e["ad_id"]]=(e["sha256"],pointer)
+                      if start==0:
+                          report["first_batch"]={"rows":len(entries),"logical_saved_bytes":total_saved,"main_size_after":size(db),"archive_increment":size(archive)-archive_start}
+                  check(fingerprints(db)==baselines,"non-payload data changed")
+                  hashes=list(dict.fromkeys(e[0] for e in converted.values()))
+                  restored={r["sha256"]:r["payload"] for r in read_archive_records(query,hashes)}
+                  check(len(restored)==len(hashes),"archive unique payloads")
+                  for aid,v in db.execute("SELECT ad_id,raw_json FROM kufar_ads_live"):
+                      if aid in converted:
+                          h,pointer=converted[aid]
+                          check(v==pointer and sha(restored[h].encode())==raw_base[aid],"reference integrity")
+                          check(decode_raw(v,lambda key:restored[key])==decode_raw(restored[h]),"semantic restore")
+                      else:check(sha(v.encode())==raw_base[aid],"unselected payload changed")
+                  check(db.execute("PRAGMA integrity_check").fetchone()[0]=="ok","final integrity")
+                  check(archive.execute("PRAGMA integrity_check").fetchone()[0]=="ok","archive integrity")
+                  check(not archive.execute("SELECT id FROM raw_payload_blocks WHERE id NOT IN (SELECT block_id FROM raw_payload_lookup) LIMIT 1").fetchone(),"orphan block")
+                  report.update({"archived_rows":len(converted),"unique_payloads":len(restored),"logical_source_saved_bytes":total_saved,"main_after_updates":size(db),"main_free_bytes":db.execute("PRAGMA freelist_count").fetchone()[0]*db.execute("PRAGMA page_size").fetchone()[0],"archive_additional_bytes":size(archive)-archive_start,"encrypted_packet_bytes":packet_bytes,"archive_insert_statements":archive_statements,"all_other_rows_unchanged":True,"all_payloads_restored":True})
+                  db.execute("VACUUM")
+                  check(fingerprints(db)==baselines,"post-vacuum integrity")
+                  report["main_after_local_vacuum"]=size(db)
+                  report["net_change_without_vacuum"]=report["main_after_updates"]-before+report["archive_additional_bytes"]
+                  report["net_change_after_local_vacuum"]=size(db)-before+report["archive_additional_bytes"]
+                  db.close();archive.close()
+              print(json.dumps(report,sort_keys=True))
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+                  f.write("## Real backup cold offload rehearsal\n\n```json\n"+json.dumps(report,indent=2)+"\n```\n")
+          if __name__=="__main__":main()
+          PY
+      - name: Remove download
+        if: always()
+        run: rm -rf backup
