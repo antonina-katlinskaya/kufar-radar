@@ -83,9 +83,10 @@ class PackedArchiveWriterTests(unittest.TestCase):
         self.db.execute("CREATE TABLE raw_payloads(sha256 TEXT PRIMARY KEY,payload TEXT NOT NULL,payload_bytes INTEGER NOT NULL,created_at TEXT NOT NULL)")
         self.query=lambda sql,params: [dict(r) for r in self.db.execute(sql,params)]
         def batches(statements):
-            for item in statements:
-                cur=self.db.execute(item["sql"],item["params"])
-                yield {"meta":{"changes":cur.rowcount}}
+            self.assertLessEqual(len(statements),10)
+            with self.db:
+                results=[{"meta":{"changes":self.db.execute(item["sql"],item["params"]).rowcount}} for item in statements]
+            yield from results
         self.batches=batches
         self.records=[]
         for i in range(13):
@@ -94,6 +95,29 @@ class PackedArchiveWriterTests(unittest.TestCase):
             self.records.append({"sha256":hashlib.sha256(raw).hexdigest(),"payload":payload,"payload_bytes":len(raw),"created_at":"2026-12-18T00:00:00Z"})
         legacy=self.records[0]
         self.db.execute("INSERT INTO raw_payloads VALUES (?,?,?,?)",(legacy["sha256"],legacy["payload"],legacy["payload_bytes"],legacy["created_at"]))
+        self.db.commit()
+    
+    def test_interrupted_atomic_block_and_commit_response_loss(self):
+        def interrupted(statements):
+            self.assertLessEqual(len(statements),10)
+            with self.db:
+                for item in statements[:2]:
+                    self.db.execute(item["sql"],item["params"])
+                raise RuntimeError("simulated failure inside batch")
+        with self.assertRaises(RuntimeError):
+            store_packed_records(self.query,interrupted,self.records[:4])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM raw_payload_blocks").fetchone()[0],0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM raw_payload_lookup").fetchone()[0],0)
+        def lost_response(statements):
+            list(self.batches(statements))
+            raise RuntimeError("simulated response loss after commit")
+        with self.assertRaises(RuntimeError):
+            store_packed_records(self.query,lost_response,self.records[:4])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM raw_payload_blocks").fetchone()[0],1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM raw_payload_lookup").fetchone()[0],3)
+        result=store_packed_records(self.query,self.batches,self.records[:4])
+        self.assertEqual(result,{"existing":4,"newly_packed":0,"verified":4})
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM raw_payload_blocks").fetchone()[0],1)
 
     def test_mixed_write_is_lossless_and_idempotent(self):
         first=store_packed_records(self.query,self.batches,self.records)
