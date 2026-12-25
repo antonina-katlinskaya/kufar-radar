@@ -3,6 +3,11 @@ on:
   push:
     branches: [bir-compaction-rehearsal-v2]
   workflow_dispatch:
+    inputs:
+      run_d1_smoke:
+        description: 'Explicitly allow a small live test against the isolated D1 database'
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -17,7 +22,7 @@ jobs:
       - run: python -m unittest discover -s .github/scripts -p 'test_bir_repack*.py' -v
   d1-smoke:
     needs: unit
-    if: github.ref == 'refs/heads/bir-compaction-rehearsal-v2' && !contains(github.event.head_commit.message, '[local-only]')
+    if: github.ref == 'refs/heads/bir-compaction-rehearsal-v2' && github.event_name == 'workflow_dispatch' && inputs.run_d1_smoke == true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
