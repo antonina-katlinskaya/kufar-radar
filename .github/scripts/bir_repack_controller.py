@@ -18,6 +18,12 @@ def execute(db, action):
     current = phase(db)
     if action == "status":
         return {"phase":current}
+    if current != "empty" and action in ("copy","verify","switch","rollback"):
+        # Rehearsal-only ceiling; production requires a different bounded verifier.
+        for table in (SOURCE, OLD if current == "switched" else TARGET):
+            rows = db.query(f"SELECT count(*) n FROM (SELECT ad_id FROM {table} LIMIT 401)")
+            if rows[0]["n"] > 400:
+                raise RuntimeError("Rehearsal row ceiling exceeded")
     if action == "setup" and current == "empty":
         db.query(setup_sql())
     elif action == "copy" and current == "copy":
