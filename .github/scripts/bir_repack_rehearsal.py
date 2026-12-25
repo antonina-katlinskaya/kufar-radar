@@ -18,8 +18,11 @@ class D1:
         self.token = os.environ["CLOUDFLARE_API_TOKEN"]
 
     def query(self, sql, params=()):
-        if self.reads >= 8000 or self.writes >= 1000:
-            raise RuntimeError("Rehearsal budget stop")
+        # Conservative reservation for bounded 400-row rehearsal only.
+        # Not a guarantee for arbitrary SQL or concurrent external writers.
+        read_reserve, write_reserve = 4000, 900
+        if self.reads + read_reserve > 12000 or self.writes + write_reserve > 1200:
+            raise RuntimeError("Insufficient rehearsal quota reserve")
         req = urllib.request.Request(self.url, data=json.dumps({"sql":sql,"params":list(params)}).encode(), headers={"Authorization":"Bearer "+self.token,"Content-Type":"application/json"})
         with urllib.request.urlopen(req, timeout=60) as response:
             data = json.load(response)
@@ -28,6 +31,8 @@ class D1:
         for r in data["result"]:
             self.reads += r["meta"]["rows_read"]
             self.writes += r["meta"]["rows_written"]
+        if self.reads > 12000 or self.writes > 1200:
+            raise RuntimeError("Unexpected usage; stop and inspect committed state")
         return data["result"][-1]["results"]
 
 def copy_batch(db):
