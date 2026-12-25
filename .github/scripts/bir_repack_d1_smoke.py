@@ -4,6 +4,7 @@ from bir_repack_schema import OLD
 from bir_repack_controller import execute
 import json
 from bir_repack_bounded_verify import verify_page
+from bir_repack_epoch import EPOCH,setup_epoch,version,epoch_guard
 
 def check(condition):
     if not condition:
@@ -24,6 +25,8 @@ def main():
         check(execute(D1(),"copy")["more"])
         check(not execute(D1(),"copy")["more"])
         check(execute(D1(),"verify")["missing"]==0)
+        D1().query(setup_epoch())
+        initial_epoch=version(D1())
         cursor=None
         checked=reads=writes=peak_reads=0
         while True:
@@ -36,8 +39,21 @@ def main():
             if page["done"]: break
             cursor=page["cursor"]
         check(checked==400 and writes==0)
+        check(version(D1())==initial_epoch)
+        D1().query(epoch_guard(initial_epoch))
         print(json.dumps({"bounded_verified":checked,"reads":reads,"writes":writes,"peak_page_reads":peak_reads}))
-        D1().query(f"DELETE FROM {TARGET} WHERE ad_id='001'")
+        mutation=D1()
+        mutation.query(f"DELETE FROM {TARGET} WHERE ad_id='001'")
+        check(version(D1())>initial_epoch)
+        try:
+            D1().query(epoch_guard(initial_epoch))
+        except Exception as exc:
+            import urllib.error
+            check(isinstance(exc,urllib.error.HTTPError) and exc.code==400)
+        else:
+            raise RuntimeError('Stale epoch accepted')
+        check(not D1().query("SELECT name FROM sqlite_schema WHERE name='repack_v2_epoch_guard'"))
+        print(json.dumps({'epoch_guard_verified':True,'mutation_reads':mutation.reads,'mutation_writes':mutation.writes}))
         try:
             verify_page(D1())
         except RuntimeError as exc:
@@ -51,7 +67,7 @@ def main():
         check(D1().query(f"SELECT raw_json FROM {SOURCE} WHERE ad_id='001'")[0]["raw_json"]=="after")
         print(json.dumps({"verified":True,"database":"test only"}))
     finally:
-        for t in (SOURCE,TARGET,OLD,STATE):
+        for t in (SOURCE,TARGET,OLD,STATE,EPOCH,'repack_v2_epoch_guard'):
             D1().query(f"DROP TABLE IF EXISTS {t}")
         check(execute(D1(),"status")["phase"]=="empty")
 
