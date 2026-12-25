@@ -1,0 +1,61 @@
+"""Local restored backup only; no Cloudflare requests."""
+import hashlib,gzip,json,os,tempfile
+from pathlib import Path
+import pysqlite3 as sqlite3
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from bir_repack_schema import setup_sql,switch_sql,rollback_sql,OLD
+from bir_repack_rehearsal import SOURCE,TARGET,STATE,COLS,copy_batch,compare
+
+class Local:
+    def __init__(self,db): self.db=db
+    def query(self,sql,params=()):
+        with self.db:
+            return [dict(r) for r in self.db.execute(sql,params)]
+    def batch(self,sql):
+        try: self.db.executescript("BEGIN;"+sql+"COMMIT;")
+        except Exception:
+            self.db.rollback()
+            raise
+
+def main():
+    raw=Path("backup/bir-backup.enc").read_bytes()
+    assert raw[:4]==b"BIR1"
+    key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+    dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"bir-backup-v1"))
+    with tempfile.TemporaryDirectory() as tmp:
+        db=sqlite3.connect(str(Path(tmp)/"restored.sqlite"))
+        db.executescript(dump.decode("utf-8"))
+        db.row_factory=sqlite3.Row
+        local=Local(db)
+        assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+        def fingerprint():
+            result={}
+            for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'repack_v2_%' ORDER BY name"):
+                quoted='"'+name.replace('"','""')+'"'
+                cols=len(db.execute("PRAGMA table_info("+quoted+")").fetchall())
+                h=hashlib.sha256()
+                for row in db.execute("SELECT * FROM "+quoted+" ORDER BY "+",".join(str(i+1) for i in range(cols))):
+                    h.update(repr(tuple(row)).encode()+b"\n")
+                result[name]=h.hexdigest()
+            return result
+        baseline=fingerprint()
+        original_cols=[r[1] for r in db.execute("PRAGMA table_info(kufar_ads_live)")]
+        assert original_cols==COLS.split(",")
+        local.batch(setup_sql())
+        with db:
+            db.execute(f"INSERT INTO {SOURCE} ({COLS}) SELECT {COLS} FROM kufar_ads_live")
+            db.execute(f"DELETE FROM {TARGET}")
+        batches=0
+        while copy_batch(local): batches+=1
+        result=compare(local)
+        assert result["source_count"]==db.execute("SELECT count(*) FROM kufar_ads_live").fetchone()[0]
+        local.batch(switch_sql())
+        local.batch(rollback_sql())
+        assert compare(local)==result
+        assert not db.execute(f"SELECT {COLS} FROM kufar_ads_live EXCEPT SELECT {COLS} FROM {SOURCE}").fetchone()
+        assert not db.execute(f"SELECT {COLS} FROM {SOURCE} EXCEPT SELECT {COLS} FROM kufar_ads_live").fetchone()
+        assert fingerprint()==baseline
+        assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+        print(json.dumps({"verified":True,"rows":result["source_count"],"batches":batches,"protected_tables":len(baseline),"production_writes":0,"backup_sha256":hashlib.sha256(raw).hexdigest()}))
+        db.close()
+if __name__=="__main__": main()
