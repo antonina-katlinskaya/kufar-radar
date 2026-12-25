@@ -3,6 +3,7 @@ import hashlib,gzip,json,os,tempfile
 from pathlib import Path
 import pysqlite3 as sqlite3
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from bir_repack_views import preserve_views
 from bir_repack_schema import setup_sql,switch_sql,rollback_sql,OLD
 from bir_repack_rehearsal import SOURCE,TARGET,STATE,COLS,copy_batch,compare
 
@@ -54,8 +55,19 @@ def main():
         assert compare(local)==result
         assert not db.execute(f"SELECT {COLS} FROM kufar_ads_live EXCEPT SELECT {COLS} FROM {SOURCE}").fetchone()
         assert not db.execute(f"SELECT {COLS} FROM {SOURCE} EXCEPT SELECT {COLS} FROM kufar_ads_live").fetchone()
+        # Exercise actual table name and dependent views on restored copy only.
+        views=[tuple(r) for r in db.execute("SELECT name,sql FROM sqlite_schema WHERE type='view' ORDER BY name")]
+        def view_schema():
+            return [tuple(r) for r in db.execute("SELECT name,sql FROM sqlite_schema WHERE type='view' ORDER BY name")]
+        def view_counts():
+            return {name:db.execute('SELECT count(*) FROM "'+name.replace('"','""')+'"').fetchone()[0] for name,_ in views}
+        counts=view_counts()
+        local.batch(preserve_views(views, "ALTER TABLE kufar_ads_live RENAME TO repack_v2_original; ALTER TABLE "+SOURCE+" RENAME TO kufar_ads_live"))
+        assert view_schema()==views and view_counts()==counts
+        local.batch(preserve_views(views, "ALTER TABLE kufar_ads_live RENAME TO "+SOURCE+"; ALTER TABLE repack_v2_original RENAME TO kufar_ads_live"))
+        assert view_schema()==views and view_counts()==counts
         assert fingerprint()==baseline
         assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
-        print(json.dumps({"verified":True,"rows":result["source_count"],"batches":batches,"protected_tables":len(baseline),"production_writes":0,"backup_sha256":hashlib.sha256(raw).hexdigest()}))
+        print(json.dumps({"verified":True,"rows":result["source_count"],"batches":batches,"protected_tables":len(baseline),"views_verified":len(views),"production_writes":0,"backup_sha256":hashlib.sha256(raw).hexdigest()}))
         db.close()
 if __name__=="__main__": main()
