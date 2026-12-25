@@ -1,6 +1,7 @@
 """Explicit test-only smoke test. Never touches production tables."""
 from bir_repack_rehearsal import D1, SOURCE, TARGET, STATE
-from bir_repack_schema import OLD,switch_sql
+from bir_repack_schema import OLD,switch_sql,guard
+from bir_repack_checkpoint import STATE as VERIFY_STATE,setup as checkpoint_setup,reset as checkpoint_reset,step as checkpoint_step
 from bir_repack_controller import execute
 import json
 from bir_repack_bounded_verify import verify_page
@@ -70,17 +71,29 @@ def main():
         else:
             raise RuntimeError("Stale switch accepted")
         check(execute(D1(),"status")["phase"]=="copy")
-        fresh_epoch=version(D1())
-        cursor=None
-        checked=0
-        while True:
-            page=verify_page(D1(),cursor)
-            checked+=page["checked"]
-            if page["done"]: break
-            cursor=page["cursor"]
-        check(checked==400)
+        checkpoint_setup(D1())
+        checkpoint_reset(D1())
+        first=checkpoint_step(D1())
+        check(first["checked"]==200 and not first["done"])
+        D1().query(f"UPDATE {SOURCE} SET raw_json='checkpoint mutation' WHERE ad_id='001'")
+        try:
+            checkpoint_step(D1())
+        except RuntimeError as exc:
+            check(str(exc)=="Verification invalidated; reset required")
+        else:
+            raise RuntimeError("Stale checkpoint accepted")
+        checkpoint_reset(D1())
+        first=checkpoint_step(D1())
+        second=checkpoint_step(D1())
+        final=checkpoint_step(D1())
+        check(first["checked"]==200 and second["checked"]==400 and final["done"] and final["checked"]==400)
+        check(checkpoint_step(D1())==final)
+        full=switch_sql()
+        prefix="; ".join(guard(SOURCE,TARGET))+"; "
+        check(full.startswith(prefix))
         switch=D1()
-        switch.query(epoch_guard(fresh_epoch)+switch_sql())
+        switch.query(epoch_guard(final["epoch"])+full[len(prefix):])
+        print(json.dumps({"checkpoint_verified":True,"checked":final["checked"],"bounded_switch_reads":switch.reads,"bounded_switch_writes":switch.writes}))
         check(execute(D1(),"status")["phase"]=="switched")
         print(json.dumps({"atomic_epoch_switch_verified":True,"reads":switch.reads,"writes":switch.writes}))
         D1().query(f"UPDATE {SOURCE} SET raw_json='after' WHERE ad_id='001'")
@@ -88,7 +101,7 @@ def main():
         check(D1().query(f"SELECT raw_json FROM {SOURCE} WHERE ad_id='001'")[0]["raw_json"]=="after")
         print(json.dumps({"verified":True,"database":"test only"}))
     finally:
-        for t in (SOURCE,TARGET,OLD,STATE,EPOCH,'repack_v2_epoch_guard'):
+        for t in (SOURCE,TARGET,OLD,STATE,EPOCH,VERIFY_STATE,'repack_v2_epoch_guard'):
             D1().query(f"DROP TABLE IF EXISTS {t}")
         check(execute(D1(),"status")["phase"]=="empty")
 
