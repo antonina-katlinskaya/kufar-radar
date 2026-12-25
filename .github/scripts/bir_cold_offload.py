@@ -6,9 +6,11 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from radar.archive_shards import provision
 from radar.raw_payload import store_packed_records
+from radar.archive_native_candidate import native_entry, open_packet, recover_entry
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 COMPACT=os.environ.get("BIR_COMPACT_OFFLOAD")=="1"
+NATIVE=os.environ.get("BIR_NATIVE_OFFLOAD")=="1"
 MAIN="7a01f5dc-f5f3-4ce7-a341-86f2381f702a" if COMPACT else "d8dd0219-8070-4f48-980d-312eba26209e"
 TOKEN=os.environ["CF_D1_API_TOKEN"]
 ROOT="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database"
@@ -65,9 +67,66 @@ def derive(salt):return hashlib.scrypt(TOKEN.encode(),salt=salt,n=2**17,r=8,p=1,
 def unpack(blob):
     assert blob[:4]==b"BIP1"
     return json.loads(gzip.decompress(AESGCM(derive(blob[4:20])).decrypt(blob[20:32],blob[32:],b"bir-payload-packet-v1")))
+def prepare_entries(selected,native=False):
+    """Keep exact source envelope for CAS and the independently recoverable packet."""
+    entries=[];by_hash={}
+    for row in selected:
+        v=row["raw_json"]
+        if native:
+            e,archived=native_entry(row["ad_id"],row["observed_at"],v)
+        else:
+            e={"ad_id":row["ad_id"],"observed_at":row["observed_at"],"sha256":sha(v.encode("utf-8")),"payload":v,"projection":projection(v)}
+            archived=v
+        h=e["sha256"]
+        if h in by_hash and by_hash[h]!=archived:
+            raise ValueError("Archive digest collision")
+        by_hash[h]=archived
+        entries.append(e)
+    if len({e["ad_id"] for e in entries})!=len(entries):
+        raise ValueError("Duplicate source identity")
+    return entries,by_hash
+
+def packet_bytes(package):
+    salt,nonce=os.urandom(16),os.urandom(12)
+    return b"BIP1"+salt+nonce+AESGCM(derive(salt)).encrypt(nonce,gzip.compress(json.dumps(package,ensure_ascii=False,separators=(",",":")).encode()),b"bir-payload-packet-v1")
+
+def verify_packet_copy(copy,package,by_hash,digest):
+    """Validate both the original archive bytes and the exact source envelope."""
+    ref={"v":1,"archive":package["archive"],"packet_sha256":digest}
+    opened=open_packet(copy,ref,derive)
+    if opened!=package:
+        raise ValueError("Independent packet differs")
+    for entry in package["entries"]:
+        payload,envelope=recover_entry(opened,dict(ref,sha256=entry["sha256"]),entry["ad_id"])
+        if payload!=by_hash[entry["sha256"]] or envelope!=entry["payload"]:
+            raise ValueError("Independent packet readback mismatch")
+
+def upload_and_verify_packet(tag,name,encrypted,package,by_hash):
+    """Read back through GitHub, not through the locally written file."""
+    digest=sha(encrypted)
+    with tempfile.TemporaryDirectory() as local,tempfile.TemporaryDirectory() as downloaded:
+        p=Path(local,name);p.write_bytes(encrypted)
+        gh("release","upload",tag,str(p),"-R",REPO)
+        gh("release","download",tag,"-R",REPO,"-p",name,"-D",downloaded)
+        copy=Path(downloaded,name).read_bytes()
+        verify_packet_copy(copy,package,by_hash,digest)
+    return digest
+
+def pointer_for(entry,archive,tag,name,digest):
+    ref={"v":1,"archive":archive,"sha256":entry["sha256"],"release":tag,"asset":name,"packet_sha256":digest}
+    if "_radar_raw_ref" in entry["projection"]:
+        raise ValueError("Invalid projection")
+    pointer=json.dumps({"_radar_raw_ref":ref,**entry["projection"]},ensure_ascii=False,separators=(",",":"))
+    if len(pointer.encode())>=len(entry["payload"].encode()):
+        raise ValueError("Offload does not reduce source payload")
+    return pointer
+
 def main():
     assert REPO=="antonina-katlinskaya/kufar-radar" and len(TOKEN)>=24
     limit=int(os.environ.get("OFFLOAD_LIMIT","200"));assert 1<=limit<=2000
+    # Native writes require explicit, compact-only, manually bounded opt-in.
+    if NATIVE and (not COMPACT or limit>50 or os.environ.get("BIR_NATIVE_CONFIRM")!="pilot-50"):
+        raise RuntimeError("Native offload is limited to an explicitly confirmed compact pilot")
     # Bound selection and reserve quota proportionally to the requested batch.
     # No extra scheduled executions; stop on any failed readback or backup gate.
     import bir_compact_copy_bootstrap as budget_guard
@@ -137,12 +196,7 @@ def main():
         save_cursor()
         print(json.dumps({"verified":True,"offloaded":0,"deleted_rows":0,"reason":"no eligible inactive payloads"}));return
     now=datetime.now(timezone.utc);stamp=now.isoformat()
-    entries=[];by_hash={}
-    for row in selected:
-        v=row["raw_json"];b=v.encode("utf-8");h=sha(b);proj=projection(v)
-        entries.append({"ad_id":row["ad_id"],"observed_at":row["observed_at"],"sha256":h,"payload":v,"projection":proj})
-        if h in by_hash:assert by_hash[h]==v
-        by_hash[h]=v
+    entries,by_hash=prepare_entries(selected,NATIVE)
     if COMPACT and limit<=200 and (sum(u["reads"] for u in USAGE.values())+4000>read_budget or sum(u["writes"] for u in USAGE.values())+900>write_budget):
         print(json.dumps({"status":"skipped_local_budget","stage":"before_archive","offloaded":0}));return
     if not quota_ok("before_archive"):return
@@ -157,28 +211,21 @@ def main():
     archive_write=store_packed_records(lambda sql,params:rows(ARCHIVE,sql,params),lambda statements:batches(ARCHIVE,statements),archive_records)
     # Independent permanent encrypted packet MUST be downloaded and verified
     # before any source reference is changed.
-    package={"v":1,"archive":ARCHIVE_NAME,"created":stamp,"entries":entries}
-    salt,nonce=os.urandom(16),os.urandom(12)
-    encrypted=b"BIP1"+salt+nonce+AESGCM(derive(salt)).encrypt(nonce,gzip.compress(json.dumps(package,ensure_ascii=False,separators=(",",":")).encode()),b"bir-payload-packet-v1")
-    assert unpack(encrypted)==package
+    package={"v":2 if NATIVE else 1,"archive":ARCHIVE_NAME,"created":stamp,"entries":entries}
+    encrypted=packet_bytes(package)
+    verify_packet_copy(encrypted,package,by_hash,sha(encrypted))
     digest=sha(encrypted);tag="bir-payload-"+now.strftime("%Y-%m")
     name="payload-"+now.strftime("%Y%m%dT%H%M%SZ")+"-"+digest[:16]+".enc"
     if subprocess.run(["gh","release","view",tag,"-R",REPO],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode!=0:
         gh("release","create",tag,"-R",REPO,"--target",os.environ["GITHUB_SHA"],"--title","Encrypted Bir payload archive "+now.strftime("%Y-%m"),"--notes","Verified encrypted original payloads. No automatic expiration. No plaintext.","--latest=false")
-    with tempfile.TemporaryDirectory() as d,tempfile.TemporaryDirectory() as r:
-        p=Path(d,name);p.write_bytes(encrypted)
-        gh("release","upload",tag,str(p),"-R",REPO)
-        gh("release","download",tag,"-R",REPO,"-p",name,"-D",r)
-        copy=Path(r,name).read_bytes()
-        assert sha(copy)==digest and unpack(copy)==package
+    if upload_and_verify_packet(tag,name,encrypted,package,by_hash)!=digest:
+        raise RuntimeError("Uploaded packet digest mismatch")
     if COMPACT and limit<=200 and (sum(u["reads"] for u in USAGE.values())+1000>read_budget or sum(u["writes"] for u in USAGE.values())+400>write_budget):
         print(json.dumps({"status":"skipped_local_budget","stage":"before_source","offloaded":0}));return
     if not quota_ok("before_source"):return
     pointers={};statements=[]
     for e in entries:
-        ref={"v":1,"archive":ARCHIVE_NAME,"sha256":e["sha256"],"release":tag,"asset":name,"packet_sha256":digest}
-        pointer=json.dumps({"_radar_raw_ref":ref,**e["projection"]},ensure_ascii=False,separators=(",",":"))
-        assert len(pointer.encode())<len(e["payload"].encode())
+        pointer=pointer_for(e,ARCHIVE_NAME,tag,name,digest)
         pointers[e["ad_id"]]=(pointer,e)
         statements.append({"sql":"UPDATE kufar_ads_live SET raw_json=? WHERE ad_id=? AND present=0 AND raw_json=?","params":[pointer,e["ad_id"],e["payload"]]})
     # Full-table COUNT scans consume the shared free D1 read quota.
@@ -204,7 +251,7 @@ def main():
     assert sum(u["reads"] for u in USAGE.values())<=read_budget and sum(u["writes"] for u in USAGE.values())<=write_budget
     save_cursor()
     print(json.dumps({"main_before":main_bytes,"main_after":int(api("/"+MAIN)["file_size"]),"archive_before":archive_before,"archive_after":int(api("/"+ARCHIVE)["file_size"]),"actual_usage":USAGE}))
-    print(json.dumps({"verified":True,"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"changed_identities_verified":len(changed),"global_count_check":"independent_backup_audit","archive_db":ARCHIVE_NAME,"archive_created":created,"archive_write":archive_write,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
+    print(json.dumps({"verified":True,"packet_version":package["v"],"selected":len(entries),"offloaded":len(changed),"source_bytes_saved":saved,"reported_main_bytes":size_after,"changed_identities_verified":len(changed),"global_count_check":"independent_backup_audit","archive_db":ARCHIVE_NAME,"archive_created":created,"archive_write":archive_write,"release":tag,"asset":name,"packet_sha256":digest,"deleted_rows":0}))
 def repack():
     # Manual pilot only. All mutations in one D1 transaction per batch.
     assert REPO=="antonina-katlinskaya/kufar-radar"
