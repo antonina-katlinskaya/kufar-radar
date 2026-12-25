@@ -166,17 +166,25 @@ def main():
         report["total_source_rows_after"]=len(expected)
         report["verified"]=True
     finally:
-        if owns_tables:
-            for name in [SOURCE,*TABLES.values()]:
-                query("DROP TABLE IF EXISTS "+name)
-            check(not rows("SELECT name FROM sqlite_schema WHERE name LIKE ?",[P+"%"]),"pilot cleanup incomplete")
-            report["isolated_d1_cleanup"]=True
-            report["size_after_cleanup"]=infosize()
-        if owns_release:
-            offload.gh("release","delete",tag,"-R",offload.REPO,"--yes","--cleanup-tag")
-            result=subprocess.run(["gh","release","view",tag,"-R",offload.REPO],capture_output=True,text=True)
-            check(result.returncode!=0 and "release not found" in result.stderr.lower(),"release cleanup not confirmed")
-            report["temporary_release_removed"]=True
+        try:
+            if owns_tables:
+                for name in [SOURCE,*TABLES.values()]:
+                    query("DROP TABLE IF EXISTS "+name)
+                check(not rows("SELECT name FROM sqlite_schema WHERE name LIKE ?",[P+"%"]),"pilot cleanup incomplete")
+                report["isolated_d1_cleanup"]=True
+                report["size_after_cleanup"]=infosize()
+        finally:
+            if owns_release:
+                offload.gh("release","delete",tag,"-R",offload.REPO,"--yes")
+                result=subprocess.run(["gh","release","view",tag,"-R",offload.REPO],capture_output=True,text=True)
+                check(result.returncode!=0 and "release not found" in result.stderr.lower(),"release cleanup not confirmed")
+                ref_path="repos/"+offload.REPO+"/git/ref/tags/"+tag
+                tag_result=subprocess.run(["gh","api",ref_path],capture_output=True,text=True)
+                if tag_result.returncode==0:
+                    offload.gh("api","--method","DELETE","repos/"+offload.REPO+"/git/refs/tags/"+tag)
+                    tag_result=subprocess.run(["gh","api",ref_path],capture_output=True,text=True)
+                check(tag_result.returncode!=0 and ("404" in tag_result.stderr or "not found" in tag_result.stderr.lower()),"temporary tag cleanup not confirmed")
+                report["temporary_release_removed"]=True
     report["d1_usage"]=usage()
     print(json.dumps(report,sort_keys=True))
     with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("## Isolated native D1 and GitHub release rehearsal\n\n```json\n"+json.dumps(report,indent=2)+"\n```\n")
