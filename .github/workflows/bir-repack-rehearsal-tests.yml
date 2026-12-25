@@ -96,16 +96,27 @@ jobs:
                   db.execute(f"CREATE TRIGGER rehearsal_real_sync_{suffix} AFTER {event} ON {q(src)} BEGIN {body} END")
           def unsync(db):
               for suf in "iud": db.execute("DROP TRIGGER rehearsal_real_sync_"+suf)
+          def affected_views(db):
+              views=list(db.execute("SELECT name,sql FROM sqlite_schema WHERE type='view' ORDER BY name"))
+              affected={LIVE}
+              while True:
+                  discovered={name for name,sql in views if any(re.search(r"(?i)(?<![\w])"+re.escape(t)+r"(?![\w])",sql) for t in affected)}
+                  if discovered <= affected: break
+                  affected.update(discovered)
+              return [(name,sql) for name,sql in views if name in affected]
           def swap(db,src,dst,cols,definitions):
               # All changes, including the full local parity guard, share one transaction.
               db.execute("BEGIN IMMEDIATE")
               try:
                   check(digest(db,LIVE)==digest(db,src),"cutover guard rejected mismatch")
                   unsync(db)
+                  views=affected_views(db)
+                  for name,_ in views: db.execute('DROP VIEW '+q(name))
                   for typ,name,_ in definitions: db.execute("DROP "+typ.upper()+" "+q(name))
                   db.execute(f"ALTER TABLE {q(LIVE)} RENAME TO {q(dst)}")
                   db.execute(f"ALTER TABLE {q(src)} RENAME TO {q(LIVE)}")
                   for _,_,sql in definitions: db.execute(sql)
+                  for _,sql in views: db.execute(sql)
                   sync(db,LIVE,dst,cols)
                   db.commit()
               except BaseException:
@@ -132,7 +143,7 @@ jobs:
                   integrity(db)
                   report["restored_bytes"]=size(db)
                   db.execute("PRAGMA foreign_keys=OFF")
-                  db.execute("PRAGMA legacy_alter_table=ON")
+                  db.execute("PRAGMA legacy_alter_table=OFF")
                   db.execute("PRAGMA auto_vacuum=FULL")
                   db.execute("VACUUM")
                   report["normalized_bytes"]=size(db)
@@ -145,6 +156,10 @@ jobs:
                   report["historical_rows"]=original[LIVE][0]
                   check(original[LIVE][0]>10000,"not a full backup")
                   original_schema=other_schema(db)
+                  report['dependent_views']=len(affected_views(db))
+                  report['explicit_view_recreation']=True
+                  # Dropping/recreating affected views avoids SQLite/D1 rewriting them to the old table.
+                  check(not db.execute("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name<>? AND lower(sql) LIKE '%kufar_ads_live%'",(LIVE,)).fetchone(),"external trigger dependency requires explicit handling")
                   original_deps=deps(db)
                   original_columns=db.execute("PRAGMA table_xinfo("+q(LIVE)+")").fetchall()
                   cols=[r[1] for r in original_columns if r[6]==0]
