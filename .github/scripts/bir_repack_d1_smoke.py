@@ -3,6 +3,7 @@ from bir_repack_rehearsal import D1, SOURCE, TARGET, STATE
 from bir_repack_schema import OLD
 from bir_repack_controller import execute
 import json
+from bir_repack_bounded_verify import verify_page
 
 def check(condition):
     if not condition:
@@ -23,6 +24,27 @@ def main():
         check(execute(D1(),"copy")["more"])
         check(not execute(D1(),"copy")["more"])
         check(execute(D1(),"verify")["missing"]==0)
+        cursor=None
+        checked=reads=writes=peak_reads=0
+        while True:
+            verifier=D1()
+            page=verify_page(verifier,cursor)
+            checked+=page["checked"]
+            reads+=verifier.reads
+            writes+=verifier.writes
+            peak_reads=max(peak_reads,verifier.reads)
+            if page["done"]: break
+            cursor=page["cursor"]
+        check(checked==400 and writes==0)
+        print(json.dumps({"bounded_verified":checked,"reads":reads,"writes":writes,"peak_page_reads":peak_reads}))
+        D1().query(f"DELETE FROM {TARGET} WHERE ad_id='001'")
+        try:
+            verify_page(D1())
+        except RuntimeError as exc:
+            check(str(exc)=="Verification mismatch")
+        else:
+            raise RuntimeError("Missing row not detected")
+        D1().query(f"INSERT INTO {TARGET} SELECT * FROM {SOURCE} WHERE ad_id='001'")
         check(execute(D1(),"switch")["phase"]=="switched")
         D1().query(f"UPDATE {SOURCE} SET raw_json='after' WHERE ad_id='001'")
         check(execute(D1(),"rollback")["phase"]=="copy")
