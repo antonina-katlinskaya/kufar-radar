@@ -4,6 +4,7 @@ from bir_repack_schema import OLD,switch_sql,guard
 from bir_repack_checkpoint import STATE as VERIFY_STATE,setup as checkpoint_setup,reset as checkpoint_reset,step as checkpoint_step
 from bir_repack_controller import execute
 import json
+from bir_repack_dirty import DIRTY,setup_sql as dirty_setup,drain_sql,empty_guard_sql
 from bir_repack_bounded_verify import verify_page
 from bir_repack_epoch import EPOCH,setup_epoch,version,epoch_guard
 
@@ -71,6 +72,33 @@ def main():
         else:
             raise RuntimeError("Stale switch accepted")
         check(execute(D1(),"status")["phase"]=="copy")
+        D1().query(dirty_setup())
+        mutation=D1()
+        mutation.query(f"UPDATE {SOURCE} SET raw_json='dirty update' WHERE ad_id='010'")
+        D1().query(f"DELETE FROM {SOURCE} WHERE ad_id='020'")
+        D1().query(f"INSERT INTO {SOURCE}(ad_id,profile_id,observed_at,raw_json,first_seen,last_seen) VALUES('401','p','t','new','t','t')")
+        check(D1().query(f"SELECT count(*) n FROM {DIRTY}")[0]["n"]==3)
+        try:
+            D1().query(empty_guard_sql())
+        except Exception as exc:
+            import urllib.error
+            check(isinstance(exc,urllib.error.HTTPError) and exc.code==400)
+        else:
+            raise RuntimeError("Dirty guard accepted pending keys")
+        D1().query(f"UPDATE {TARGET} SET raw_json='wrong' WHERE ad_id='010'")
+        try:
+            D1().query(drain_sql())
+        except Exception as exc:
+            import urllib.error
+            check(isinstance(exc,urllib.error.HTTPError) and exc.code==400)
+        else:
+            raise RuntimeError("Dirty mismatch accepted")
+        check(D1().query(f"SELECT count(*) n FROM {DIRTY}")[0]["n"]==3)
+        D1().query(f"UPDATE {TARGET} SET raw_json='dirty update' WHERE ad_id='010'")
+        drain=D1()
+        drain.query(drain_sql())
+        D1().query(empty_guard_sql())
+        print(json.dumps({"dirty_verified":True,"keys":3,"mutation_reads":mutation.reads,"mutation_writes":mutation.writes,"drain_reads":drain.reads,"drain_writes":drain.writes}))
         checkpoint_setup(D1())
         checkpoint_reset(D1())
         first=checkpoint_step(D1())
@@ -101,7 +129,7 @@ def main():
         check(D1().query(f"SELECT raw_json FROM {SOURCE} WHERE ad_id='001'")[0]["raw_json"]=="after")
         print(json.dumps({"verified":True,"database":"test only"}))
     finally:
-        for t in (SOURCE,TARGET,OLD,STATE,EPOCH,VERIFY_STATE,'repack_v2_epoch_guard'):
+        for t in (SOURCE,TARGET,OLD,STATE,EPOCH,VERIFY_STATE,DIRTY,'repack_v2_dirty_batch','repack_v2_dirty_guard','repack_v2_epoch_guard'):
             D1().query(f"DROP TABLE IF EXISTS {t}")
         check(execute(D1(),"status")["phase"]=="empty")
 
