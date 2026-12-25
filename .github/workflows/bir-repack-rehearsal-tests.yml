@@ -421,6 +421,7 @@ jobs:
           import pysqlite3 as sqlite
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
           from radar.raw_payload import store_packed_records,read_archive_records,decode_raw
+          from radar.archive_native_candidate import native_entry,open_packet,recover_entry
           sys.path.insert(0,str(Path(".github/scripts").resolve()))
           os.environ["BIR_COMPACT_OFFLOAD"]="1"
           os.environ["CF_ACCOUNT_ID"]="local-only"
@@ -463,8 +464,8 @@ jobs:
               src=sqlite.connect(str(Path(tmp)/"source.sqlite"))
               src.executescript(dump.decode("utf-8"));del dump
               stamp=datetime.now(timezone.utc).isoformat()
-              envelopes={};native={};expected=[]
-              for (v,) in src.execute("SELECT raw_json FROM kufar_ads_live WHERE present=0 ORDER BY observed_at,rowid"):
+              envelopes={};native={};expected=[];packet_entries=[]
+              for aid,observed,v in src.execute("SELECT ad_id,observed_at,raw_json FROM kufar_ads_live WHERE present=0 ORDER BY observed_at,rowid"):
                   obj=json.loads(v)
                   if len(v)<=1024 or "_radar_raw_ref" in obj or obj.get("_radar_raw_v")!=1:continue
                   proj=offload.projection(v)
@@ -475,6 +476,9 @@ jobs:
                   a,b=record(v,stamp),record(text,stamp)
                   envelopes[a["sha256"]]=a;native[b["sha256"]]=b
                   expected.append((a["sha256"],b["sha256"],proj))
+                  e,native_text=native_entry(aid,observed,v)
+                  check(native_text==text and e["sha256"]==b["sha256"] and e["projection"]==proj,"candidate entry")
+                  packet_entries.append(e)
               check(len(expected)>1000,"real sample")
               envelope_db=sqlite.connect(str(Path(tmp)/"envelopes.sqlite"))
               native_db=sqlite.connect(str(Path(tmp)/"native.sqlite"))
@@ -487,7 +491,23 @@ jobs:
                   ptr=json.dumps({"_radar_raw_ref":{"v":1,"archive":"bir-raw-history-01","sha256":native_h},**proj},ensure_ascii=False,separators=(",",":"))
                   check(decode_raw(ptr,lambda k:new[k])==decode_raw(old[old_h]),"pointer semantic mismatch")
                   check(h(gzip.decompress(base64.b64decode(json.loads(old[old_h])["_radar_raw_gzip"],validate=True)))==native_h,"native exact hash")
-              report={"backup_sha256":backup_sha,"rows":len(expected),"envelope_unique":len(envelopes),"native_unique":len(native),"envelope_archive_bytes":old_bytes,"native_archive_bytes":new_bytes,"saving_bytes":old_bytes-new_bytes,"max_envelope_block_bytes":old_largest,"max_native_block_bytes":new_largest,"exact_original_bytes_verified":True,"current_pointer_decoder_verified":True,"packet_fallback_compatibility":"not tested","d1_reads":0,"d1_writes":0,"production_writes":0}
+              packet_bytes=0;packet_checked=0
+              for start in range(0,len(packet_entries),200):
+                  group=packet_entries[start:start+200]
+                  package={"v":2,"archive":"bir-raw-history-01","created":stamp,"entries":group}
+                  salt,nonce=os.urandom(16),os.urandom(12)
+                  blob=b"BIP1"+salt+nonce+AESGCM(offload.derive(salt)).encrypt(nonce,gzip.compress(json.dumps(package,ensure_ascii=False,separators=(",",":")).encode()),b"bir-payload-packet-v1")
+                  packet=Path(tmp)/"native-packet.enc";packet.write_bytes(blob);copy=packet.read_bytes()
+                  base_ref={"v":1,"archive":"bir-raw-history-01","packet_sha256":h(blob)}
+                  opened=open_packet(copy,base_ref,offload.derive)
+                  for e in group:
+                      ref=dict(base_ref,sha256=e["sha256"])
+                      n,env=recover_entry(opened,ref,e["ad_id"])
+                      check(n==new[e["sha256"]] and env==old[e["envelope_sha256"]],"independent native packet roundtrip")
+                      packet_checked+=1
+                  packet_bytes+=len(copy);packet.unlink()
+              check(packet_checked==len(expected),"packet count")
+              report={"backup_sha256":backup_sha,"rows":len(expected),"envelope_unique":len(envelopes),"native_unique":len(native),"envelope_archive_bytes":old_bytes,"native_archive_bytes":new_bytes,"saving_bytes":old_bytes-new_bytes,"max_envelope_block_bytes":old_largest,"max_native_block_bytes":new_largest,"exact_original_bytes_verified":True,"current_pointer_decoder_verified":True,"packet_fallback_compatibility":"verified locally","packet_rows_verified":packet_checked,"encrypted_packets_bytes":packet_bytes,"d1_reads":0,"d1_writes":0,"production_writes":0}
               print(json.dumps(report,sort_keys=True))
               with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("## Native original archive comparison\n\n```json\n"+json.dumps(report,indent=2)+"\n```\n")
           PY
