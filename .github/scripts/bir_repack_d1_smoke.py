@@ -4,6 +4,7 @@ from bir_repack_schema import OLD,switch_sql,guard
 from bir_repack_checkpoint import STATE as VERIFY_STATE,setup as checkpoint_setup,reset as checkpoint_reset,step as checkpoint_step
 from bir_repack_controller import execute
 import json
+from bir_repack_online_verify import STATE as ONLINE_STATE,setup_sql as online_setup,step_sql as online_step,cutover_sql as online_cutover
 from bir_repack_dirty import DIRTY,setup_sql as dirty_setup,drain_sql,empty_guard_sql
 from bir_repack_bounded_verify import verify_page
 from bir_repack_epoch import EPOCH,setup_epoch,version,epoch_guard
@@ -119,8 +120,29 @@ def main():
         full=switch_sql()
         prefix="; ".join(guard(SOURCE,TARGET))+"; "
         check(full.startswith(prefix))
+        # Reinstall dirty tracking atomically with online checkpoint.
+        for table in (SOURCE,TARGET):
+            for event in ("insert","update","delete"):
+                D1().query(f"DROP TRIGGER {table}_dirty_{event}")
+        D1().query(f"DROP TABLE {DIRTY}")
+        D1().query(online_setup())
+        D1().query(online_step())
+        check(D1().query(f"SELECT cursor FROM {ONLINE_STATE}")[0]["cursor"] is not None)
+        D1().query(f"UPDATE {SOURCE} SET raw_json='online mutation' WHERE ad_id='001'")
+        D1().query(online_step())
+        D1().query(online_step())
+        check(D1().query(f"SELECT done FROM {ONLINE_STATE}")[0]["done"]==1)
+        try:
+            D1().query(online_cutover())
+        except Exception as exc:
+            import urllib.error
+            check(isinstance(exc,urllib.error.HTTPError) and exc.code==400)
+        else:
+            raise RuntimeError("Online switch accepted dirty keys")
+        D1().query(drain_sql())
         switch=D1()
-        switch.query(epoch_guard(final["epoch"])+full[len(prefix):])
+        switch.query(online_cutover())
+        print(json.dumps({"online_switch_verified":True,"reads":switch.reads,"writes":switch.writes}))
         print(json.dumps({"checkpoint_verified":True,"checked":final["checked"],"bounded_switch_reads":switch.reads,"bounded_switch_writes":switch.writes}))
         check(execute(D1(),"status")["phase"]=="switched")
         print(json.dumps({"atomic_epoch_switch_verified":True,"reads":switch.reads,"writes":switch.writes}))
@@ -129,7 +151,7 @@ def main():
         check(D1().query(f"SELECT raw_json FROM {SOURCE} WHERE ad_id='001'")[0]["raw_json"]=="after")
         print(json.dumps({"verified":True,"database":"test only"}))
     finally:
-        for t in (SOURCE,TARGET,OLD,STATE,EPOCH,VERIFY_STATE,DIRTY,'repack_v2_dirty_batch','repack_v2_dirty_guard','repack_v2_epoch_guard'):
+        for t in (SOURCE,TARGET,OLD,STATE,EPOCH,VERIFY_STATE,ONLINE_STATE,DIRTY,'repack_v2_online_batch','repack_v2_online_guard','repack_v2_dirty_batch','repack_v2_dirty_guard','repack_v2_epoch_guard'):
             D1().query(f"DROP TABLE IF EXISTS {t}")
         check(execute(D1(),"status")["phase"]=="empty")
 
