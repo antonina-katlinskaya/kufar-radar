@@ -17,7 +17,7 @@ jobs:
       - run: python -m unittest discover -s .github/scripts -p 'test_bir_repack*.py' -v
   d1-smoke:
     needs: unit
-    if: github.ref == 'refs/heads/bir-compaction-rehearsal-v2'
+    if: github.ref == 'refs/heads/bir-compaction-rehearsal-v2' && !contains(github.event.head_commit.message, '[local-only]')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
@@ -32,3 +32,191 @@ jobs:
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+  real-backup-rehearsal:
+    needs: unit
+    if: github.ref == 'refs/heads/bir-compaction-rehearsal-v2' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[local-only]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography pysqlite3==0.6.0
+      - name: Fetch recent encrypted main backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" -w bir-encrypted-backup -b main -s success -L 1 --json databaseId,createdAt | python -c 'import json,sys,datetime as d; r=json.load(sys.stdin)[0]; age=d.datetime.now(d.timezone.utc)-d.datetime.fromisoformat(r["createdAt"].replace("Z","+00:00")); assert d.timedelta(0)<=age<=d.timedelta(hours=36), "backup too old"; print(r["databaseId"])')
+          echo "Encrypted backup run: $RUN_ID"
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n bir-encrypted-backup -D backup
+      - name: Full real SQLite rehearsal without Cloudflare access
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os, gzip, hashlib, json, re, tempfile
+          from pathlib import Path
+          import pysqlite3 as sqlite
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          
+          LIVE, SHADOW, OLD = "kufar_ads_live", "rehearsal_real_shadow", "rehearsal_real_old"
+          def q(s): return '"' + s.replace('"','""') + '"'
+          def size(db): return db.execute("PRAGMA page_count").fetchone()[0]*db.execute("PRAGMA page_size").fetchone()[0]
+          def check(ok, label):
+              if not ok: raise RuntimeError(label)
+          def integrity(db):
+              check(db.execute("PRAGMA integrity_check").fetchall()==[("ok",)], "integrity")
+              check(not db.execute("PRAGMA foreign_key_check").fetchone(), "foreign keys")
+          def tables(db):
+              return [r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name") if not r[0].startswith("rehearsal_real_")]
+          def digest(db, table):
+              cols = len(db.execute("PRAGMA table_xinfo("+q(table)+")").fetchall())
+              h=hashlib.sha256()
+              n=0
+              for row in db.execute("SELECT * FROM "+q(table)+" ORDER BY "+",".join(str(i+1) for i in range(cols))):
+                  h.update(repr(row).encode("utf-8")+b"\n")
+                  n+=1
+              return n,h.hexdigest()
+          def all_data(db): return {t:digest(db,t) for t in tables(db)}
+          def deps(db):
+              return list(db.execute("SELECT type,name,sql FROM sqlite_schema WHERE tbl_name=? AND type IN ('index','trigger') AND sql IS NOT NULL AND name NOT LIKE 'rehearsal_real_%' ORDER BY type,name",(LIVE,)))
+          def other_schema(db):
+              return list(db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'rehearsal_real_%' AND tbl_name NOT IN (?,?,?) ORDER BY type,name",(LIVE,SHADOW,OLD)))
+          def sync(db,src,dst,cols):
+              names=",".join(map(q,cols)); values=",".join("NEW."+q(c) for c in cols)
+              for suffix,event,body in (
+                  ("i","INSERT",f"INSERT OR REPLACE INTO {q(dst)}({names}) VALUES({values});"),
+                  ("u","UPDATE",f"DELETE FROM {q(dst)} WHERE ad_id=OLD.ad_id; INSERT OR REPLACE INTO {q(dst)}({names}) VALUES({values});"),
+                  ("d","DELETE",f"DELETE FROM {q(dst)} WHERE ad_id=OLD.ad_id;")):
+                  db.execute(f"CREATE TRIGGER rehearsal_real_sync_{suffix} AFTER {event} ON {q(src)} BEGIN {body} END")
+          def unsync(db):
+              for suf in "iud": db.execute("DROP TRIGGER rehearsal_real_sync_"+suf)
+          def swap(db,src,dst,cols,definitions):
+              # All changes, including the full local parity guard, share one transaction.
+              db.execute("BEGIN IMMEDIATE")
+              try:
+                  check(digest(db,LIVE)==digest(db,src),"cutover guard rejected mismatch")
+                  unsync(db)
+                  for typ,name,_ in definitions: db.execute("DROP "+typ.upper()+" "+q(name))
+                  db.execute(f"ALTER TABLE {q(LIVE)} RENAME TO {q(dst)}")
+                  db.execute(f"ALTER TABLE {q(src)} RENAME TO {q(LIVE)}")
+                  for _,_,sql in definitions: db.execute(sql)
+                  sync(db,LIVE,dst,cols)
+                  db.commit()
+              except BaseException:
+                  db.rollback()
+                  raise
+          def mutate(db,ids,stage,cols):
+              # Same bounded synthetic changes in the reference and rehearsal, on local copies only.
+              a,b,c=ids
+              with db:
+                  db.execute(f"UPDATE {LIVE} SET title=COALESCE(title,'')||?, present=CASE WHEN present=1 THEN 0 ELSE 1 END WHERE ad_id=?",(" [rehearsal "+stage+"]",a))
+                  db.execute(f"DELETE FROM {LIVE} WHERE ad_id=?",(b,))
+                  fields=",".join(map(q,cols)); selection=",".join("?" if col=="ad_id" else q(col) for col in cols)
+                  db.execute(f"INSERT INTO {LIVE}({fields}) SELECT {selection} FROM {LIVE} WHERE ad_id=?",("rehearsal-real-"+stage,c))
+          def main():
+              raw=Path("backup/bir-backup.enc").read_bytes()
+              check(raw[:4]==b"BIR1","backup format")
+              key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+              dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"bir-backup-v1"))
+              report={"backup_sha256":hashlib.sha256(raw).hexdigest(),"production_writes":0,"d1_reads":0,"d1_writes":0}
+              with tempfile.TemporaryDirectory() as tmp:
+                  db=sqlite.connect(str(Path(tmp)/"rehearsal.sqlite"))
+                  db.executescript(dump.decode("utf-8"))
+                  del raw,key,dump
+                  integrity(db)
+                  report["restored_bytes"]=size(db)
+                  db.execute("PRAGMA foreign_keys=OFF")
+                  db.execute("PRAGMA legacy_alter_table=ON")
+                  db.execute("PRAGMA auto_vacuum=FULL")
+                  db.execute("VACUUM")
+                  report["normalized_bytes"]=size(db)
+                  control=sqlite.connect(str(Path(tmp)/"control.sqlite"))
+                  db.backup(control)
+                  control.execute("PRAGMA foreign_keys=OFF")
+                  original=all_data(control)
+                  check(all_data(db)==original,"restore parity")
+                  report["tables"]=len(original)
+                  report["historical_rows"]=original[LIVE][0]
+                  check(original[LIVE][0]>10000,"not a full backup")
+                  original_schema=other_schema(db)
+                  original_deps=deps(db)
+                  original_columns=db.execute("PRAGMA table_xinfo("+q(LIVE)+")").fetchall()
+                  cols=[r[1] for r in original_columns if r[6]==0]
+                  check(len(cols)==len(original_columns) and "ad_id" in cols,"unsupported schema")
+                  ddl=db.execute("SELECT sql FROM sqlite_schema WHERE name=?",(LIVE,)).fetchone()[0]
+                  new_ddl,count=re.subn(r'(?i)^CREATE\s+TABLE\s+(?:"kufar_ads_live"|\x60kufar_ads_live\x60|\[kufar_ads_live\]|kufar_ads_live)(?=\s*\()', "CREATE TABLE "+q(SHADOW),ddl,count=1)
+                  check(count==1,"unsupported table DDL")
+                  check(db.execute("SELECT 1 FROM "+LIVE+" WHERE ad_id IS NULL LIMIT 1").fetchone() is None,"null primary key")
+                  ids=[r[0] for r in db.execute(f"SELECT ad_id FROM {LIVE} ORDER BY ad_id LIMIT 12")]
+                  check(len(ids)==12,"insufficient rows")
+                  db.execute(new_ddl)
+                  sync(db,LIVE,SHADOW,cols)
+                  db.commit()
+                  fields=",".join(map(q,cols))
+                  keys=[r[0] for r in db.execute(f"SELECT ad_id FROM {LIVE} ORDER BY ad_id")]
+                  first=keys[:200]
+                  db.execute(f"INSERT OR IGNORE INTO {SHADOW}({fields}) SELECT {fields} FROM {LIVE} WHERE ad_id<=?",(first[-1],))
+                  db.commit()
+                  # Repeat committed batch (simulated interruption before checkpoint).
+                  before=digest(db,SHADOW)
+                  db.execute(f"INSERT OR IGNORE INTO {SHADOW}({fields}) SELECT {fields} FROM {LIVE} WHERE ad_id<=?",(first[-1],))
+                  db.commit()
+                  check(digest(db,SHADOW)==before,"batch replay")
+                  for c in (db,control): mutate(c,ids[:3],"copy",cols)
+                  peak=size(db)
+                  for start in range(200,len(keys),200):
+                      db.execute(f"INSERT OR IGNORE INTO {SHADOW}({fields}) SELECT {fields} FROM {LIVE} WHERE ad_id>? AND ad_id<=?",(keys[start-1],keys[min(start+199,len(keys)-1)]))
+                      db.commit()
+                      peak=max(peak,size(db))
+                  check(digest(db,LIVE)==digest(db,SHADOW),"copy parity")
+                  check(all_data(db)==all_data(control),"reference changes diverged")
+                  report["copy_with_changes_and_replay"]=True
+                  # A deliberate missing row must fail the guard and leave the original live.
+                  db.execute(f"DELETE FROM {SHADOW} WHERE ad_id=?",(ids[3],)); db.commit()
+                  try: swap(db,SHADOW,OLD,cols,original_deps)
+                  except RuntimeError as exc:
+                      check(str(exc)=="cutover guard rejected mismatch","unexpected guard error")
+                  else: raise RuntimeError("bad shadow accepted")
+                  check(not db.execute("SELECT 1 FROM sqlite_schema WHERE name=?",(OLD,)).fetchone(),"failed switch changed schema")
+                  db.execute(f"INSERT INTO {SHADOW}({fields}) SELECT {fields} FROM {LIVE} WHERE ad_id=?",(ids[3],)); db.commit()
+                  report["bad_switch_rejected"]=True
+                  swap(db,SHADOW,OLD,cols,original_deps)
+                  peak=max(peak,size(db))
+                  check(deps(db)==original_deps and other_schema(db)==original_schema,"switch dependencies")
+                  check(db.execute("PRAGMA table_xinfo("+q(LIVE)+")").fetchall()==original_columns,"switch columns")
+                  for c in (db,control): mutate(c,ids[3:6],"switched",cols)
+                  check(digest(db,LIVE)==digest(db,OLD),"reverse mirror")
+                  check(all_data(db)==all_data(control),"switched reference mismatch")
+                  integrity(db)
+                  report["switch_and_reverse_mirror"]=True
+                  swap(db,OLD,SHADOW,cols,original_deps)
+                  check(deps(db)==original_deps and other_schema(db)==original_schema,"rollback dependencies")
+                  for c in (db,control): mutate(c,ids[6:9],"rollback",cols)
+                  check(digest(db,LIVE)==digest(db,SHADOW),"rollback mirror")
+                  check(all_data(db)==all_data(control),"rollback reference mismatch")
+                  integrity(db)
+                  report["rollback_and_later_writes"]=True
+                  swap(db,SHADOW,OLD,cols,original_deps)
+                  peak=max(peak,size(db))
+                  db.execute("BEGIN IMMEDIATE")
+                  unsync(db)
+                  db.execute("DROP TABLE "+q(OLD))
+                  db.commit()
+                  check(all_data(db)==all_data(control),"final parity")
+                  integrity(db)
+                  report.update({"peak_local_bytes":peak,"final_local_bytes":size(db),"full_parity":True,"auto_vacuum":db.execute("PRAGMA auto_vacuum").fetchone()[0],"local_only":True})
+                  db.close();control.close()
+              print(json.dumps(report,sort_keys=True))
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+                  f.write("## Full backup local rehearsal\n\n```json\n"+json.dumps(report,indent=2)+"\n```\n")
+          if __name__=="__main__": main()
+          PY
+      - name: Remove encrypted download
+        if: always()
+        run: rm -rf backup
