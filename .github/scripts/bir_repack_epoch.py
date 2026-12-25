@@ -11,4 +11,20 @@ def version(db):
     return db.query(f"SELECT version FROM {EPOCH} WHERE id=1")[0]["version"]
 def epoch_guard(expected):
     if type(expected) is not int or expected<0: raise ValueError("Invalid epoch")
-    return f"CREATE TABLE repack_v2_epoch_guard(ok INTEGER CHECK(ok=1)); INSERT INTO repack_v2_epoch_guard SELECT CASE WHEN version={expected} THEN 1 ELSE 0 END FROM {EPOCH} WHERE id=1; DROP TABLE repack_v2_epoch_guard;"
+    return f"CREATE TABLE repack_v2_epoch_guard(ok INTEGER CHECK(ok=1)); INSERT INTO repack_v2_epoch_guard SELECT CASE WHEN EXISTS(SELECT 1 FROM {EPOCH} WHERE id=1 AND version={expected}) THEN 1 ELSE 0 END; DROP TABLE repack_v2_epoch_guard;"
+
+def verified_epoch(db):
+    from bir_repack_bounded_verify import verify_page
+    start=version(db)
+    for table in (SOURCE,TARGET):
+        if db.query(f"SELECT ad_id FROM {table} WHERE ad_id IS NULL LIMIT 1"):
+            raise RuntimeError("NULL primary key")
+    cursor=None
+    checked=0
+    while True:
+        page=verify_page(db,cursor)
+        checked+=page["checked"]
+        if page["done"]: break
+        cursor=page["cursor"]
+    if version(db)!=start: raise RuntimeError("Verification invalidated")
+    return start,checked
