@@ -60,14 +60,25 @@ def main():
         def view_schema():
             return [tuple(r) for r in db.execute("SELECT name,sql FROM sqlite_schema WHERE type='view' ORDER BY name")]
         def view_counts():
-            return {name:db.execute('SELECT count(*) FROM "'+name.replace('"','""')+'"').fetchone()[0] for name,_ in views}
+            result={}
+            for name,_ in views:
+                quoted='"'+name.replace('"','""')+'"'
+                cols=len(db.execute("PRAGMA table_info("+quoted+")").fetchall())
+                hashes=sorted(hashlib.sha256(repr(tuple(row)).encode()).digest() for row in db.execute("SELECT * FROM "+quoted))
+                result[name]=(len(hashes),hashlib.sha256(b"".join(hashes)).hexdigest())
+            return result
         counts=view_counts()
+        # Verify index column definitions and currency trigger on replacement.
+        def index_shapes(table):
+            return sorted((r[2],tuple(x[2] for x in db.execute("PRAGMA index_info("+chr(34)+r[1]+chr(34)+")"))) for r in db.execute("PRAGMA index_list("+table+")"))
+        expected_indexes=index_shapes("kufar_ads_live")
         local.batch(preserve_views(views, "ALTER TABLE kufar_ads_live RENAME TO repack_v2_original; ALTER TABLE "+SOURCE+" RENAME TO kufar_ads_live"))
         assert view_schema()==views and view_counts()==counts
+        assert index_shapes("kufar_ads_live")==expected_indexes
         local.batch(preserve_views(views, "ALTER TABLE kufar_ads_live RENAME TO "+SOURCE+"; ALTER TABLE repack_v2_original RENAME TO kufar_ads_live"))
         assert view_schema()==views and view_counts()==counts
         assert fingerprint()==baseline
         assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
-        print(json.dumps({"verified":True,"rows":result["source_count"],"batches":batches,"protected_tables":len(baseline),"views_verified":len(views),"production_writes":0,"backup_sha256":hashlib.sha256(raw).hexdigest()}))
+        print(json.dumps({"verified":True,"rows":result["source_count"],"batches":batches,"protected_tables":len(baseline),"views_verified":len(views),"view_values_verified":True,"index_shapes_verified":True,"production_writes":0,"backup_sha256":hashlib.sha256(raw).hexdigest()}))
         db.close()
 if __name__=="__main__": main()
