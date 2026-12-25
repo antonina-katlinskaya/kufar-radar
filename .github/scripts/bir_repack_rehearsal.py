@@ -21,6 +21,8 @@ class D1:
         # Conservative reservation for bounded 400-row rehearsal only.
         # Not a guarantee for arbitrary SQL or concurrent external writers.
         read_reserve, write_reserve = (10, 10) if sql.startswith(f"UPDATE {STATE} SET cursor=") else (4000, 900)
+        if sql.startswith("SELECT name FROM sqlite_schema WHERE type='table' AND name IN"):
+            read_reserve, write_reserve = 200, 0
         if self.reads + read_reserve > 12000 or self.writes + write_reserve > 1200:
             raise RuntimeError("Insufficient rehearsal quota reserve")
         req = urllib.request.Request(self.url, data=json.dumps({"sql":sql,"params":list(params)}).encode(), headers={"Authorization":"Bearer "+self.token,"Content-Type":"application/json"})
