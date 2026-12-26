@@ -45,3 +45,22 @@ test('Skip only FX-only requests already rejected by D1',()=>{
    assert.equal(skipFxOnlyUpdate(old,row,['price_byn',k]),false);
  assert.equal(skipFxOnlyUpdate(old,old,[]),false);
 });
+
+test('FX request reduction preserves accepted update and event decisions',()=>{
+ const base={present:1,price_eur:50000,price_byn:170000,area:48.6,rooms:1,floor:5,address:'A',title:'T',url:'U',list_time:'2026-12-01'};
+ let before=0,after=0,acceptedBefore=0,acceptedAfter=0;
+ for(let i=0;i<1000;i++){
+  const row={...base,price_byn:171000,...(i%10===0?{price_eur:51000}:{})};
+  const diffs=['price_eur','price_byn'].filter(k=>base[k]!==row[k]);
+  const triggerReject=base.price_eur===row.price_eur;
+  before+=1+diffs.length;
+  acceptedBefore+=Number(!triggerReject)+diffs.filter(k=>k!=='price_byn').length;
+  if(!skipFxOnlyUpdate(base,row,diffs)){
+   after+=1+diffs.filter(k=>k!=='price_byn').length;
+   acceptedAfter+=Number(!triggerReject)+diffs.filter(k=>k!=='price_byn').length;
+  }
+ }
+ assert.equal(acceptedBefore,acceptedAfter);
+ assert.equal(before,2100);
+ assert.equal(after,200);
+});
