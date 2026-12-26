@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { shouldRepairVerifiedOwner, marketDiscoveryProfile, deepPageBudget } from './worker.mjs';
+import { shouldRepairVerifiedOwner, marketDiscoveryProfile, deepPageBudget, skipFxOnlyUpdate } from './worker.mjs';
 
 test('Recover market-discovered ads for every observed verified numeric profile', () => {
   for (const profile of ['11093294','11077002','11080367','8517496','11162944','10704279','9401805','12345678']) {
@@ -32,3 +32,16 @@ test('Only Alyona profile gets two additional deep pages', () => {
   }
 });
 
+
+test('Skip only FX-only requests already rejected by D1',()=>{
+ const old={present:1,price_eur:50000,price_byn:170000,area:48.6,rooms:1,floor:5,address:'A',title:'T',url:'U'};
+ const row={...old,price_byn:171000};
+ assert.equal(skipFxOnlyUpdate(old,row,['price_byn']),true);
+ assert.equal(skipFxOnlyUpdate(old,row,['price_byn'],true),false);
+ assert.equal(skipFxOnlyUpdate({...old,present:0},row,['price_byn']),false);
+ assert.equal(skipFxOnlyUpdate({...old,_archived:true},row,['price_byn']),false);
+ assert.equal(skipFxOnlyUpdate(old,{...row,url:'V'},['price_byn']),false);
+ for(const k of ['price_eur','area','rooms','floor','address','title','year_built'])
+   assert.equal(skipFxOnlyUpdate(old,row,['price_byn',k]),false);
+ assert.equal(skipFxOnlyUpdate(old,old,[]),false);
+});
