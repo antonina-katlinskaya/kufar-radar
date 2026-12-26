@@ -41,7 +41,7 @@ export function skipFxOnlyUpdate(old,row,diffs,repairOwner=false) {
   return !repairOwner && !old._archived && Number(old.present)===1 &&
     diffs.length===1 && diffs[0]==='price_byn' &&
     old.price_byn!==row.price_byn &&
-    ['price_eur','area','rooms','floor','address','title','url'].every(k=>old[k]===row[k]);
+    ['price_eur','area','rooms','floor','address','title','url','list_time'].every(k=>old[k]===row[k]);
 }
 function yearBuilt(raw) {
   const value=param(raw?.ad_parameters,'year_built');
