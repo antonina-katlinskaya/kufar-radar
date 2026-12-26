@@ -125,7 +125,7 @@ def main():
     assert REPO=="antonina-katlinskaya/kufar-radar" and len(TOKEN)>=24
     limit=int(os.environ.get("OFFLOAD_LIMIT","200"));assert 1<=limit<=2000
     # Native writes require explicit, compact-only, manually bounded opt-in.
-    if NATIVE and (not COMPACT or limit>50 or os.environ.get("BIR_NATIVE_CONFIRM")!="pilot-50"):
+    if NATIVE and (not COMPACT or limit>200 or os.environ.get("BIR_NATIVE_CONFIRM")!=f"pilot-{limit}"):
         raise RuntimeError("Native offload is limited to an explicitly confirmed compact pilot")
     # Bound selection and reserve quota proportionally to the requested batch.
     # No extra scheduled executions; stop on any failed readback or backup gate.
