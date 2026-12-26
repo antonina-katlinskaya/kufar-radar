@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       native_pilot:
-        description: 'Explicitly enable native archive pilot (max 50 records)'
+        description: 'Explicitly enable native archive pilot (max 200 records)'
         type: boolean
         default: false
   schedule:
@@ -25,7 +25,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt cryptography pytest
-      - run: python -m pytest -q tests/test_raw_payload.py
+      - run: python -m pytest -q tests/test_raw_payload.py tests/test_native_archive_candidate.py tests/test_bir_native_offload_integration.py
       - name: Require recent independently restored Bir backup
         env:
           GH_TOKEN: ${{ github.token }}
@@ -45,7 +45,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMPACT_PAID_WINDOW: "2026-12-22"
           BIR_COMPACT_OFFLOAD: "1"
-          OFFLOAD_LIMIT: ${{ inputs.native_pilot && '50' || '200' }}
+          OFFLOAD_LIMIT: ${{ inputs.native_pilot && '200' || '200' }}
           BIR_NATIVE_OFFLOAD: ${{ inputs.native_pilot && '1' || '0' }}
-          BIR_NATIVE_CONFIRM: ${{ inputs.native_pilot && 'pilot-50' || '' }}
+          BIR_NATIVE_CONFIRM: ${{ inputs.native_pilot && 'pilot-200' || '' }}
         run: python .github/scripts/bir_cold_offload.py
