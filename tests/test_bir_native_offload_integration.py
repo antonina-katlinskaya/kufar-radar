@@ -50,6 +50,6 @@ class OffloadIntegrationTests(TestCase):
     def test_native_format(self):self.verify_roundtrip(True)
     def test_native_requires_explicit_small_pilot(self):
         m=self.mod;m.NATIVE=True
-        for env in ({"OFFLOAD_LIMIT":"200","BIR_NATIVE_CONFIRM":"pilot-50"},{"OFFLOAD_LIMIT":"50","BIR_NATIVE_CONFIRM":""}):
+        for env in ({"OFFLOAD_LIMIT":"201","BIR_NATIVE_CONFIRM":"pilot-201"},{"OFFLOAD_LIMIT":"200","BIR_NATIVE_CONFIRM":"pilot-50"},{"OFFLOAD_LIMIT":"50","BIR_NATIVE_CONFIRM":""}):
             with patch.dict(os.environ,env),patch.object(m,"api",side_effect=AssertionError("network")):
                 with self.assertRaisesRegex(RuntimeError,"explicitly confirmed"):m.main()
