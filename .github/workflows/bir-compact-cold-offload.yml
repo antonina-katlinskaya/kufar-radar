@@ -45,7 +45,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMPACT_PAID_WINDOW: "2026-12-22"
           BIR_COMPACT_OFFLOAD: "1"
-          OFFLOAD_LIMIT: ${{ inputs.native_pilot && '200' || '200' }}
-          BIR_NATIVE_OFFLOAD: ${{ inputs.native_pilot && '1' || '0' }}
-          BIR_NATIVE_CONFIRM: ${{ inputs.native_pilot && 'pilot-200' || '' }}
+          OFFLOAD_LIMIT: "200"
+          BIR_NATIVE_OFFLOAD: ${{ (github.event_name == 'schedule' || inputs.native_pilot) && '1' || '0' }}
+          BIR_NATIVE_CONFIRM: ${{ (github.event_name == 'schedule' || inputs.native_pilot) && 'pilot-200' || '' }}
         run: python .github/scripts/bir_cold_offload.py
