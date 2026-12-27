@@ -37,6 +37,7 @@ export function restorePackedAd(db, old, patch = {}) {
 }
 // Mirror the existing D1 FX-only trigger conservatively. Do not suppress
 // owner repair, reactivation, archived-row restoration or any other change.
+export function fxSkipEnabled(env) { return env.BIR_FX_SKIP_ENABLED === '1'; }
 export function skipFxOnlyUpdate(old,row,diffs,repairOwner=false) {
   return !repairOwner && !old._archived && Number(old.present)===1 &&
     diffs.length===1 && diffs[0]==='price_byn' &&
@@ -140,7 +141,7 @@ async function scanProfile(env,profile) {
        console.warn('KUFAR_VERIFIED_PROFILE_CONFLICT', {ad_id:r.id,stored:old.profile_id,observed:profile});
        continue;
      }
-     if(env.BIR_FX_SKIP_ENABLED==='1' && skipFxOnlyUpdate(old,r,diffs,repairOwner)){changed++;continue;}
+     if(fxSkipEnabled(env) && skipFxOnlyUpdate(old,r,diffs,repairOwner)){changed++;continue;}
      if(diffs.length||returned){
        const raw=await packRaw(r.raw_json);
        if(old._archived) writes.push(restorePackedAd(db,old,{profile_id:repairOwner?profile:old.profile_id,observed_at:now,list_time:r.list_time,price_eur:r.price_eur,price_byn:r.price_byn,area:r.area,rooms:r.rooms,floor:r.floor,address:r.address,title:r.title,url:r.url,raw_json:raw,last_seen:now,present:1}));
@@ -148,7 +149,7 @@ async function scanProfile(env,profile) {
          if(repairOwner)writes.push(db.prepare("UPDATE kufar_ads_live SET profile_id=? WHERE ad_id=? AND profile_id LIKE 'account:%'").bind(profile,r.id));
          writes.push(db.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,raw,r.id));
        }
-       for(const k of diffs)if(env.BIR_FX_SKIP_ENABLED!=='1'||k!=='price_byn')writes.push(event(db,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));
+       for(const k of diffs)if(!fxSkipEnabled(env)||k!=='price_byn')writes.push(event(db,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));
        if(returned)writes.push(event(db,r.id,now,scanId,'returned'));
        if(returned||diffs.some(k=>['area','rooms','floor','address'].includes(k)))proposalRows.push(r);
        changed++;
@@ -203,14 +204,14 @@ async function scanMarket(env) {
   for(const ad of ads.values()){const old=prior.get(String(ad.ad_id)),plan=marketAccountPlan(ad.account_id,old,accounts),profile=plan.profile,r=parsed(ad,profile),writes=[];
     if(!old){writes.push(db.prepare('INSERT INTO kufar_ads_live(ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)').bind(r.id,profile,now,r.list_time,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),now,now));writes.push(event(db,r.id,now,scanId,'appeared'));proposals.push(r);added++;}
     else {const diffs=['price_eur','price_byn','area','rooms','floor','address','title'].filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);
-      if(env.BIR_FX_SKIP_ENABLED==='1' && skipFxOnlyUpdate(old,r,diffs)){changed++;continue;}
+      if(fxSkipEnabled(env) && skipFxOnlyUpdate(old,r,diffs)){changed++;continue;}
       if(old._archived&&(diffs.length||plan.register)){
         if(diffs.length)writes.push(restorePackedAd(db,old,{observed_at:now,last_seen:now,price_eur:r.price_eur,price_byn:r.price_byn,area:r.area,rooms:r.rooms,floor:r.floor,address:r.address,title:r.title,url:r.url,raw_json:await packRaw(r.raw_json),present:1}));
         else writes.push(restorePackedAd(db,old));
       } else if(diffs.length) {
         writes.push(db.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));
       }
-      if(diffs.length){for(const k of diffs)if(env.BIR_FX_SKIP_ENABLED!=='1'||k!=='price_byn')writes.push(event(db,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(diffs.some(k=>['area','rooms','floor','address'].includes(k)))proposals.push(r);changed++;}
+      if(diffs.length){for(const k of diffs)if(!fxSkipEnabled(env)||k!=='price_byn')writes.push(event(db,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(diffs.some(k=>['area','rooms','floor','address'].includes(k)))proposals.push(r);changed++;}
     }
     if(writes.length)groups.push({writes});
   }
