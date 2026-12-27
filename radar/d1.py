@@ -4,7 +4,8 @@ from .config import settings
 
 import atexit
 import os
-from .radar_raw_storage import RADAR_DATABASE, pack_text, unpack_text
+from .radar_raw_storage import RADAR_DATABASE, pack_text
+from .history_archive import decode_history_rows
 import json
 import re
 
@@ -67,9 +68,7 @@ class D1:
             return []
         rows=res[0].get('results') or []
         if self.database_id==RADAR_DATABASE:
-            for row in rows:
-                for key in ('raw_json','kufar_raw_json','bir_raw_json'):
-                    if key in row:row[key]=unpack_text(row[key])
+            decode_history_rows(rows)
         return rows
 
     def encode_raw(self, value):
