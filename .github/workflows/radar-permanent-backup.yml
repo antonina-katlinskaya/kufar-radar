@@ -61,6 +61,8 @@ jobs:
           db=sqlite3.connect(":memory:")
           db.executescript(dump.decode("utf-8"))
           assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+          from radar.history_archive_safety import require_self_contained
+          require_self_contained(db)
           counts={t:db.execute("SELECT COUNT(*) FROM "+t).fetchone()[0] for t in ("bir_objects","bir_versions","kufar_ads","kufar_versions","events")}
           assert all(counts.values())
           from radar.radar_raw_storage import unpack_text,PREFIX
