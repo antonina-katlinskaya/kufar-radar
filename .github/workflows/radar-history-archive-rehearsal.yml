@@ -1,0 +1,26 @@
+name: Radar history archive offline rehearsal
+on:
+  push:
+    branches: [experiment/radar-history-archive-20261227]
+    paths: ['.github/workflows/radar-history-archive-rehearsal.yml', 'rehearsal/radar_history_archive_rehearsal.py']
+permissions:
+  contents: read
+jobs:
+  replay:
+    if: github.ref == 'refs/heads/experiment/radar-history-archive-20261227'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install cryptography pysqlite3==0.6.0
+      - name: Download existing encrypted backup only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download radar-history-2026-12 --pattern radar-20261227T092833Z-52088180073-23e4a95c4da8c486.enc --repo "$GITHUB_REPOSITORY"
+      - name: Verify and rehearse in local SQLite
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: python -m rehearsal.radar_history_archive_rehearsal
