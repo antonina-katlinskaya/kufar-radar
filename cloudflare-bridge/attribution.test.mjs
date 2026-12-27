@@ -69,3 +69,9 @@ test('FX optimization conservatively retains requests when listing date differs'
  const old={present:1,price_byn:170000,list_time:'old'};
  assert.equal(skipFxOnlyUpdate(old,{...old,price_byn:171000,list_time:'new'},['price_byn']),false);
 });
+
+test('FX optimization is disabled by default and reversible',async()=>{
+ const {fxSkipEnabled}=await import('./worker.mjs');
+ for(const value of [undefined,'0','false',true,1])assert.equal(fxSkipEnabled({BIR_FX_SKIP_ENABLED:value}),false);
+ assert.equal(fxSkipEnabled({BIR_FX_SKIP_ENABLED:'1'}),true);
+});
