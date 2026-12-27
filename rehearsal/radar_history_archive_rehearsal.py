@@ -62,7 +62,7 @@ def run():
             ids=[r["id"] for r in rows]; marks=",".join("?" for _ in ids)
             after=[dict(r) for r in source.execute(f"SELECT * FROM {table} WHERE id IN ({marks}) ORDER BY id DESC",ids)]
             import copy
-            decoded_before=decode_history_rows(copy.deepcopy(originals))
+            decoded_before=decode_history_rows(copy.deepcopy(originals),lambda a,h:read_archive_records(query,h))
             decoded_after=decode_history_rows(copy.deepcopy(after),lambda a,h:read_archive_records(query,h))
             assert decoded_before==decoded_after
             assert totals["archived"]>0 and totals["conflicts"]==0
