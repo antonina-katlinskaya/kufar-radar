@@ -131,7 +131,8 @@ jobs:
               compact_report=payload_report(db)
               assert compact_report['payload_verification']['references_verified']==len(candidates)
               # Rehearse the actual encrypted SQL dump format without publishing an artifact.
-              sql_dump="\n".join(db.iterdump()).encode("utf-8")
+              from sqlite3.dump import _iterdump
+              sql_dump="\n".join(_iterdump(db)).encode("utf-8")
               salt=os.urandom(16); nonce=os.urandom(12)
               fresh_key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
               ciphertext=b"RDR1"+salt+nonce+AESGCM(fresh_key).encrypt(nonce,gzip.compress(sql_dump),b"radar-backup-v1")
