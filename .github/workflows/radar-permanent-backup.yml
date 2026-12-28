@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   archive:
-    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -33,7 +33,7 @@ jobs:
           set -eu
           id="$RUN_ID"
           if [ -z "$id" ]; then
-            id=$(gh run list -R "$GITHUB_REPOSITORY" -w radar-raw-backup.yml -s success -L 1 --json databaseId --jq '.[0].databaseId')
+            id=$(gh run list -R "$GITHUB_REPOSITORY" -w radar-raw-backup.yml -b main -s success -L 1 --json databaseId --jq '.[0].databaseId')
           fi
           [ -n "$id" ]
           gh run download "$id" -R "$GITHUB_REPOSITORY" -n radar-encrypted-backup -D backup
@@ -63,15 +63,15 @@ jobs:
           assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
           counts={t:db.execute("SELECT COUNT(*) FROM "+t).fetchone()[0] for t in ("bir_objects","bir_versions","kufar_ads","kufar_versions","events")}
           assert all(counts.values())
-          from radar.radar_raw_storage import unpack_text,PREFIX
-          packed_verified=0
-          for table in ('kufar_ads','kufar_versions','bir_objects','bir_versions'):
-              for (value,) in db.execute('SELECT raw_json FROM '+table):
-                  if isinstance(value,str) and value.startswith(PREFIX):
-                      unpack_text(value);packed_verified+=1
+          from radar.backup_payloads import verify_payloads
+          verification=verify_payloads(db)
+          if "payload_verification" in report:
+              assert verification==report["payload_verification"]
+          else:
+              assert verification["references_verified"]==0
           db.close()
-          run=json.loads(gh("run","view",rid,"-R",repo,"--json","createdAt,conclusion"))
-          assert run["conclusion"]=="success"
+          run=json.loads(gh("run","view",rid,"-R",repo,"--json","createdAt,conclusion,headBranch"))
+          assert run["conclusion"]=="success" and run["headBranch"]=="main"
           date=datetime.fromisoformat(run["createdAt"].replace("Z","+00:00")).astimezone(timezone.utc)
           tag="radar-history-"+date.strftime("%Y-%m")
           name="radar-"+date.strftime("%Y%m%dT%H%M%SZ")+"-"+rid+"-"+digest[:16]+".enc"
@@ -85,5 +85,5 @@ jobs:
               gh("release","download",tag,"-R",repo,"-p",name,"-D",restored)
               readback=Path(restored,name).read_bytes()
               assert readback==raw and hashlib.sha256(readback).hexdigest()==digest
-          print(json.dumps({"verified":True,"release":tag,"asset":name,"encrypted_bytes":len(raw),"sha256":digest,"table_counts":counts,"packed_payloads_verified":packed_verified,"production_writes":0}))
+          print(json.dumps({"verified":True,"release":tag,"asset":name,"encrypted_bytes":len(raw),"sha256":digest,"table_counts":counts,**verification,"production_writes":0}))
           PY
