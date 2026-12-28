@@ -14,7 +14,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: pip install cryptography pysqlite3==0.6.0
+      - run: pip install cryptography pysqlite3==0.6.0 httpx
       - name: Download existing encrypted artifact
         env:
           GH_TOKEN: ${{ github.token }}
@@ -35,6 +35,28 @@ jobs:
           assert raw[:4]==b"RDR1" and report["restored_integrity"]=="ok" and report["database"]=="43422bcb-fce7-4ddc-adc7-e9bf457f2837"
           key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
           dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"radar-backup-v1"))
+          from radar.d1 import D1
+          from radar.radar_raw_storage import RADAR_DATABASE
+          class LocalD1(D1):
+              def __init__(self, db):
+                  self.database_id=RADAR_DATABASE
+                  self.db=db; self.lookups=0; self.lookup_rows=0
+              def _post(self, body):
+                  assert body["sql"].lstrip().upper().startswith("SELECT")
+                  cur=self.db.execute(body["sql"],body.get("params",[]))
+                  rows=[dict(zip([c[0] for c in cur.description],r)) for r in cur.fetchall()]
+                  if body["sql"].startswith("SELECT id,raw_json FROM kufar_versions"):
+                      self.lookups+=1; self.lookup_rows+=len(rows)
+                  return [{"results":rows}]
+          def reader_digest(db,active):
+              local=LocalD1(db); h=hashlib.sha256(); pos=0; n=0
+              while True:
+                  rows=local.query("SELECT rowid AS rid,ad_id,raw_json FROM kufar_ads WHERE active=? AND rowid>? ORDER BY rowid LIMIT 500",[active,pos])
+                  if not rows:break
+                  for row in rows:
+                      h.update(json.dumps([row["ad_id"],row["raw_json"]],ensure_ascii=False,separators=(",",":")).encode()+b"\n")
+                  n+=len(rows);pos=rows[-1]["rid"]
+              return {"digest":h.hexdigest(),"rows":n,"lookup_calls":local.lookups,"lookup_rows":local.lookup_rows}
           def stats(db):
               return {"bytes":Path("audit.sqlite").stat().st_size,"pages":db.execute("PRAGMA page_count").fetchone()[0],"free_pages":db.execute("PRAGMA freelist_count").fetchone()[0]}
           def sha(v): return hashlib.sha256(v.encode("utf-8")).hexdigest()
@@ -63,6 +85,7 @@ jobs:
               assert {k:v for k,v in source_counts.items() if not k.startswith("sqlite_")}=={k:v for k,v in counts.items() if not k.startswith("sqlite_")}
               assert source_digest==digest
               baseline=stats(db)
+              reader_before={state:reader_digest(db,state) for state in (0,1)}
               state_before=hashlib.sha256(repr(db.execute("SELECT * FROM state ORDER BY key").fetchall()).encode()).hexdigest()
               candidates=[]; matched=0; active=0; original_bytes=0; pointer_bytes=0
               sql="""SELECT a.rowid,a.ad_id,a.active,a.raw_json,v.id,v.raw_json
@@ -95,6 +118,11 @@ jobs:
               assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
               db.execute("VACUUM")
               compact=stats(db)
+              reader_after={state:reader_digest(db,state) for state in (0,1)}
+              for state in (0,1):
+                  assert reader_before[state]['digest']==reader_after[state]['digest'] and reader_before[state]['rows']==reader_after[state]['rows']
+              assert reader_after[1]['lookup_calls']==0 and reader_after[0]['lookup_rows']==len(candidates)
+              print('RADAR_READER_PARITY '+json.dumps({'active':reader_after[1],'inactive':reader_after[0],'baseline_extra_lookup_calls':sum(x['lookup_calls'] for x in reader_before.values()),'verified':True}),flush=True)
               assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok" and count(db)==counts
               print("RADAR_DEDUP_RESULT "+json.dumps({"source_run":52088180073,"verified_backup":True,"counts":counts,"exact_matches_latest_version":matched,"eligible":len(candidates),"eligible_active":active,"verified":verified,"original_payload_bytes":original_bytes,"pointer_bytes":pointer_bytes,"baseline":baseline,"inplace":inplace,"compact":compact,"logical_fields_unchanged":True,"category_parity":True,"state_unchanged":True,"inactive_only":True,"production_reads":0,"production_writes":0,"production_deletions":0,"runtime_reader_migration_required":True}),flush=True)
               db.close()
