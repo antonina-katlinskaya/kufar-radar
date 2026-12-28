@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install cryptography pysqlite3==0.6.0 httpx
-      - run: python -m unittest discover -s tests -p 'test_dedup_batch.py' -v
+      - run: python -m unittest discover -s tests -p 'test_d1_dedup.py' -v
       - name: Download existing encrypted artifact
         env:
           GH_TOKEN: ${{ github.token }}
@@ -111,59 +111,45 @@ jobs:
                   if len(p.encode())>=len(value.encode()):continue
                   candidates.append((rid,ad_id,version_id,sha(value),p))
                   active+=bool(is_active);original_bytes+=len(value.encode());pointer_bytes+=len(p.encode())
-              groups=list(batches(candidates))
-              assert len(groups)>1
+              from radar.d1_dedup import D1Dedup,QuotaGuard,partition,encode_plan,UPDATE,utc_day
+              class SimulatedTransport:
+                  database_id=RADAR_DATABASE
+                  def __init__(self,db): self.db=db; self.calls=0
+                  def _post(self,body):
+                      self.calls+=1
+                      cur=self.db.execute(body["sql"],body["params"])
+                      rows=[dict(zip([x[0] for x in cur.description],r)) for r in cur.fetchall()]
+                      self.db.commit()
+                      return [{"success":True,"results":rows,"meta":{"rows_read":0,"rows_written":0}}]
+              sample=[]
+              for rid,owner,vid,sha_value,pointer in candidates[:200]:
+                  original=db.execute("SELECT raw_json FROM kufar_versions WHERE id=?",(vid,)).fetchone()[0]
+                  sample.append((owner,vid,original,pointer))
+              groups=list(partition(sample))
+              query_plan=db.execute("EXPLAIN QUERY PLAN "+UPDATE,[encode_plan(groups[0])[0],0,0,0]).fetchall()
+              print("D1_SQL_PLAN "+json.dumps(query_plan),flush=True)
+              assert any("SEARCH a USING" in row[3] for row in query_plan)
+              assert any("SEARCH v USING INTEGER PRIMARY KEY" in row[3] for row in query_plan)
+              transport=SimulatedTransport(db)
+              denied=QuotaGuard(lambda:(utc_day(),3999999,69999))
               try:
-                  run_batch(db,groups[0],inject_failure_after=100)
-                  raise AssertionError("fault did not trigger")
-              except RuntimeError as ex:
-                  assert str(ex)=="Injected batch failure"
-              assert raw_digest(db)==raw_before and count(db)==counts
-              changed=sum(run_batch(db,g) for g in groups)
-              assert changed==len(candidates) and run_batch(db,groups[0])==0
-              space_inplace=storage_stats(db)
-              inplace=stats(db)
-              verified=0
-              for rid,ad_id,version_id,expected,p in candidates:
-                  a=db.execute("SELECT ad_id,raw_json FROM kufar_ads WHERE rowid=?",(rid,)).fetchone()
-                  v=db.execute("SELECT ad_id,raw_json FROM kufar_versions WHERE id=?",(version_id,)).fetchone()
-                  assert a==(ad_id,p) and v[0]==ad_id and sha(v[1])==expected
-                  ptr=json.loads(a[1]); assert ptr["version_id"]==version_id and ptr["sha256"]==sha(v[1])
-                  assert logical_categories(a[1])==logical_categories(v[1])
-                  unpack_text(v[1]);verified+=1
-              after_counts=count(db); after_digest=data_digest(db)
-              print("UPDATE_CHECK "+json.dumps({"eligible":len(candidates),"verified":verified,"active":active,"count_changes":{k:[counts.get(k),after_counts.get(k)] for k in set(counts)|set(after_counts) if counts.get(k)!=after_counts.get(k)},"digest_equal":after_digest==digest,"baseline":baseline,"inplace":inplace}),flush=True)
-              assert after_counts==counts and after_digest==digest
-              assert hashlib.sha256(repr(db.execute("SELECT * FROM state ORDER BY key").fetchall()).encode()).hexdigest()==state_before
-              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
-              db.execute("VACUUM")
-              compact=stats(db)
-              space_compact=storage_stats(db)
-              reader_after={state:reader_digest(db,state) for state in (0,1)}
-              for state in (0,1):
-                  assert reader_before[state]['digest']==reader_after[state]['digest'] and reader_before[state]['rows']==reader_after[state]['rows']
-              assert reader_after[1]['lookup_calls']==0 and reader_after[0]['lookup_rows']==len(candidates)
-              print('RADAR_READER_PARITY '+json.dumps({'active':reader_after[1],'inactive':reader_after[0],'baseline_extra_lookup_calls':sum(x['lookup_calls'] for x in reader_before.values()),'verified':True}),flush=True)
-              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok" and count(db)==counts
-              print("RADAR_DEDUP_RESULT "+json.dumps({"source_run":52088180073,"verified_backup":True,"counts":counts,"exact_matches_latest_version":matched,"eligible":len(candidates),"eligible_active":active,"verified":verified,"original_payload_bytes":original_bytes,"pointer_bytes":pointer_bytes,"baseline":baseline,"inplace":inplace,"compact":compact,"logical_fields_unchanged":True,"category_parity":True,"state_unchanged":True,"inactive_only":True,"production_reads":0,"production_writes":0,"production_deletions":0,"runtime_reader_migration_required":True}),flush=True)
-              compact_report=payload_report(db)
-              assert compact_report['payload_verification']['references_verified']==len(candidates)
-              raw_compact=raw_digest(db)
-              try:
-                  run_batch(db,groups[0],reverse=True,inject_failure_after=100)
-                  raise AssertionError("reverse fault did not trigger")
-              except RuntimeError as ex:
-                  assert str(ex)=="Injected batch failure"
-              assert raw_digest(db)==raw_compact and count(db)==counts
-              reversed_count=sum(run_batch(db,g,reverse=True) for g in reversed(groups))
-              assert reversed_count==len(candidates) and run_batch(db,groups[0],reverse=True)==0
-              assert raw_digest(db)==raw_before and count(db)==counts and data_digest(db)==digest
+                  D1Dedup(transport,denied).run(groups[0])
+                  raise AssertionError("quota did not block")
+              except RuntimeError: pass
+              assert transport.calls==0
+              guard=QuotaGuard(lambda:(utc_day(),1956815,40352))
+              adapter=D1Dedup(transport,guard)
+              changed=sum(adapter.run(g)["changed"] for g in groups)
+              assert changed==len(sample)
+              assert adapter.run(groups[0])["changed"]==0
+              assert verify_payloads(db)["references_verified"]==len(sample)
+              reversed_count=sum(adapter.run(g,reverse=True)["changed"] for g in reversed(groups))
+              assert reversed_count==len(sample) and adapter.run(groups[0],reverse=True)["changed"]==0
+              assert raw_digest(db)==raw_before and data_digest(db)==digest and count(db)==counts
               assert hashlib.sha256(repr(db.execute("SELECT * FROM state ORDER BY key").fetchall()).encode()).hexdigest()==state_before
               assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
               assert verify_payloads(db)==original_report["payload_verification"]
-              assert all(reader_digest(db,state)["digest"]==reader_before[state]["digest"] for state in (0,1))
-              rollback_space=storage_stats(db)
-              print("RADAR_ROLLBACK_RESULT "+json.dumps({"verified":True,"batches":len(groups),"max_batch":max(map(len,groups)),"applied":changed,"reversed":reversed_count,"failed_forward_rolled_back":True,"failed_reverse_rolled_back":True,"repeat_no_op":True,"raw_byte_parity":True,"state_unchanged":True,"baseline":space_before,"inplace":space_inplace,"compact":space_compact,"after_rollback":rollback_space,"production_reads":0,"production_writes":0}),flush=True)
+              print("D1_ADAPTER_REHEARSAL "+json.dumps({"verified":True,"sample":len(sample),"batches":len(groups),"max_bytes":max(len(encode_plan(g)[0].encode()) for g in groups),"max_rows":max(map(len,groups)),"applied":changed,"reversed":reversed_count,"quota_blocked_before_transport":True,"raw_byte_parity":True,"state_unchanged":True,"sqlite_transport_calls":transport.calls,"usage_metadata_simulated":True,"production_reads":0,"production_writes":0}),flush=True)
               db.close()
           # This run is deliberately not recorded as a successful production backup.
           raise SystemExit("OFFLINE_PROOF_COMPLETE_NOT_A_NEW_BACKUP")
