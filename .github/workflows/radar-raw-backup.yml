@@ -11,11 +11,22 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: 09f443e2f81793d76e62f9e578207e5ab93d07ec
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: pip install cryptography pysqlite3==0.6.0 httpx
-      - run: python -m unittest discover -s tests -p 'test_d1_dedup.py' -v
+      - uses: actions/setup-node@v4
+        with: {node-version: '24'}
+      - run: pip install -r requirements.txt pysqlite3==0.6.0 cryptography pytest
+      - name: Full repository regression suite
+        run: |
+          python -m pytest -q
+          node --check bir-history/worker.mjs
+          node --check bir-history/run.mjs
+          node --check cloudflare-bridge/worker.mjs
+          node --test cloudflare-bridge/attribution.test.mjs cloudflare-bridge/raw-payload.test.mjs cloudflare-bridge/market-discovery.test.mjs cloudflare-bridge/packed-ads-archive.test.mjs
+          node --check cloudflare-bridge/run.mjs
       - name: Download existing encrypted artifact
         env:
           GH_TOKEN: ${{ github.token }}
@@ -81,10 +92,12 @@ jobs:
               if value is None:return {}
               obj=json.loads(value)
               return {k:obj[k] for k in ("category","cat","category_id") if k in obj} if isinstance(obj,dict) else {}
+          pin_sql=Path('migrations/radar_reference_pins_20261229.sql').read_text()
           with tempfile.TemporaryDirectory() as d:
               os.chdir(d)
               db=sqlite3.connect("audit.sqlite")
               db.executescript(dump.decode("utf-8"))
+              db.executescript(pin_sql)
               assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
               source_counts=count(db); source_digest=data_digest(db)
               db.execute("VACUUM")
@@ -144,6 +157,13 @@ jobs:
               changed=sum(adapter.run(g)["changed"] for g in groups)
               assert changed==len(sample)
               assert adapter.run(groups[0])["changed"]==0
+              assert verify_payloads(db)["references_verified"]==len(sample)
+              for sql in ("DELETE FROM kufar_versions WHERE id=?","UPDATE kufar_versions SET raw_json='blocked' WHERE id=?"):
+                  try:
+                      db.execute(sql,(sample[0][1],))
+                      raise AssertionError("pin not enforced")
+                  except sqlite3.IntegrityError:
+                      db.rollback()
               assert verify_payloads(db)["references_verified"]==len(sample)
               reversed_count=sum(adapter.run(g,reverse=True)["changed"] for g in reversed(groups))
               assert reversed_count==len(sample) and adapter.run(groups[0],reverse=True)["changed"]==0
