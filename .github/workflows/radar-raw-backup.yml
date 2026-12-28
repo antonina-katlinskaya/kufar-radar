@@ -130,6 +130,8 @@ jobs:
               print("D1_SQL_PLAN "+json.dumps(query_plan),flush=True)
               assert any("SEARCH a USING" in row[3] for row in query_plan)
               assert any("SEARCH v USING INTEGER PRIMARY KEY" in row[3] for row in query_plan)
+              assert any("SEARCH kufar_ads USING" in row[3] and "ad_id=?" in row[3] for row in query_plan)
+              assert not any("SEARCH kufar_ads USING" in row[3] and "ad_id=?" not in row[3] for row in query_plan)
               transport=SimulatedTransport(db)
               denied=QuotaGuard(lambda:(utc_day(),3999999,69999))
               try:
