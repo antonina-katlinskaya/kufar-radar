@@ -28,6 +28,7 @@ UPDATE = PLAN + """, ready AS MATERIALIZED (
 )
 UPDATE kufar_ads SET raw_json=ready.new_value FROM ready
  WHERE kufar_ads.ad_id=ready.ad_id AND kufar_ads.active=0
+ AND kufar_ads.ad_id IN (SELECT ad_id FROM ready)
  AND kufar_ads.raw_json=ready.old_value COLLATE BINARY
  RETURNING ad_id"""
 VERIFY = PLAN + """SELECT count(*) AS eligible,
