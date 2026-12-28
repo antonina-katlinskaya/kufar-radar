@@ -63,10 +63,11 @@ jobs:
               assert {k:v for k,v in source_counts.items() if not k.startswith("sqlite_")}=={k:v for k,v in counts.items() if not k.startswith("sqlite_")}
               assert source_digest==digest
               baseline=stats(db)
+              state_before=hashlib.sha256(repr(db.execute("SELECT * FROM state ORDER BY key").fetchall()).encode()).hexdigest()
               candidates=[]; matched=0; active=0; original_bytes=0; pointer_bytes=0
               sql="""SELECT a.rowid,a.ad_id,a.active,a.raw_json,v.id,v.raw_json
               FROM kufar_ads a JOIN kufar_versions v ON v.id=(SELECT id FROM kufar_versions WHERE ad_id=a.ad_id ORDER BY id DESC LIMIT 1)
-              WHERE a.raw_json=v.raw_json AND a.raw_json IS NOT NULL"""
+              WHERE a.active=0 AND a.raw_json=v.raw_json AND a.raw_json IS NOT NULL"""
               for rid,ad_id,is_active,value,version_id,version in db.execute(sql):
                   matched+=1
                   assert value==version
@@ -90,10 +91,13 @@ jobs:
               after_counts=count(db); after_digest=data_digest(db)
               print("UPDATE_CHECK "+json.dumps({"eligible":len(candidates),"verified":verified,"active":active,"count_changes":{k:[counts.get(k),after_counts.get(k)] for k in set(counts)|set(after_counts) if counts.get(k)!=after_counts.get(k)},"digest_equal":after_digest==digest,"baseline":baseline,"inplace":inplace}),flush=True)
               assert after_counts==counts and after_digest==digest
+              assert hashlib.sha256(repr(db.execute("SELECT * FROM state ORDER BY key").fetchall()).encode()).hexdigest()==state_before
               assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
               db.execute("VACUUM")
               compact=stats(db)
               assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok" and count(db)==counts
-              print("RADAR_DEDUP_RESULT "+json.dumps({"source_run":52088180073,"verified_backup":True,"counts":counts,"exact_matches_latest_version":matched,"eligible":len(candidates),"eligible_active":active,"verified":verified,"original_payload_bytes":original_bytes,"pointer_bytes":pointer_bytes,"baseline":baseline,"inplace":inplace,"compact":compact,"logical_fields_unchanged":True,"category_parity":True,"production_reads":0,"production_writes":0,"production_deletions":0,"runtime_reader_migration_required":True}),flush=True)
+              print("RADAR_DEDUP_RESULT "+json.dumps({"source_run":52088180073,"verified_backup":True,"counts":counts,"exact_matches_latest_version":matched,"eligible":len(candidates),"eligible_active":active,"verified":verified,"original_payload_bytes":original_bytes,"pointer_bytes":pointer_bytes,"baseline":baseline,"inplace":inplace,"compact":compact,"logical_fields_unchanged":True,"category_parity":True,"state_unchanged":True,"inactive_only":True,"production_reads":0,"production_writes":0,"production_deletions":0,"runtime_reader_migration_required":True}),flush=True)
               db.close()
+          # This run is deliberately not recorded as a successful production backup.
+          raise SystemExit("OFFLINE_PROOF_COMPLETE_NOT_A_NEW_BACKUP")
           PY
