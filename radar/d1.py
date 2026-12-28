@@ -4,7 +4,7 @@ from .config import settings
 
 import atexit
 import os
-from .radar_raw_storage import RADAR_DATABASE, pack_text, unpack_text
+from .radar_raw_storage import RADAR_DATABASE, pack_text, unpack_text, pointer_info, resolve_pointer
 import json
 import re
 
@@ -67,14 +67,43 @@ class D1:
             return []
         rows=res[0].get('results') or []
         if self.database_id==RADAR_DATABASE:
-            for row in rows:
-                for key in ('raw_json','kufar_raw_json','bir_raw_json'):
-                    if key in row:row[key]=unpack_text(row[key])
+            self._decode_radar_rows(rows)
         return rows
 
+    def _decode_radar_rows(self, rows):
+        pending=[]; decoded=[]; ids=set()
+        for row in rows:
+            for key in ('raw_json','kufar_raw_json','bir_raw_json'):
+                if key not in row:
+                    continue
+                value=row[key]; ref=pointer_info(value)
+                if ref is None:
+                    decoded.append((row,key,unpack_text(value)))
+                else:
+                    ids.add(ref['version_id']); pending.append((row,key,ref))
+        # No extra reads for legacy/packed rows. Resolve unique ids in
+        # bounded indexed batches; do not pass references to callers.
+        lookup={}
+        ordered=sorted(ids)
+        for i in range(0,len(ordered),75):
+            part=ordered[i:i+75]; marks=','.join('?' for _ in part)
+            result=self._post({'sql':f'SELECT id,raw_json FROM kufar_versions WHERE id IN ({marks})','params':part})
+            for version in (result[0].get('results') or []) if result else []:
+                vid=version['id']
+                if vid not in part or vid in lookup:
+                    raise ValueError('Unexpected Radar version lookup result')
+                lookup[vid]=version['raw_json']
+        for row,key,ref in pending:
+            decoded.append((row,key,resolve_pointer(ref,lookup.get(ref['version_id']))))
+        for row,key,value in decoded:
+            row[key]=value
+
     def encode_raw(self, value):
-        if self.database_id==RADAR_DATABASE and os.getenv('RADAR_RAW_COMPRESSION')=='1':
-            return pack_text(value)
+        if self.database_id==RADAR_DATABASE:
+            if pointer_info(value) is not None:
+                raise ValueError('Cannot write unresolved Radar payload reference')
+            if os.getenv('RADAR_RAW_COMPRESSION')=='1':
+                return pack_text(value)
         return value
 
     def execute(self, sql: str, params=None):
