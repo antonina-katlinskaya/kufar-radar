@@ -20,6 +20,7 @@ class D1AdapterTests(unittest.TestCase):
         CREATE TABLE kufar_ads(ad_id TEXT PRIMARY KEY, active INTEGER, raw_json TEXT);
         CREATE TABLE kufar_versions(id INTEGER PRIMARY KEY, ad_id TEXT, raw_json TEXT);
         CREATE INDEX ix_v ON kufar_versions(ad_id,id);
+        CREATE INDEX idx_kufar_ads_active_adid ON kufar_ads(active,ad_id);
         """)
         self.raw=json.dumps({"category":3,"body":"x"*2000})
         self.items=[]
@@ -42,6 +43,10 @@ class D1AdapterTests(unittest.TestCase):
         groups=list(partition(items))
         self.assertEqual(sum(map(len,groups)),201)
         self.assertTrue(all(len(encode_plan(g)[0].encode())<=MAX_BYTES and len(g)<=200 for g in groups))
+    def test_update_uses_bounded_index(self):
+        plan=[r[3] for r in self.db.execute("EXPLAIN QUERY PLAN "+UPDATE,[encode_plan(self.items)[0],0,0,0])]
+        self.assertTrue(any("SEARCH kufar_ads USING" in p and "ad_id=?" in p for p in plan),plan)
+        self.assertFalse(any("SEARCH kufar_ads USING" in p and "ad_id=?" not in p for p in plan),plan)
     def test_roundtrip_and_repeat(self):
         before=self.data()
         self.assertEqual(self.adapter.run(self.items)["changed"],3)
