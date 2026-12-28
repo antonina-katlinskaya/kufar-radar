@@ -35,6 +35,7 @@ jobs:
           assert raw[:4]==b"RDR1" and report["restored_integrity"]=="ok" and report["database"]=="43422bcb-fce7-4ddc-adc7-e9bf457f2837"
           key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
           dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"radar-backup-v1"))
+          from radar.backup_payloads import payload_report,verify_payloads
           from radar.d1 import D1
           from radar.radar_raw_storage import RADAR_DATABASE
           class LocalD1(D1):
@@ -85,6 +86,8 @@ jobs:
               assert {k:v for k,v in source_counts.items() if not k.startswith("sqlite_")}=={k:v for k,v in counts.items() if not k.startswith("sqlite_")}
               assert source_digest==digest
               baseline=stats(db)
+              original_report=payload_report(db)
+              assert original_report['payload_verification']['references_verified']==0
               reader_before={state:reader_digest(db,state) for state in (0,1)}
               state_before=hashlib.sha256(repr(db.execute("SELECT * FROM state ORDER BY key").fetchall()).encode()).hexdigest()
               candidates=[]; matched=0; active=0; original_bytes=0; pointer_bytes=0
@@ -125,6 +128,28 @@ jobs:
               print('RADAR_READER_PARITY '+json.dumps({'active':reader_after[1],'inactive':reader_after[0],'baseline_extra_lookup_calls':sum(x['lookup_calls'] for x in reader_before.values()),'verified':True}),flush=True)
               assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok" and count(db)==counts
               print("RADAR_DEDUP_RESULT "+json.dumps({"source_run":52088180073,"verified_backup":True,"counts":counts,"exact_matches_latest_version":matched,"eligible":len(candidates),"eligible_active":active,"verified":verified,"original_payload_bytes":original_bytes,"pointer_bytes":pointer_bytes,"baseline":baseline,"inplace":inplace,"compact":compact,"logical_fields_unchanged":True,"category_parity":True,"state_unchanged":True,"inactive_only":True,"production_reads":0,"production_writes":0,"production_deletions":0,"runtime_reader_migration_required":True}),flush=True)
+              compact_report=payload_report(db)
+              assert compact_report['payload_verification']['references_verified']==len(candidates)
+              # Rehearse the actual encrypted SQL dump format without publishing an artifact.
+              sql_dump="\n".join(db.iterdump()).encode("utf-8")
+              salt=os.urandom(16); nonce=os.urandom(12)
+              fresh_key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+              ciphertext=b"RDR1"+salt+nonce+AESGCM(fresh_key).encrypt(nonce,gzip.compress(sql_dump),b"radar-backup-v1")
+              Path("simulated.enc").write_bytes(ciphertext)
+              readback=Path("simulated.enc").read_bytes()
+              assert readback==ciphertext
+              reopened_key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=readback[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+              restored_dump=gzip.decompress(AESGCM(reopened_key).decrypt(readback[20:32],readback[32:],b"radar-backup-v1"))
+              assert restored_dump==sql_dump
+              independent=sqlite3.connect("independent.sqlite")
+              independent.executescript(restored_dump.decode("utf-8"))
+              assert independent.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+              assert count(independent)==counts and data_digest(independent)==digest
+              assert verify_payloads(independent)==compact_report["payload_verification"]
+              assert payload_report(independent)==compact_report
+              assert all(reader_digest(independent,state)["digest"]==reader_before[state]["digest"] for state in (0,1))
+              print("RADAR_BACKUP_REHEARSAL "+json.dumps({"verified":True,"source_verification":original_report["payload_verification"],"restored_verification":compact_report["payload_verification"],"encrypted_bytes":len(ciphertext),"table_counts":counts,"production_reads":0,"production_writes":0,"published_artifacts":0}),flush=True)
+              independent.close()
               db.close()
           # This run is deliberately not recorded as a successful production backup.
           raise SystemExit("OFFLINE_PROOF_COMPLETE_NOT_A_NEW_BACKUP")
