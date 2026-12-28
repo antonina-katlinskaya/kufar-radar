@@ -15,6 +15,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install cryptography pysqlite3==0.6.0 httpx
+      - run: python -m unittest discover -s tests -p 'test_dedup_batch.py' -v
       - name: Download existing encrypted artifact
         env:
           GH_TOKEN: ${{ github.token }}
@@ -36,6 +37,7 @@ jobs:
           key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
           dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"radar-backup-v1"))
           from radar.backup_payloads import payload_report,verify_payloads
+          from radar.dedup_batch import run_batch,batches,storage_stats
           from radar.d1 import D1
           from radar.radar_raw_storage import RADAR_DATABASE
           class LocalD1(D1):
@@ -70,6 +72,11 @@ jobs:
               for row in db.execute("SELECT "+",".join('"'+c+'"' for c in cols)+" FROM kufar_ads ORDER BY ad_id"):
                   h.update(json.dumps(row,ensure_ascii=False,separators=(",",":")).encode()+b"\n")
               return h.hexdigest()
+          def raw_digest(db):
+              h=hashlib.sha256()
+              for row in db.execute("SELECT ad_id,raw_json FROM kufar_ads ORDER BY ad_id"):
+                  h.update(json.dumps(row,ensure_ascii=False,separators=(",",":")).encode()+b"\n")
+              return h.hexdigest()
           def logical_categories(value):
               if value is None:return {}
               obj=json.loads(value)
@@ -86,6 +93,7 @@ jobs:
               assert {k:v for k,v in source_counts.items() if not k.startswith("sqlite_")}=={k:v for k,v in counts.items() if not k.startswith("sqlite_")}
               assert source_digest==digest
               baseline=stats(db)
+              space_before=storage_stats(db); raw_before=raw_digest(db)
               original_report=payload_report(db)
               assert original_report['payload_verification']['references_verified']==0
               reader_before={state:reader_digest(db,state) for state in (0,1)}
@@ -103,8 +111,17 @@ jobs:
                   if len(p.encode())>=len(value.encode()):continue
                   candidates.append((rid,ad_id,version_id,sha(value),p))
                   active+=bool(is_active);original_bytes+=len(value.encode());pointer_bytes+=len(p.encode())
-              db.executemany("UPDATE kufar_ads SET raw_json=? WHERE rowid=?",[(p,rid) for rid,_,_,_,p in candidates])
-              db.commit()
+              groups=list(batches(candidates))
+              assert len(groups)>1
+              try:
+                  run_batch(db,groups[0],inject_failure_after=100)
+                  raise AssertionError("fault did not trigger")
+              except RuntimeError as ex:
+                  assert str(ex)=="Injected batch failure"
+              assert raw_digest(db)==raw_before and count(db)==counts
+              changed=sum(run_batch(db,g) for g in groups)
+              assert changed==len(candidates) and run_batch(db,groups[0])==0
+              space_inplace=storage_stats(db)
               inplace=stats(db)
               verified=0
               for rid,ad_id,version_id,expected,p in candidates:
@@ -121,6 +138,7 @@ jobs:
               assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
               db.execute("VACUUM")
               compact=stats(db)
+              space_compact=storage_stats(db)
               reader_after={state:reader_digest(db,state) for state in (0,1)}
               for state in (0,1):
                   assert reader_before[state]['digest']==reader_after[state]['digest'] and reader_before[state]['rows']==reader_after[state]['rows']
@@ -130,27 +148,22 @@ jobs:
               print("RADAR_DEDUP_RESULT "+json.dumps({"source_run":52088180073,"verified_backup":True,"counts":counts,"exact_matches_latest_version":matched,"eligible":len(candidates),"eligible_active":active,"verified":verified,"original_payload_bytes":original_bytes,"pointer_bytes":pointer_bytes,"baseline":baseline,"inplace":inplace,"compact":compact,"logical_fields_unchanged":True,"category_parity":True,"state_unchanged":True,"inactive_only":True,"production_reads":0,"production_writes":0,"production_deletions":0,"runtime_reader_migration_required":True}),flush=True)
               compact_report=payload_report(db)
               assert compact_report['payload_verification']['references_verified']==len(candidates)
-              # Rehearse the actual encrypted SQL dump format without publishing an artifact.
-              from sqlite3.dump import _iterdump
-              sql_dump="\n".join(_iterdump(db)).encode("utf-8")
-              salt=os.urandom(16); nonce=os.urandom(12)
-              fresh_key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
-              ciphertext=b"RDR1"+salt+nonce+AESGCM(fresh_key).encrypt(nonce,gzip.compress(sql_dump),b"radar-backup-v1")
-              Path("simulated.enc").write_bytes(ciphertext)
-              readback=Path("simulated.enc").read_bytes()
-              assert readback==ciphertext
-              reopened_key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=readback[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
-              restored_dump=gzip.decompress(AESGCM(reopened_key).decrypt(readback[20:32],readback[32:],b"radar-backup-v1"))
-              assert restored_dump==sql_dump
-              independent=sqlite3.connect("independent.sqlite")
-              independent.executescript(restored_dump.decode("utf-8"))
-              assert independent.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
-              assert count(independent)==counts and data_digest(independent)==digest
-              assert verify_payloads(independent)==compact_report["payload_verification"]
-              assert payload_report(independent)==compact_report
-              assert all(reader_digest(independent,state)["digest"]==reader_before[state]["digest"] for state in (0,1))
-              print("RADAR_BACKUP_REHEARSAL "+json.dumps({"verified":True,"source_verification":original_report["payload_verification"],"restored_verification":compact_report["payload_verification"],"encrypted_bytes":len(ciphertext),"table_counts":counts,"production_reads":0,"production_writes":0,"published_artifacts":0}),flush=True)
-              independent.close()
+              raw_compact=raw_digest(db)
+              try:
+                  run_batch(db,groups[0],reverse=True,inject_failure_after=100)
+                  raise AssertionError("reverse fault did not trigger")
+              except RuntimeError as ex:
+                  assert str(ex)=="Injected batch failure"
+              assert raw_digest(db)==raw_compact and count(db)==counts
+              reversed_count=sum(run_batch(db,g,reverse=True) for g in reversed(groups))
+              assert reversed_count==len(candidates) and run_batch(db,groups[0],reverse=True)==0
+              assert raw_digest(db)==raw_before and count(db)==counts and data_digest(db)==digest
+              assert hashlib.sha256(repr(db.execute("SELECT * FROM state ORDER BY key").fetchall()).encode()).hexdigest()==state_before
+              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+              assert verify_payloads(db)==original_report["payload_verification"]
+              assert all(reader_digest(db,state)["digest"]==reader_before[state]["digest"] for state in (0,1))
+              rollback_space=storage_stats(db)
+              print("RADAR_ROLLBACK_RESULT "+json.dumps({"verified":True,"batches":len(groups),"max_batch":max(map(len,groups)),"applied":changed,"reversed":reversed_count,"failed_forward_rolled_back":True,"failed_reverse_rolled_back":True,"repeat_no_op":True,"raw_byte_parity":True,"state_unchanged":True,"baseline":space_before,"inplace":space_inplace,"compact":space_compact,"after_rollback":rollback_space,"production_reads":0,"production_writes":0}),flush=True)
               db.close()
           # This run is deliberately not recorded as a successful production backup.
           raise SystemExit("OFFLINE_PROOF_COMPLETE_NOT_A_NEW_BACKUP")
