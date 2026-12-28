@@ -1,83 +1,93 @@
-name: Radar lossless compression - verified encrypted backup
+name: Radar isolated deduplication proof
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '40 2 1 * *'
 permissions:
   contents: read
-concurrency:
-  group: bir-compact-copy-candidate
-  cancel-in-progress: false
+  actions: read
 jobs:
-  backup:
-    if: github.ref == 'refs/heads/main' && github.repository == 'antonina-katlinskaya/kufar-radar'
+  offline:
+    if: github.ref == 'refs/heads/audit/radar-dedup-20261228' && github.repository == 'antonina-katlinskaya/kufar-radar' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install cryptography pysqlite3==0.6.0
-      - name: Export and verify encrypted backup
+      - name: Download existing encrypted artifact
         env:
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 52088180073 -R antonina-katlinskaya/kufar-radar -n radar-encrypted-backup -D backup
+      - name: Restore and model exact latest-version pointers locally
+        env:
           CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
-          RADAR_D1_DATABASE_ID: 43422bcb-fce7-4ddc-adc7-e9bf457f2837
         run: |
           python - <<'PY'
-          import os,json,urllib.request,time,gzip,hashlib
+          import os,json,gzip,hashlib,tempfile
+          from pathlib import Path
           import pysqlite3 as sqlite3
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          assert os.environ["RADAR_D1_DATABASE_ID"]=="43422bcb-fce7-4ddc-adc7-e9bf457f2837"
-          token=os.environ["CF_D1_API_TOKEN"]
-          assert len(token)>=24
-          url="https://api.cloudflare.com/client/v4/accounts/"+os.environ["CF_ACCOUNT_ID"]+"/d1/database/"+os.environ["RADAR_D1_DATABASE_ID"]+"/export"
-          body={"output_format":"polling","dump_options":{"compatibility":"sqlite3_cli_only"}}
-          for _ in range(180):
-              req=urllib.request.Request(url,data=json.dumps(body).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
-              with urllib.request.urlopen(req,timeout=60) as r: d=json.load(r)
-              assert d["success"]
-              result=d["result"]
-              if result["status"]=="complete": break
-              assert result["status"]=="active"
-              body["current_bookmark"]=result["at_bookmark"]
-              time.sleep(3)
-          else: raise RuntimeError("Export timed out")
-          with urllib.request.urlopen(result["result"]["signed_url"],timeout=180) as r: raw=r.read()
-          if raw.startswith(b"\x1f\x8b"): raw=gzip.decompress(raw)
-          salt=os.urandom(16); nonce=os.urandom(12)
-          key=hashlib.scrypt(token.encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
-          encrypted=b"RDR1"+salt+nonce+AESGCM(key).encrypt(nonce,gzip.compress(raw),b"radar-backup-v1")
-          with open("radar-backup.enc","wb") as f: f.write(encrypted)
-          with open("radar-backup.enc","rb") as f: saved=f.read()
-          restored=gzip.decompress(AESGCM(key).decrypt(saved[20:32],saved[32:],b"radar-backup-v1"))
-          assert restored==raw
-          db=sqlite3.connect(":memory:")
-          db.executescript(restored.decode("utf-8"))
-          assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
-          for table in ("bir_objects","bir_versions","kufar_ads","kufar_versions","events"):
-              count=db.execute("SELECT COUNT(*) FROM "+table).fetchone()[0]
-              assert count>0
-              print(table,count)
-          report={"database":os.environ["RADAR_D1_DATABASE_ID"],"encrypted_sha256":hashlib.sha256(saved).hexdigest(),"restored_integrity":"ok","source_bytes":len(raw),"tables":{}}
-          from radar.radar_raw_storage import pack_text
-          for table in ("kufar_ads","kufar_versions","bir_objects","bir_versions"):
-              n=db.execute("SELECT COUNT(*) FROM "+table).fetchone()[0]
-              total=db.execute("SELECT COALESCE(SUM(length(CAST(raw_json AS BLOB))),0) FROM "+table).fetchone()[0]
-              sample=db.execute("SELECT raw_json FROM "+table+" WHERE rowid % ?=0 AND raw_json IS NOT NULL ORDER BY rowid LIMIT 150",(max(1,n//150),)).fetchall()
-              before=sum(len(r[0].encode()) for r in sample)
-              after=sum(len(pack_text(r[0]).encode()) for r in sample)
-              report["tables"][table]={"rows":n,"raw_bytes":total,"sample_rows":len(sample),"sample_before":before,"sample_after":after}
-          with open("radar-backup-report.json","w") as f:json.dump(report,f)
-          print(json.dumps(report),flush=True)
-          print("Encrypted backup restored and integrity verified")
+          from radar.radar_raw_storage import unpack_text
+          raw=Path("backup/radar-backup.enc").read_bytes()
+          report=json.loads(Path("backup/radar-backup-report.json").read_text())
+          assert hashlib.sha256(raw).hexdigest()==report["encrypted_sha256"]=="23e4a95c4da8c486a0833fd364e93a147ae8598d9a4d9c399fef82d3d95a0467"
+          assert raw[:4]==b"RDR1" and report["restored_integrity"]=="ok" and report["database"]=="43422bcb-fce7-4ddc-adc7-e9bf457f2837"
+          key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+          dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"radar-backup-v1"))
+          def stats(db):
+              return {"bytes":Path("audit.sqlite").stat().st_size,"pages":db.execute("PRAGMA page_count").fetchone()[0],"free_pages":db.execute("PRAGMA freelist_count").fetchone()[0]}
+          def sha(v): return hashlib.sha256(v.encode("utf-8")).hexdigest()
+          def count(db):
+              names=[r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+              return {n:db.execute('SELECT count(*) FROM "'+n.replace('"','""')+'"').fetchone()[0] for n in names}
+          def data_digest(db):
+              cols=[r[1] for r in db.execute("PRAGMA table_info(kufar_ads)") if r[1]!="raw_json"]
+              h=hashlib.sha256()
+              for row in db.execute("SELECT "+",".join('"'+c+'"' for c in cols)+" FROM kufar_ads ORDER BY ad_id"):
+                  h.update(json.dumps(row,ensure_ascii=False,separators=(",",":")).encode()+b"\n")
+              return h.hexdigest()
+          def logical_categories(value):
+              if value is None:return {}
+              obj=json.loads(value)
+              return {k:obj[k] for k in ("category","cat","category_id") if k in obj} if isinstance(obj,dict) else {}
+          with tempfile.TemporaryDirectory() as d:
+              os.chdir(d)
+              db=sqlite3.connect("audit.sqlite")
+              db.executescript(dump.decode("utf-8"))
+              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+              counts=count(db); digest=data_digest(db)
+              db.execute("VACUUM")
+              baseline=stats(db)
+              candidates=[]; matched=0; active=0; original_bytes=0; pointer_bytes=0
+              sql="""SELECT a.rowid,a.ad_id,a.active,a.raw_json,v.id,v.raw_json
+              FROM kufar_ads a JOIN kufar_versions v ON v.id=(SELECT id FROM kufar_versions WHERE ad_id=a.ad_id ORDER BY id DESC LIMIT 1)
+              WHERE a.raw_json=v.raw_json AND a.raw_json IS NOT NULL"""
+              for rid,ad_id,is_active,value,version_id,version in db.execute(sql):
+                  matched+=1
+                  assert value==version
+                  try: cats=logical_categories(value); unpack_text(value)
+                  except (ValueError,TypeError): continue
+                  p=json.dumps({"_radar_ref_v":1,"version_id":version_id,"sha256":sha(value),**cats},ensure_ascii=False,separators=(",",":"))
+                  if len(p.encode())>=len(value.encode()):continue
+                  candidates.append((rid,ad_id,version_id,sha(value),p))
+                  active+=bool(is_active);original_bytes+=len(value.encode());pointer_bytes+=len(p.encode())
+              db.executemany("UPDATE kufar_ads SET raw_json=? WHERE rowid=?",[(p,rid) for rid,_,_,_,p in candidates])
+              db.commit()
+              inplace=stats(db)
+              verified=0
+              for rid,ad_id,version_id,expected,p in candidates:
+                  a=db.execute("SELECT ad_id,raw_json FROM kufar_ads WHERE rowid=?",(rid,)).fetchone()
+                  v=db.execute("SELECT ad_id,raw_json FROM kufar_versions WHERE id=?",(version_id,)).fetchone()
+                  assert a==(ad_id,p) and v[0]==ad_id and sha(v[1])==expected
+                  ptr=json.loads(a[1]); assert ptr["version_id"]==version_id and ptr["sha256"]==sha(v[1])
+                  assert logical_categories(a[1])==logical_categories(v[1])
+                  unpack_text(v[1]);verified+=1
+              assert count(db)==counts and data_digest(db)==digest
+              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+              db.execute("VACUUM")
+              compact=stats(db)
+              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok" and count(db)==counts
+              print("RADAR_DEDUP_RESULT "+json.dumps({"source_run":52088180073,"verified_backup":True,"counts":counts,"exact_matches_latest_version":matched,"eligible":len(candidates),"eligible_active":active,"verified":verified,"original_payload_bytes":original_bytes,"pointer_bytes":pointer_bytes,"baseline":baseline,"inplace":inplace,"compact":compact,"logical_fields_unchanged":True,"category_parity":True,"production_reads":0,"production_writes":0,"production_deletions":0,"runtime_reader_migration_required":True}),flush=True)
+              db.close()
           PY
-      - uses: actions/upload-artifact@v4
-        with:
-          name: radar-encrypted-backup
-          path: |
-            radar-backup.enc
-            radar-backup-report.json
-          retention-days: 14
-          if-no-files-found: error
