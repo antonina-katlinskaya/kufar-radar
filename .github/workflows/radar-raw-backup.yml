@@ -61,14 +61,8 @@ jobs:
               assert count>0
               print(table,count)
           report={"database":os.environ["RADAR_D1_DATABASE_ID"],"encrypted_sha256":hashlib.sha256(saved).hexdigest(),"restored_integrity":"ok","source_bytes":len(raw),"tables":{}}
-          from radar.radar_raw_storage import pack_text
-          for table in ("kufar_ads","kufar_versions","bir_objects","bir_versions"):
-              n=db.execute("SELECT COUNT(*) FROM "+table).fetchone()[0]
-              total=db.execute("SELECT COALESCE(SUM(length(CAST(raw_json AS BLOB))),0) FROM "+table).fetchone()[0]
-              sample=db.execute("SELECT raw_json FROM "+table+" WHERE rowid % ?=0 AND raw_json IS NOT NULL ORDER BY rowid LIMIT 150",(max(1,n//150),)).fetchall()
-              before=sum(len(r[0].encode()) for r in sample)
-              after=sum(len(pack_text(r[0]).encode()) for r in sample)
-              report["tables"][table]={"rows":n,"raw_bytes":total,"sample_rows":len(sample),"sample_before":before,"sample_after":after}
+          from radar.backup_payloads import payload_report
+          report.update(payload_report(db))
           with open("radar-backup-report.json","w") as f:json.dump(report,f)
           print(json.dumps(report),flush=True)
           print("Encrypted backup restored and integrity verified")
