@@ -112,6 +112,7 @@ if (fullDetails) {
   const details=await refreshAllDetails({BIR_DB:db});
   console.log(JSON.stringify(details));
   console.log(JSON.stringify({nightlyUsage:{rowsWritten,rowsRead}}));
-  if(!details.ok) process.exitCode=1;
+  if(details.status==='partial') console.warn('::warning::BIR nightly detail refresh partial; previous card data retained; full freshness not confirmed');
+  else if(!details.ok) process.exitCode=1;
 }
 

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {detailTargets,refreshAllDetails,parseRows} from './worker.mjs';
+import {detailTargets,refreshAllDetails,parseRows,nightlyDetailStatus} from './worker.mjs';
 
 test('catalog EUR signature excludes BYN recalculations',()=>{
   const html=by=>`<tr data-loadobject="25b23ad0-a8a8-47ee-8c03-bda52db2bf6e"><td>528</td><td>24.2.2</td><td>x</td><td>4</td><td>1с</td><td>49.62</td><td>1</td><td><p>${by} BYN</p><span class="tprice">66 540 €</span></td></tr>`;
@@ -36,3 +36,13 @@ test('nightly refresh replaces validated detail, preserves old data on wrong ID 
     assert.equal(JSON.parse(updates[0].params[0]).Rassrochka10_cena,66540);
   } finally {globalThis.fetch=original;}
 });
+
+ test('nightly partial is bounded and never full freshness',()=>{
+ const errors=[{id:'a',kind:'permanent_http',error:'HTTP 404'},{id:'b',kind:'network',error:'timeout'}];
+ const base={quotaStopped:false,total:897,fresh:895,errors};
+ assert.equal(nightlyDetailStatus(base),'partial');
+ assert.equal(nightlyDetailStatus({...base,quotaStopped:true}),'failed');
+ assert.equal(nightlyDetailStatus({...base,errors:[{...errors[0],error:'HTTP 403'},errors[1]]}),'failed');
+ assert.equal(nightlyDetailStatus({...base,fresh:890}),'failed');
+ assert.equal(nightlyDetailStatus({...base,total:897,fresh:897,errors:[]}),'ok');
+ });

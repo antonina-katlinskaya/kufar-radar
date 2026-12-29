@@ -153,6 +153,17 @@ async function refreshDetail(db, old, now, scanId) {
 // Runs in GitHub Actions, outside the Workers free-plan subrequest budget.
 // Every active card is fetched; failed requests leave the previous record and
 // timestamp untouched and fail the job, rather than reporting a successful sweep.
+export function nightlyDetailStatus({quotaStopped,total,fresh,errors}) {
+  if(quotaStopped || !Number.isInteger(total) || total<=0 || !Number.isInteger(fresh) || fresh<0 || fresh>total) return 'failed';
+  if(fresh===total && !errors.length) return 'ok';
+  const missing=total-fresh;
+  const limit=Math.min(3,Math.floor(total*0.01));
+  return missing>0 && missing<=limit && errors.length===missing &&
+    new Set(errors.map(e=>e.id)).size===missing &&
+    errors.every(e=>e.kind==='network'||e.kind==='temporary_http'||(e.kind==='permanent_http'&&/HTTP 404\b/.test(e.error)))
+    ? 'partial':'failed';
+}
+
 export async function refreshAllDetails(env) {
   const db=env.BIR_DB, startedAt=new Date().toISOString(), scanId=crypto.randomUUID();
   const rows=(await db.prepare('SELECT * FROM bir_objects WHERE present=1').all()).results;
@@ -166,7 +177,7 @@ export async function refreshAllDetails(env) {
       catch(error) {
         // Stop issuing requests on a quota failure. Other errors are retried by
         // the next oldest-first scan, and remain visible in the failed job.
-        errors.push({id:old.id,error:String(error)});
+        errors.push({id:old.id,error:String(error),kind:error.kind??null});
         if(/quota|daily.*limit|free tier|write budget/i.test(String(error))) {cursor=rows.length;quotaStopped=true;}
       }
       if(details && details%100===0) console.log(JSON.stringify({detailProgress:details,total:rows.length}));
@@ -177,13 +188,15 @@ export async function refreshAllDetails(env) {
     const failed=new Set(errors.map(e=>e.id)); errors=[];
     for(const old of rows.filter(r=>failed.has(r.id))) {
       try {await refreshDetail(db,old,new Date().toISOString(),scanId);details++;}
-      catch(error) {errors.push({id:old.id,error:String(error)});if(/quota|daily.*limit|free tier|write budget/i.test(String(error))){quotaStopped=true;break;}}
+      catch(error) {errors.push({id:old.id,error:String(error),kind:error.kind??null});if(/quota|daily.*limit|free tier|write budget/i.test(String(error))){quotaStopped=true;break;}}
     }
   }
+  if(quotaStopped) return {ok:false,status:'failed',scanId,startedAt,finishedAt:new Date().toISOString(),total:rows.length,details,quotaStopped,errors};
   const verify=(await db.prepare("SELECT COUNT(*) total,SUM(CASE WHEN detail_fetched_at IS NOT NULL AND julianday(detail_fetched_at)>=julianday(?) THEN 1 ELSE 0 END) fresh FROM bir_objects WHERE present=1").bind(startedAt).all()).results[0];
-  const result={ok:!quotaStopped&&verify.total>0&&verify.fresh===verify.total,scanId,startedAt,finishedAt:new Date().toISOString(),total:rows.length,details,activeTotal:verify.total,activeFresh:verify.fresh,quotaStopped,errors};
+  const status=nightlyDetailStatus({quotaStopped,total:verify.total,fresh:verify.fresh,errors});
+  const result={ok:status==='ok',status,scanId,startedAt,finishedAt:new Date().toISOString(),total:rows.length,details,activeTotal:verify.total,activeFresh:verify.fresh,quotaStopped,errors};
   await db.prepare('INSERT OR REPLACE INTO service_state(key,value,updated_at) VALUES(?,?,?)')
-    .bind('bir_detail_refresh',JSON.stringify({...result,status:result.ok?'ok':'failed'}),result.finishedAt).run();
+    .bind('bir_detail_refresh',JSON.stringify(result),result.finishedAt).run();
   return result;
 }
 
