@@ -4,6 +4,8 @@ import io
 import json
 import re
 import os
+import time
+from urllib.error import HTTPError, URLError
 from datetime import datetime, timedelta, timezone
 from urllib.request import Request, urlopen
 
@@ -35,8 +37,17 @@ def fetch(url):
     token=os.getenv("GITHUB_TOKEN")
     if token and url.startswith("https://api.github.com/"):
         headers["Authorization"]="Bearer "+token
-    with urlopen(Request(url, headers=headers), timeout=60) as response:
-        return response.read()
+    for attempt in range(3):
+        try:
+            with urlopen(Request(url, headers=headers), timeout=60) as response:
+                return response.read()
+        except HTTPError as exc:
+            if exc.code not in (500, 502, 503, 504) or attempt == 2:
+                raise
+        except (URLError, TimeoutError):
+            if attempt == 2:
+                raise
+        time.sleep(2 ** (attempt + 1))
 
 
 def created_since_baseline(value):
