@@ -50,7 +50,7 @@ def reconcile(store, problems, observed_active, recoverable, now, daytime, send,
     for key, entry in incidents.items():
         pending = entry.get("recovery_pending")
         if pending and not entry.get("active"):
-            if deliver(pending, "", "✅ Работа восстановлена\n"+pending["text"]+"\nЖурнал: "+url):
+            if deliver(pending, "", "✅ Работа восстановлена\nКонтрольная проверка подтвердила устранение ранее выявленной проблемы.\nПредыдущая проблема (устранена): "+pending["text"]+"\nЖурнал: "+url):
                 entry.pop("recovery_pending", None)
                 store.save()
         elif entry.get("active"):

@@ -29,6 +29,8 @@ class LifecycleTests(unittest.TestCase):
         self.check(minutes=120)
         self.assertEqual(len(self.messages),2)
         self.assertIn("восстановлена",self.messages[1])
+        self.assertIn("Контрольная проверка подтвердила",self.messages[1])
+        self.assertIn("Предыдущая проблема (устранена): failure",self.messages[1])
     def test_unverified_not_recovered(self):
         self.check({"x":"failure"})
         self.check(recoverable=set(),minutes=60)
