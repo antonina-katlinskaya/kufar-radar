@@ -4,7 +4,7 @@ import copy
 import json
 from unittest.mock import patch
 from datetime import datetime, timezone, timedelta
-from notifications.radar_technical import daytime, pipeline_problem, observe_pipeline, Store, merge_technical_state
+from notifications.radar_technical import daytime, bir_bot_problem, pipeline_problem, observe_pipeline, Store, merge_technical_state
 
 
 class TechnicalTests(unittest.TestCase):
@@ -121,3 +121,19 @@ class TechnicalStateConflictTests(unittest.TestCase):
                 self.assertTrue(store.baseline['incidents']['x']['active'])
                 store.save()
                 self.assertFalse(successful[2]['incidents']['x']['active'])
+
+
+class BirBotDiagnosticTests(unittest.TestCase):
+    def test_recent_success_does_not_hide_last_error(self):
+        now=datetime(2026,12,29,15,tzinfo=timezone.utc)
+        key,text=bir_bot_problem({'ok':False,'now':now.isoformat(),'reason':'last_error','ageSeconds':180,'maxAgeSeconds':300},now)
+        self.assertEqual(key,'bir_bot_error')
+        self.assertIn('180',text)
+        self.assertIn('пределах допустимой свежести',text)
+        self.assertIn('не раскрыта',text)
+
+    def test_metadata_is_distinguished(self):
+        now=datetime(2026,12,29,15,tzinfo=timezone.utc)
+        key,text=bir_bot_problem({'ok':False,'now':now.isoformat(),'reason':'metadata_error'},now)
+        self.assertEqual(key,'bir_bot_error')
+        self.assertIn('метаданных',text)

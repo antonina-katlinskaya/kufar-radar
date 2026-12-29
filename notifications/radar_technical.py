@@ -73,6 +73,19 @@ def bir_bot_problem(snapshot, now):
     if snapshot.get('pendingNotifications',0):
         return ('bir_bot_backlog','В Bir-боте накопились неотправленные сообщения: '
                 +str(snapshot['pendingNotifications'])+'. Данные собираются, но доставка задерживается.')
+    if reason == 'last_error':
+        age=snapshot.get('ageSeconds')
+        maximum=snapshot.get('maxAgeSeconds')
+        freshness = (' Последнее успешное обновление было '+str(age)+' сек. назад.'
+                     if type(age) is int and 0 <= age <= 86400 else '')
+        if type(age) is int and type(maximum) is int and 0 <= age <= maximum:
+            freshness += ' Последний снимок ещё в пределах допустимой свежести.'
+        return ('bir_bot_error','Отдельный Bir-бот сообщил об ошибке последнего цикла.'+
+                freshness+' Причина не раскрыта диагностическим интерфейсом. '
+                'Это не подтверждает сбой базы Bir для сверки Kufar/Realt.')
+    if reason == 'metadata_error':
+        return ('bir_bot_error','Отдельный Bir-бот обнаружил ошибки метаданных объектов. '
+                'Это не подтверждает сбой базы Bir для сверки Kufar/Realt.')
     if reason:
         return ('bir_bot_error','Bir-бот сообщил об ошибке сбора или проверки данных ('+str(reason)+'). Свежие результаты не подтверждены.')
     if local.hour>=8 and (local.hour,local.minute)>=(8,20):
@@ -253,7 +266,7 @@ def main():
     bir_problem,observation_changed=observe_bir(store.data,observed,now)
     if observation_changed: store.save()
     problems=([pipeline] if pipeline else [])+([bir_problem] if bir_problem else [])
-    print(json.dumps({'bir_bot_health':{'reachable':snapshot is not None,'reason':observed[0] if observed else None,'lastSuccessAt':snapshot.get('lastSuccessAt') if snapshot else None,'pendingNotifications':snapshot.get('pendingNotifications') if snapshot else None,'telegramErrors':snapshot.get('telegramErrors') if snapshot else None}},ensure_ascii=False))
+    print(json.dumps({'bir_bot_health':{'reachable':snapshot is not None,'reason':observed[0] if observed else None,'sourceReason':snapshot.get('reason') if isinstance(snapshot,dict) else None,'ageSeconds':snapshot.get('ageSeconds') if isinstance(snapshot,dict) else None,'maxAgeSeconds':snapshot.get('maxAgeSeconds') if isinstance(snapshot,dict) else None,'lastSuccessAt':snapshot.get('lastSuccessAt') if snapshot else None,'pendingNotifications':snapshot.get('pendingNotifications') if snapshot else None,'telegramErrors':snapshot.get('telegramErrors') if snapshot else None}},ensure_ascii=False))
     url = f"https://github.com/{REPO}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
     if not store.data.get('setup_receipt') and daytime(now):
         # Claim before the external side effect: a crashed run never blindly repeats it.
