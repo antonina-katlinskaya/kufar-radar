@@ -22,8 +22,8 @@ def daytime(now):
 
 def pipeline_problem(env, detail):
     if env.get('BIR_REFRESH_OUTCOME') == 'failure':
-        if 7500 in detail.get('codes', []):
-            return ('bir_database', 'Бесплатная дневная квота чтения базы Bir исчерпана. '
+        if detail.get('quotaKind') in ('read', 'write', 'unspecified'):
+            return ('bir_database', 'Бесплатная дневная квота базы Bir исчерпана (' + {'read':'чтение','write':'запись','unspecified':'тип не уточнён'}[detail['quotaKind']] + '). '
                     'Сверка объявлений Kufar и Realt со свежими данными Bir приостановлена. '
                     'Квота обновляется в 03:00 по Минску. Платные услуги не подключены.')
         return ('bir_database', 'Не удалось обновить базу Bir для сверки объявлений. '
@@ -243,7 +243,7 @@ def main():
     pipeline_verified = all(os.environ.get(key) == 'success' for key in
                             ('BIR_REFRESH_OUTCOME','KUFAR_BRIDGE_OUTCOME','RADAR_SCAN_OUTCOME'))
     pipeline, pipeline_changed = observe_pipeline(store.data, pipeline, now, pipeline_verified,
-                                                  7500 in detail.get('codes', []))
+                                                  detail.get('quotaKind') in ('read', 'write', 'unspecified'))
     if pipeline_changed: store.save()
     try:
         snapshot=api(BIR_HEALTH_URL)

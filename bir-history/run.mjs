@@ -1,4 +1,6 @@
-import {writeFileSync} from 'node:fs';
+import {writeFileSync,rmSync} from 'node:fs';
+import {dailyQuotaKind} from './quota.mjs';
+if(process.env.BIR_FAILURE_REASON_PATH) rmSync(process.env.BIR_FAILURE_REASON_PATH,{force:true});
 import {scan,refreshAllDetails} from './worker.mjs';
 
 const {CF_ACCOUNT_ID, BIR_D1_DATABASE_ID, CF_D1_API_TOKEN} = process.env;
@@ -36,18 +38,16 @@ async function query(statements) {
     body: JSON.stringify(payload)
   });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    // Persist only numeric diagnostics; never include credentials or request URLs.
-    const codes=(body.errors||[]).map(e=>Number(e.code)).filter(Number.isFinite);
-    if(codes.includes(7500)) quotaExhausted=true;
-    if(process.env.BIR_FAILURE_REASON_PATH)
-      writeFileSync(process.env.BIR_FAILURE_REASON_PATH,JSON.stringify({http:response.status,codes}));
-    throw Error(`D1 HTTP ${response.status}; codes=${codes.join(',')}` +
-      (codes.includes(7500)?'; daily free D1 quota exhausted; resets at 00:00 UTC':''));
-  }
-  if (!body.success || !Array.isArray(body.result) || body.result.length !== statements.length ||
+  if (!response.ok || !body.success || !Array.isArray(body.result) || body.result.length !== statements.length ||
       body.result.some(result => result.success === false)) {
-    throw Error(`D1 query failed: ${JSON.stringify(body.errors ?? body.result?.map(r => r.error ?? null))}`);
+    const errors=[...(Array.isArray(body.errors)?body.errors:[]),...(Array.isArray(body.result)?body.result.filter(r=>r?.success===false).map(r=>({message:r.error})):[])];
+    const codes=errors.map(e=>Number(e?.code)).filter(Number.isFinite);
+    const quotaKind=dailyQuotaKind(errors);
+    if(quotaKind) quotaExhausted=true;
+    if(process.env.BIR_FAILURE_REASON_PATH)
+      writeFileSync(process.env.BIR_FAILURE_REASON_PATH,JSON.stringify({http:response.status,codes,quotaKind}));
+    throw Error(`D1 HTTP ${response.status}; codes=${codes.join(',')}` +
+      (quotaKind?'; daily free D1 quota exhausted; resets at 00:00 UTC':''));
   }
   for (const statement of statements) {
     if (statement.sql.startsWith('INSERT INTO bir_scans(') && statement.params?.[5] === 'ok')
