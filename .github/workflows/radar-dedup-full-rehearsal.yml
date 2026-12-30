@@ -1,0 +1,232 @@
+name: Radar full dedup rehearsal (isolated)
+on:
+  push:
+    branches: ["audit/radar-dedup-full-20261231"]
+    paths: [".github/workflows/radar-dedup-full-rehearsal.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: radar-dedup-full-rehearsal
+  cancel-in-progress: false
+jobs:
+  rehearse:
+    if: github.ref == 'refs/heads/audit/radar-dedup-full-20261231'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install restoration dependencies
+        run: python -m pip install cryptography pysqlite3==0.6.0
+      - name: Read exact immutable encrypted backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p backup
+          gh release download radar-history-2026-12 -R "$GITHUB_REPOSITORY" -p radar-20261227T092833Z-52088180073-23e4a95c4da8c486.enc -D backup
+          mv backup/radar-20261227T092833Z-52088180073-23e4a95c4da8c486.enc backup/radar.enc
+      - name: Restore, test every eligible row, compact, and reverse in local SQLite only
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+        run: |
+          python - <<'PY'
+          import gzip
+          import hashlib
+          import json
+          import os
+          import tempfile
+          from pathlib import Path
+          
+          import pysqlite3 as sqlite3
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from radar.backup_payloads import verify_payloads
+          from radar.dedup_batch import batches, run_batch, storage_stats
+          from radar.radar_raw_storage import REF_CATEGORY_KEYS, pointer_info, resolve_pointer
+          
+          EXPECTED = "23e4a95c4da8c486a0833fd364e93a147ae8598d9a4d9c399fef82d3d95a0467"
+          EXPECTED_COUNTS = {"bir_objects": 1714, "bir_versions": 5136, "kufar_ads": 32134,
+                             "kufar_versions": 36722, "events": 5237}
+          MIGRATION = Path("migrations/radar_reference_pins_20261229.sql")
+          def quote(s):
+              return '"' + s.replace('"', '""') + '"'
+          
+          def schema(db):
+              return list(db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"))
+          
+          def encoded(row):
+              # Preserve types, text, NULL, and any BLOB without exposing payloads.
+              return json.dumps(row, ensure_ascii=False, separators=(",", ":"),
+                                default=lambda x: {"__blob_hex__": x.hex()}).encode("utf-8")
+          
+          def snapshot(db, refs=False):
+              results = {}
+              tables = [x[0] for x in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+              for table in tables:
+                  columns = list(db.execute("PRAGMA table_info(" + quote(table) + ")"))
+                  names = [c[1] for c in columns]
+                  pk = [c[1] for c in sorted((c for c in columns if c[5]), key=lambda c: c[5])]
+                  order = ",".join(map(quote, pk)) if pk else "rowid"
+                  cur = db.execute("SELECT * FROM " + quote(table) + " ORDER BY " + order)
+                  count, h = 0, hashlib.sha256()
+                  for item in cur:
+                      row = list(item)
+                      if refs and table == "kufar_ads":
+                          idx = names.index("raw_json")
+                          ref = pointer_info(row[idx])
+                          if ref:
+                              target = db.execute("SELECT ad_id,raw_json FROM kufar_versions WHERE id=?",
+                                                  (ref["version_id"],)).fetchone()
+                              assert target and target[0] == row[names.index("ad_id")]
+                              assert row[names.index("active")] == 0
+                              resolve_pointer(ref, target[1])
+                              row[idx] = target[1]
+                      raw = encoded(row)
+                      h.update(len(raw).to_bytes(8, "big"))
+                      h.update(raw)
+                      count += 1
+                  results[table] = (count, h.hexdigest())
+              return results
+          
+          def check_integrity(db):
+              assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+              return db.execute("PRAGMA foreign_key_check").fetchall()
+          
+          def plan(db):
+              found = []
+              candidates = db.execute("""SELECT a.rowid,a.ad_id,v.id,a.raw_json
+                FROM kufar_ads a JOIN kufar_versions v
+                ON v.id=(SELECT id FROM kufar_versions WHERE ad_id=a.ad_id ORDER BY id DESC LIMIT 1)
+                AND v.ad_id=a.ad_id
+                WHERE a.active=0 AND a.raw_json=v.raw_json COLLATE BINARY
+                ORDER BY a.ad_id""")
+              raw_bytes = pointer_bytes = matched = skipped = 0
+              for rid, owner, vid, stored in candidates:
+                  matched += 1
+                  if not isinstance(stored, str) or pointer_info(stored) is not None:
+                      skipped += 1
+                      continue
+                  try:
+                      obj = json.loads(stored)
+                  except (TypeError, ValueError):
+                      skipped += 1
+                      continue
+                  if not isinstance(obj, dict):
+                      skipped += 1
+                      continue
+                  digest = hashlib.sha256(stored.encode()).hexdigest()
+                  data = {"_radar_ref_v": 1, "version_id": vid, "sha256": digest}
+                  data.update({k:obj[k] for k in REF_CATEGORY_KEYS if k in obj})
+                  ptr = json.dumps(data, ensure_ascii=False, separators=(",",":"))
+                  if len(ptr.encode()) >= len(stored.encode()):
+                      skipped += 1
+                      continue
+                  resolve_pointer(pointer_info(ptr), stored)
+                  found.append((rid, owner, vid, digest, ptr))
+                  raw_bytes += len(stored.encode())
+                  pointer_bytes += len(ptr.encode())
+              return found, {"matched": matched, "skipped": skipped, "eligible": len(found),
+                             "raw_bytes": raw_bytes, "pointer_bytes": pointer_bytes,
+                             "net_payload_saving_bytes":raw_bytes-pointer_bytes}
+          
+          def run():
+              raw = Path("backup/radar.enc").read_bytes()
+              assert raw[:4] == b"RDR1" and hashlib.sha256(raw).hexdigest() == EXPECTED
+              key = hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(), salt=raw[4:20],
+                                   n=2**17, r=8,p=1,maxmem=256*1024*1024,dklen=32)
+              dump = gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"radar-backup-v1"))
+              del key, raw
+              with tempfile.TemporaryDirectory() as tmp:
+                  root = Path(tmp)
+                  db = sqlite3.connect(str(root/"working.sqlite"))
+                  db.executescript(dump.decode("utf-8"))
+                  del dump
+                  db.commit()
+                  fk_before = check_integrity(db)
+                  check_counts = {t: db.execute("SELECT COUNT(*) FROM "+t).fetchone()[0] for t in EXPECTED_COUNTS}
+                  assert check_counts == EXPECTED_COUNTS
+                  verification_before = verify_payloads(db)
+                  assert verification_before == {"packed_payloads_verified":72783,"references_verified":0}
+                  # Baseline and candidate both get identical VACUUM treatment.
+                  db.execute("VACUUM")
+                  original_schema = schema(db)
+                  before = snapshot(db)
+                  baseline = storage_stats(db)
+                  print(json.dumps({"phase":"baseline","table_counts":check_counts,
+                                    "tables":len(before),"storage":baseline,
+                                    "verification":verification_before}),flush=True)
+                  db.executescript(MIGRATION.read_text())
+                  db.commit()
+                  plan_items, report = plan(db)
+                  print(json.dumps({"phase":"plan",**report}),flush=True)
+                  assert plan_items, "No eligible rows on archived snapshot"
+                  chunks = list(batches(plan_items))
+                  try:
+                      run_batch(db,chunks[0],inject_failure_after=1)
+                  except RuntimeError as e:
+                      assert str(e) == "Injected batch failure"
+                  else:
+                      raise AssertionError("Failure injection did not abort")
+                  assert snapshot(db) == before
+                  changed = sum(run_batch(db,x) for x in chunks)
+                  assert changed == len(plan_items)
+                  assert sum(run_batch(db,x) for x in chunks) == 0
+                  assert snapshot(db,refs=True) == before
+                  assert check_integrity(db) == fk_before
+                  assert verify_payloads(db)["references_verified"] == changed
+                  # Check first target is pinned (on the local copy only).
+                  db.execute("SAVEPOINT pin_test")
+                  try:
+                      try:
+                          db.execute("DELETE FROM kufar_versions WHERE id=?", (plan_items[0][2],))
+                      except sqlite3.IntegrityError as e:
+                          assert "Radar referenced version" in str(e)
+                      else:
+                          raise AssertionError("Referenced version deletion was not blocked")
+                  finally:
+                      db.execute("ROLLBACK TO pin_test")
+                      db.execute("RELEASE pin_test")
+                  after_changes = storage_stats(db)
+                  # Compare a real compacted file, leaving working copy available for rollback.
+                  packed_path = root/"compacted.sqlite"
+                  db.execute("VACUUM INTO ?",(str(packed_path),))
+                  with sqlite3.connect(str(packed_path)) as packed:
+                      assert check_integrity(packed) == fk_before
+                      assert snapshot(packed,refs=True) == before
+                      verification_after = verify_payloads(packed)
+                      assert verification_after["references_verified"] == changed
+                      compacted = storage_stats(packed)
+                  packed_path.unlink()
+                  print(json.dumps({"phase":"forward","changed":changed,"batches":len(chunks),
+                                    "after_changes":after_changes,"after_vacuum":compacted,
+                                    "physical_saving_bytes":baseline["allocated_bytes"]-compacted["allocated_bytes"],
+                                    "verification":verification_after}),flush=True)
+                  reversed_count = sum(run_batch(db,x,reverse=True) for x in reversed(chunks))
+                  assert reversed_count == changed
+                  assert sum(run_batch(db,x,reverse=True) for x in chunks) == 0
+                  assert snapshot(db) == before
+                  assert check_integrity(db) == fk_before
+                  assert verify_payloads(db) == verification_before
+                  # Remove only these experimental triggers and prove schema restoration.
+                  for kind,name,table,sql in schema(db):
+                      if kind=="trigger" and name not in {r[1] for r in original_schema if r[0]=="trigger"}:
+                          assert name.startswith("radar_ref_pin_")
+                          db.execute("DROP TRIGGER "+quote(name))
+                  db.commit()
+                  assert schema(db) == original_schema
+                  db.execute("VACUUM")
+                  assert snapshot(db) == before
+                  print(json.dumps({"phase":"final","verified":True,"all_table_rows_exact":True,
+                                    "schema_restored":True,"rollback_count":reversed_count,
+                                    "rollback_storage":storage_stats(db),"production_writes":0,
+                                    "cloudflare_api_calls":0}),flush=True)
+                  db.close()
+          
+          if __name__=="__main__":
+              run()
+          PY
+      - name: Remove encrypted runner copy
+        if: always()
+        run: rm -f backup/radar.enc
