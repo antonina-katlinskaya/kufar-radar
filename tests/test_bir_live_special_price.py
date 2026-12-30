@@ -60,12 +60,14 @@ def test_unrecognized_or_ambiguous_special_price_fails_closed():
 
 class FakeHistoryDB:
     def query(self, sql, params=None):
-        if 'FROM bir_scans' in sql:
+        if 'FROM bir_scans' in sql and 'FROM bir_objects' not in sql:
+            self.checked_at=datetime.now(timezone.utc).isoformat()
             return [{
-                'checked_at': datetime.now(timezone.utc).isoformat(),
+                'checked_at': self.checked_at,
                 'parsed_count': 1277,
             }]
         if 'FROM bir_objects' in sql:
+            assert params == [self.checked_at]
             listing = {
                 'number': '584', 'area': '49.62', 'rooms': '1',
                 'raw_html': sample_bir_html(),

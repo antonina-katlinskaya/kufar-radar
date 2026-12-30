@@ -1,4 +1,5 @@
 import sqlite3
+import json
 import unittest
 from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace
@@ -124,9 +125,26 @@ class CachedBirReadTest(unittest.TestCase):
             def __init__(self): self.calls=[]
             def query(self,sql,params=None):
                 self.calls.append(sql)
-                if 'FROM bir_scans' in sql: return [{'checked_at':stamp,'parsed_count':0}]
-                return []
+                if 'FROM bir_objects' in sql:
+                    assert params == [stamp]
+                    return [{'id':'1','house':'H','detail_json':'{}',
+                             'listing_json':json.dumps({'raw_html':'<td class="item__price flat" style="color:#007952"><span class="tprice">59923 €</span></td>'})}]
+                if 'FROM bir_scans' in sql: return [{'checked_at':stamp,'parsed_count':1}]
+                raise AssertionError(sql)
         for kwargs in ({},{'skip_checked_at':'old'}):
             db=DB()
-            self.assertEqual(source_snapshot.load_bir_snapshot(db,**kwargs),([],stamp))
+            items,checked=source_snapshot.load_bir_snapshot(db,**kwargs)
+            self.assertEqual(checked,stamp)
+            self.assertEqual([x.object_key for x in items],['1'])
             self.assertEqual(len(db.calls),2)
+
+    def test_empty_or_changed_scan_fails_closed(self):
+        stamp=datetime.now(timezone.utc).isoformat()
+        class DB:
+            def query(self,sql,params=None):
+                if 'FROM bir_objects' in sql:
+                    assert params == [stamp]
+                    return []
+                return [{'checked_at':stamp,'parsed_count':900}]
+        with self.assertRaisesRegex(RuntimeError,'empty or changed'):
+            source_snapshot.load_bir_snapshot(DB())
