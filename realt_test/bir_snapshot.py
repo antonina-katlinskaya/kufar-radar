@@ -2,13 +2,13 @@
 from datetime import datetime, timezone, timedelta
 from radar.models import BirListing
 from realt_test.github_store import GitHubFile
+from realt_test.shared_bir import validate_snapshot
 
 FIELDS = ('object_key','building_name','official_address','unit_no','price_regular_eur',
           'price_fast_eur','area','rooms','floor')
 
 def decode(payload, now=None):
-    if payload.get('schema') != 1 or not payload.get('complete'):
-        raise RuntimeError('Bir export is incomplete')
+    validate_snapshot(payload,now=now)
     checked = datetime.fromisoformat(str(payload['checked_at']).replace('Z','+00:00'))
     if checked.tzinfo is None:
         raise RuntimeError('Bir export time has no timezone')

@@ -7,6 +7,7 @@ from pathlib import Path
 import httpx
 from realt_test.github_store import GitHubFile, REPO
 from realt_test.export_bir import main as export_snapshot
+from realt_test.shared_bir import can_reuse
 
 STEPS = {
     'Radar': 'Refresh BIR snapshot before comparison',
@@ -94,7 +95,7 @@ def main():
     now = datetime.now(timezone.utc)
     cached = GitHubFile('realt-bir-snapshot', 'realt_state/bir.json').read()
     age = now - stamp(cached['checked_at'])
-    if cached.get('complete') is True and timedelta(minutes=-5) <= age <= timedelta(minutes=10):
+    if can_reuse(cached,cached.get('checked_at'),now=now) and timedelta(minutes=-5) <= age <= timedelta(minutes=10):
         report_ready(True, 'Existing validated Bir export is fresh')
         return
 

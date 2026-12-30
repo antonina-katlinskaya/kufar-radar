@@ -33,7 +33,7 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):GitHubState(Fake())
     def test_fresh_complete_snapshot_and_no_rounding(self):
         now=datetime.now(timezone.utc)
-        obj={'schema':1,'complete':True,'checked_at':now.isoformat(),'items':[{'object_key':'uuid','area':'44.42','rooms':1,'price_fast_eur':'59923'}]}
+        obj={'schema':1,'complete':True,'price_source':'current_bir_listing_v1','checked_at':now.isoformat(),'items':[{'object_key':'uuid','area':'44.42','rooms':1,'price_fast_eur':'59923'}]}
         rows,stamp=decode(obj,now);self.assertEqual(rows[0].area,'44.42')
         with self.assertRaises(RuntimeError):decode(obj,now+timedelta(minutes=36))
         obj['complete']=False
