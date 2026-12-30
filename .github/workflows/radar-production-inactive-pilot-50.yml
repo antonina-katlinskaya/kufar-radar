@@ -1,0 +1,236 @@
+name: Radar production inactive pilot 50 (guarded, one shot)
+on:
+  push:
+    branches: ["audit/radar-dedup-full-20261231"]
+    paths: [".github/workflows/radar-production-inactive-pilot-50.yml"]
+permissions:
+  contents: write
+concurrency:
+  group: kufar-bir-radar
+  cancel-in-progress: false
+jobs:
+  pilot:
+    if: github.ref == 'refs/heads/audit/radar-dedup-full-20261231' && github.repository == 'antonina-katlinskaya/kufar-radar'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Night pause only
+        run: |
+          hour=$(TZ=Europe/Minsk date +%H%M)
+          if [ "$hour" -lt 0130 ] || [ "$hour" -ge 0600 ]; then exit 1; fi
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography pysqlite3==0.6.0 httpx==0.28.1
+      - name: Download exact independently verified pre-pilot backup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p backup
+          gh release download "radar-history-2026-12" -R "$GITHUB_REPOSITORY" -p "radar-prepilot-20261230T224612Z-52855645269-fb550f8468512183.enc" -D backup
+          mv "backup/radar-prepilot-20261230T224612Z-52855645269-fb550f8468512183.enc" backup/radar.enc
+          echo "fb550f8468512183ab36df4917b694dde3e09a33c20f89efc9b21b52dfa689a3  backup/radar.enc" | sha256sum -c -
+      - name: Exact 50-row pilot, durable encrypted journal, checked production reader
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          BACKUP_SHA: "fb550f8468512183ab36df4917b694dde3e09a33c20f89efc9b21b52dfa689a3"
+          BACKUP_AT: "2026-12-30T22:46:12+00:00"
+        run: |
+          python - <<'PY'
+          """One night-only, proof-bound 50-row live Radar pilot. No schedule, no other DB."""
+          import gzip, hashlib, json, os, re, subprocess, tempfile
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          import httpx
+          import pysqlite3 as sqlite3
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from radar.backup_payloads import verify_payloads
+          from radar.d1 import D1
+          from radar.d1_dedup import D1Dedup, QuotaGuard, account_usage, encode_plan, VERIFY
+          from radar.radar_raw_storage import RADAR_DATABASE, REF_CATEGORY_KEYS, pointer_info, unpack_text
+          
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+          
+          def gh(*args):
+              return subprocess.check_output(["gh",*args],text=True).strip()
+          
+          def safe_time():
+              now=datetime.now(ZoneInfo("Europe/Minsk"))
+              require((1,30)<=(now.hour,now.minute)<(6,0),"Outside existing night pause")
+          
+          def analysis_quota():
+              day,rd,wr=account_usage(os.environ["CF_ACCOUNT_ID"],os.environ["CF_D1_API_TOKEN"])
+              require(rd<3_900_000 and wr<69_000,"Quota headroom too small")
+              return day,rd,wr
+          
+          class RawD1:
+              database_id=RADAR_DATABASE
+              def __init__(self):
+                  self.url=f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CF_ACCOUNT_ID']}/d1/database/{RADAR_DATABASE}/query"
+                  self.h={"Authorization":"Bearer "+os.environ["CF_D1_API_TOKEN"]}
+                  self.rd=self.wr=0
+              def _post(self, body):
+                  safe_time()
+                  with httpx.Client(timeout=40) as c:
+                      res=c.post(self.url,headers=self.h,json=body)
+                  require(res.status_code<400,"D1 request failed HTTP "+str(res.status_code))
+                  data=res.json()
+                  require(data.get("success") is True, "D1 request rejected")
+                  results=data["result"]
+                  require(len(results)==1 and results[0].get("success") is True,"D1 result invalid")
+                  m=results[0]["meta"]
+                  require(type(m.get("rows_read")) is int and type(m.get("rows_written")) is int,"D1 metadata absent")
+                  self.rd+=m["rows_read"]; self.wr+=m["rows_written"]
+                  return results
+              def q(self,sql,params=()):
+                  return self._post({"sql":sql,"params":list(params)})[0]["results"]
+          
+          def derive(token,salt):
+              return hashlib.scrypt(token.encode(),salt=salt,n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+          
+          def load_plan():
+              raw=Path("backup/radar.enc").read_bytes()
+              require(hashlib.sha256(raw).hexdigest()==os.environ["BACKUP_SHA"],"Fresh backup SHA mismatch")
+              require(raw[:4]==b"RDR1","Unexpected backup format")
+              key=derive(os.environ["CF_D1_API_TOKEN"],raw[4:20])
+              dump=gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],b"radar-backup-v1"))
+              db=sqlite3.connect(":memory:")
+              db.executescript(dump.decode())
+              del dump, raw, key
+              require(db.execute("PRAGMA integrity_check").fetchone()==("ok",),"Backup integrity failed")
+              counts=verify_payloads(db)
+              require(counts["references_verified"]==0,"Unexpected existing refs: reconcile before pilot")
+              # Select exact latest identical version only; don't touch active or recently absent cards.
+              cutoff=(datetime.now(timezone.utc)-timedelta(days=30)).isoformat()
+              candidates=db.execute("""SELECT a.ad_id,v.id,a.raw_json FROM kufar_ads a
+                  JOIN kufar_versions v ON v.id=(SELECT id FROM kufar_versions vv
+                  WHERE vv.ad_id=a.ad_id ORDER BY vv.id DESC LIMIT 1) AND v.ad_id=a.ad_id
+                  WHERE a.active=0 AND a.last_seen_at<? AND a.raw_json=v.raw_json COLLATE BINARY
+                  AND NOT EXISTS(SELECT 1 FROM events e WHERE e.ad_id=a.ad_id AND e.active=1)
+                  ORDER BY a.last_seen_at,a.ad_id LIMIT 1000""",(cutoff,))
+              items=[]
+              for owner,vid,old in candidates:
+                  if not isinstance(old,str) or pointer_info(old) is not None: continue
+                  try: obj=json.loads(old)
+                  except (TypeError,ValueError): continue
+                  if not isinstance(obj,dict): continue
+                  ref={"_radar_ref_v":1,"version_id":vid,"sha256":hashlib.sha256(old.encode()).hexdigest()}
+                  ref.update({k:obj[k] for k in REF_CATEGORY_KEYS if k in obj})
+                  ptr=json.dumps(ref,ensure_ascii=False,separators=(",",":"))
+                  if len(ptr.encode())>=len(old.encode()): continue
+                  candidate=(owner,vid,old,ptr)
+                  try: encode_plan(items+[candidate])
+                  except ValueError: continue
+                  items.append(candidate)
+                  if len(items)==50: break
+              db.close()
+              require(len(items)==50,"Could not select exact 50 eligible rows within one bounded payload")
+              return items
+          
+          def retain_journal(items):
+              token=os.environ["CF_D1_API_TOKEN"]; repo=os.environ["GITHUB_REPOSITORY"]
+              tag="radar-history-2026-12"; rid=os.environ["GITHUB_RUN_ID"]
+              salt=os.urandom(16);nonce=os.urandom(12);key=derive(token,salt)
+              raw=json.dumps({"schema":1,"database":RADAR_DATABASE,"backup_sha":os.environ["BACKUP_SHA"],"items":items},ensure_ascii=False,separators=(",",":")).encode()
+              blob=b"RDP1"+salt+nonce+AESGCM(key).encrypt(nonce,gzip.compress(raw),b"radar-dedup-pilot-v1")
+              digest=hashlib.sha256(blob).hexdigest()
+              name="radar-dedup-pilot-"+rid+"-"+digest[:16]+".enc"
+              with tempfile.TemporaryDirectory() as d,tempfile.TemporaryDirectory() as rd:
+                  path=Path(d,name);path.write_bytes(blob)
+                  gh("release","upload",tag,str(path),"-R",repo)
+                  gh("release","download",tag,"-R",repo,"-p",name,"-D",rd)
+                  replay=Path(rd,name).read_bytes()
+                  require(replay==blob and gzip.decompress(AESGCM(key).decrypt(replay[20:32],replay[32:],b"radar-dedup-pilot-v1"))==raw,"Journal readback mismatch")
+              print(json.dumps({"phase":"journal","verified":True,"asset":name,"sha256":digest,"count":len(items)}),flush=True)
+           
+          def normal_sql(s):
+              return re.sub(r"\s+"," ",s.strip().rstrip(";").replace("IF NOT EXISTS ","")).strip()
+           
+          def install_pins(api):
+              source=Path("migrations/radar_reference_pins_20261229.sql").read_text()
+              desired=re.findall(r"CREATE TRIGGER[\s\S]*?END;",source)
+              require(len(desired)==3,"Incorrect pin migration")
+              wanted={re.search(r"TRIGGER IF NOT EXISTS (\w+)",s)[1]:s for s in desired}
+              sql="SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name IN (?,?,?)"
+              existing={r["name"]:r["sql"] for r in api.q(sql,wanted.keys())}
+              for name,value in existing.items():
+                  require(normal_sql(value)==normal_sql(wanted[name]),"Existing pin differs")
+              for name,value in wanted.items():
+                  if name not in existing: api.q(value)
+              actual={r["name"]:r["sql"] for r in api.q(sql,wanted.keys())}
+              require(set(actual)==set(wanted) and all(normal_sql(actual[k])==normal_sql(wanted[k]) for k in wanted),"Pin schema verification failed")
+              print(json.dumps({"phase":"pins","verified":True,"count":3,"installed":3-len(existing)}),flush=True)
+          
+          def inspect(api,items):
+              body,n=encode_plan(items)
+              # VERIFY with reverse=0 returns count eligible and count already marked.
+              rows=api.q(VERIFY,[body,0,0,0])
+              require(len(rows)==1,"Unexpected verification result")
+              return rows[0]
+          
+          def readback(api,items):
+              ids=[i[0] for i in items]
+              rows=api.q("SELECT ad_id,active,raw_json FROM kufar_ads WHERE ad_id IN ("+",".join("?"*len(ids))+")",ids)
+              originals={i[0]:i[2] for i in items}
+              pointers={i[0]:i[3] for i in items}
+              require(len(rows)==len(items) and all(r["active"]==0 and r["raw_json"]==pointers[r["ad_id"]] for r in rows),"Live pointer state differs")
+              # Actual production reader logic, including version hash and category checks.
+              D1._decode_radar_rows(api,rows)
+              require(all(r["raw_json"]==unpack_text(originals[r["ad_id"]]) for r in rows),"Live reader parity failed")
+              return len(rows)
+          
+          def run():
+              safe_time()
+              require(timedelta(0)<=datetime.now(timezone.utc)-datetime.fromisoformat(os.environ["BACKUP_AT"])<timedelta(hours=2),"Backup is no longer fresh")
+              require(os.environ["GITHUB_REF"]=="refs/heads/audit/radar-dedup-full-20261231","Wrong branch")
+              require(RADAR_DATABASE=="43422bcb-fce7-4ddc-adc7-e9bf457f2837","Wrong database")
+              quota=analysis_quota()
+              items=load_plan()
+              print(json.dumps({"phase":"plan","count":len(items),"before_bytes":sum(len(i[2].encode()) for i in items),"after_bytes":sum(len(i[3].encode()) for i in items),"quota":quota}),flush=True)
+              api=RawD1()
+              # First reconcile every selected row before any production schema/data change.
+              require(inspect(api,items)=={"eligible":50,"verified":0},"Live rows differ from verified backup")
+              ids=[i[0] for i in items]
+              marks=",".join("?"*len(ids))
+              require(api.q("SELECT COUNT(*) AS n FROM events WHERE active=1 AND ad_id IN ("+marks+")",ids)==[{"n":0}],"Active event appeared")
+              cutoff=(datetime.now(timezone.utc)-timedelta(days=30)).isoformat()
+              require(api.q("SELECT COUNT(*) AS n FROM kufar_ads WHERE active=0 AND last_seen_at<? AND ad_id IN ("+marks+")",[cutoff,*ids])==[{"n":50}],"Inactive age changed since backup")
+              retain_journal(items)
+              # Check quota once more after journal I/O. Pins precede references.
+              analysis_quota()
+              install_pins(api)
+              require(inspect(api,items)=={"eligible":50,"verified":0},"Live state changed before write")
+              guard=QuotaGuard(analysis_quota)
+              writer=D1Dedup(api,guard)
+              try:
+                  result=writer.run(items)
+                  require(result["changed"]==50 and result["verified"]==50,"Pilot update not exact")
+                  recovered=readback(api,items)
+                  require(recovered==50,"Reader count differs")
+                  print(json.dumps({"phase":"forward","result":result,"reader_parity":recovered,"total_reads":api.rd,"total_writes":api.wr,"active_cards_changed":0,"production_pointers":50,"schedule_changes":0}),flush=True)
+              except Exception:
+                  # Reconcile before compensating; never overwrite a changed/reappeared card.
+                  state=inspect(api,items)
+                  print(json.dumps({"phase":"reconcile","state":state}),flush=True)
+                  if state=={"eligible":50,"verified":50}:
+                      outcome=D1Dedup(api,QuotaGuard(analysis_quota)).run(items,reverse=True)
+                      require(outcome["verified"]==50 and inspect(api,items)=={"eligible":50,"verified":0},"Compensating rollback failed")
+                      print(json.dumps({"phase":"rollback","result":outcome}),flush=True)
+                  elif state=={"eligible":50,"verified":0}:
+                      print(json.dumps({"phase":"rollback","needed":False}),flush=True)
+                  else:
+                      print("Reconciliation required: mixed or changed state; encrypted journal retained",flush=True)
+                  raise
+          
+          if __name__=="__main__":
+              run()
+          PY
+      - name: Remove runner backup
+        if: always()
+        run: rm -f backup/radar.enc
