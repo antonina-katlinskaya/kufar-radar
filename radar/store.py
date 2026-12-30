@@ -346,11 +346,41 @@ def _save_kufar_full(db,items,profile_id,*,return_previous_count=False,_on_no_wr
         _on_no_writes()
     return (changed,prev_active) if return_previous_count else changed
 
+def _active_bir_rows(db):
+    # idx_bir_active includes rowid implicitly. Seek on rowid so each page
+    # reads the next index range rather than re-sorting the entire active set.
+    cursor=None
+    while True:
+        sql='SELECT rowid AS _radar_cursor,* FROM bir_objects WHERE active=1'
+        params=[]
+        if cursor is not None:
+            sql+=' AND rowid>?'
+            params.append(cursor)
+        rows=db.query(sql+' ORDER BY rowid LIMIT ?',[*params,50])
+        for row in rows:
+            yield row
+        if len(rows)<50:
+            return
+        next_cursor=rows[-1]['_radar_cursor']
+        if cursor is not None and next_cursor<=cursor:
+            raise RuntimeError('BIR active cursor did not advance')
+        cursor=next_cursor
+
+
 def save_bir(db,items):
-    cur={r['object_key']:r for r in _query_paged(db,'bir_objects',order='object_key')}; ts=now(); seen=set(); stm=[]
-    prev_active=sum(1 for r in cur.values() if r.get('active'))
+    # Read the active baseline once. Old absent objects only matter when the
+    # same identity actually returns in this incoming snapshot.
+    cur={r['object_key']:r for r in _active_bir_rows(db)}
+    ts=now(); seen=set(); stm=[]
+    prev_active=len(cur)
     if len(items)<20 or (prev_active>=50 and len(items)<int(prev_active*0.70)):
         raise RuntimeError(f'Invalid Bir snapshot: got {len(items)}, previous active {prev_active}')
+    missing_ids=list(dict.fromkeys(x.object_key for x in items if x.object_key not in cur))
+    for i in range(0,len(missing_ids),75):
+        part=missing_ids[i:i+75]
+        marks=','.join('?' for _ in part)
+        for r in db.query(f'SELECT * FROM bir_objects WHERE active=0 AND object_key IN ({marks})',part):
+            cur[r['object_key']]=r
 
     for x in items:
         seen.add(x.object_key); old=cur.get(x.object_key)
