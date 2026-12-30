@@ -42,6 +42,22 @@ def pipeline_problem(env, detail):
 BIR_HEALTH_URL = 'https://bir-radar-diagnostic.an-katlinskaya.workers.dev/status/public'
 
 
+BIR_ERROR_LABELS = {
+    'timeout': 'Превышено время ожидания операции.',
+    'source_validation': 'Проверка целостности данных Bir.by остановила цикл.',
+    'source_http': 'Bir.by вернул ошибку HTTP.',
+    'telegram': 'Ошибка Telegram.',
+    'runtime_limit': 'Достигнут технический лимит выполнения.',
+    'network': 'Сетевая ошибка.',
+    'unknown': 'Причина пока не классифицирована.',
+}
+
+
+def bir_error_kind(snapshot):
+    kind = snapshot.get('errorKind') if isinstance(snapshot, dict) else None
+    return kind if isinstance(kind, str) and kind in BIR_ERROR_LABELS else None
+
+
 def bir_bot_problem(snapshot, now):
     """Use actual source/delivery evidence; planned overnight pauses are normal."""
     local=now.astimezone(ZoneInfo('Europe/Minsk'))
@@ -81,7 +97,7 @@ def bir_bot_problem(snapshot, now):
         if type(age) is int and type(maximum) is int and 0 <= age <= maximum:
             freshness += ' Последний снимок ещё в пределах допустимой свежести.'
         return ('bir_bot_error','Отдельный Bir-бот сообщил об ошибке последнего цикла.'+
-                freshness+' Причина не раскрыта диагностическим интерфейсом. '
+                freshness+' '+BIR_ERROR_LABELS.get(bir_error_kind(snapshot), 'Причина не раскрыта диагностическим интерфейсом.')+' '
                 'Это не подтверждает сбой базы Bir для сверки Kufar/Realt.')
     if reason == 'metadata_error':
         return ('bir_bot_error','Отдельный Bir-бот обнаружил ошибки метаданных объектов. '
@@ -266,7 +282,7 @@ def main():
     bir_problem,observation_changed=observe_bir(store.data,observed,now)
     if observation_changed: store.save()
     problems=([pipeline] if pipeline else [])+([bir_problem] if bir_problem else [])
-    print(json.dumps({'bir_bot_health':{'reachable':snapshot is not None,'reason':observed[0] if observed else None,'sourceReason':snapshot.get('reason') if isinstance(snapshot,dict) else None,'ageSeconds':snapshot.get('ageSeconds') if isinstance(snapshot,dict) else None,'maxAgeSeconds':snapshot.get('maxAgeSeconds') if isinstance(snapshot,dict) else None,'lastSuccessAt':snapshot.get('lastSuccessAt') if snapshot else None,'pendingNotifications':snapshot.get('pendingNotifications') if snapshot else None,'telegramErrors':snapshot.get('telegramErrors') if snapshot else None}},ensure_ascii=False))
+    print(json.dumps({'bir_bot_health':{'reachable':snapshot is not None,'reason':observed[0] if observed else None,'sourceReason':snapshot.get('reason') if isinstance(snapshot,dict) else None,'errorKind':bir_error_kind(snapshot),'ageSeconds':snapshot.get('ageSeconds') if isinstance(snapshot,dict) else None,'maxAgeSeconds':snapshot.get('maxAgeSeconds') if isinstance(snapshot,dict) else None,'lastSuccessAt':snapshot.get('lastSuccessAt') if snapshot else None,'pendingNotifications':snapshot.get('pendingNotifications') if snapshot else None,'telegramErrors':snapshot.get('telegramErrors') if snapshot else None}},ensure_ascii=False))
     url = f"https://github.com/{REPO}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
     if not store.data.get('setup_receipt') and daytime(now):
         # Claim before the external side effect: a crashed run never blindly repeats it.

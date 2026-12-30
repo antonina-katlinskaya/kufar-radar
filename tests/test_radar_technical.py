@@ -124,6 +124,19 @@ class TechnicalStateConflictTests(unittest.TestCase):
 
 
 class BirBotDiagnosticTests(unittest.TestCase):
+    def test_bir_error_categories_are_safe(self):
+        now=datetime(2026,12,29,12,tzinfo=timezone.utc)
+        for category, label in [('timeout','время ожидания'),('source_validation','целостности'),
+                                ('source_http','HTTP'),('telegram','Telegram'),
+                                ('runtime_limit','лимит'),('network','Сетевая'),
+                                ('unknown','не классифицирована')]:
+            with self.subTest(category=category):
+                _, message=bir_bot_problem({'ok':False,'now':now.isoformat(),'reason':'last_error','errorKind':category},now)
+                self.assertIn(label,message)
+        _, message=bir_bot_problem({'ok':False,'now':now.isoformat(),'reason':'last_error','errorKind':'private-token'},now)
+        self.assertNotIn('private-token',message)
+        self.assertIn('не раскрыта',message)
+
     def test_recent_success_does_not_hide_last_error(self):
         now=datetime(2026,12,29,15,tzinfo=timezone.utc)
         key,text=bir_bot_problem({'ok':False,'now':now.isoformat(),'reason':'last_error','ageSeconds':180,'maxAgeSeconds':300},now)
