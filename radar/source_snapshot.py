@@ -63,52 +63,7 @@ def latest_bir_scan(db):
     return row
 
 
-# The BIR search table is refreshed at every successful scan; apartment detail
-# cards are refreshed only 24 at a time and may retain old non-promotional prices.
-# In particular, 'Акция 2026' can override the old Rassrochka10_cena value.
-# Select the GREEN TOTAL EUR price cell, not the green EUR/m2 cell.
-_BIR_CELL_RE = re.compile(r'<td\b([^>]*)>(.*?)</td\s*>', re.I | re.S)
-_BIR_TPRICE_RE = re.compile(r'<span\b[^>]*\btprice\b[^>]*>(.*?)</span\s*>', re.I | re.S)
-_BIR_EUR_RE = re.compile(r'(\d[\d\s.,]*)\s*€')
-
-
-def current_bir_special_price(listing, object_id='unknown'):
-    """Read the latest fast-payment EUR price from a verified BIR table row.
-
-    Fail closed if the structure is unrecognized. Falling back to a stale detail
-    price could generate false accusations of absent room/area/price tuples.
-    """
-    html = listing.get('raw_html') or ''
-    found = []
-    for attrs, body in _BIR_CELL_RE.findall(html):
-        if not re.search(r'\bitem__price\b', attrs, re.I):
-            continue
-        if not re.search(r'\bflat\b', attrs, re.I):
-            continue
-        if '#007952' not in attrs.lower():
-            continue
-        if re.search(r'\bcolumnMobHidden\b', attrs, re.I):
-            continue
-        prices = _BIR_TPRICE_RE.findall(body)
-        if len(prices) != 1:
-            continue
-        displayed = unescape(re.sub(r'<[^>]+>', '', prices[0]))
-        match = _BIR_EUR_RE.search(displayed)
-        if not match:
-            continue
-        try:
-            amount = float(''.join(match.group(1).split()).replace(',', '.'))
-        except ValueError:
-            continue
-        found.append(amount)
-
-    if len(found) != 1:
-        raise RuntimeError(
-            f'Cannot verify current BIR special EUR price for {object_id}: '
-            f'found {len(found)} eligible total-price cells'
-        )
-    return found[0]
-
+from .shared_bir import current_bir_special_price, listing_from_history
 
 def load_bir_snapshot(db, *, skip_checked_at=None):
     scan = latest_bir_scan(db)
@@ -118,45 +73,15 @@ def load_bir_snapshot(db, *, skip_checked_at=None):
         return None, scan.get('checked_at')
     rows = db.query(
         "SELECT id,house,listing_json,detail_json,detail_fetched_at "
-        "FROM bir_objects WHERE present=1"
+        "FROM bir_objects WHERE present=1 AND EXISTS (SELECT 1 FROM "
+        "(SELECT checked_at FROM bir_scans WHERE status='ok' ORDER BY checked_at DESC LIMIT 1) "
+        "WHERE checked_at=?)", [scan.get('checked_at')]
     )
+    if not rows:
+        raise RuntimeError('BIR snapshot empty or changed before reading; retry on next normal cycle')
     items = []
     for row in rows:
-        try:
-            detail = json.loads(row.get('detail_json') or '{}')
-        except (TypeError, ValueError):
-            detail = {}
-        try:
-            listing = json.loads(row.get('listing_json') or '{}')
-        except (TypeError, ValueError):
-            listing = {}
-
-        raw = dict(detail)
-        raw['history_listing'] = listing
-        raw['detail_fetched_at'] = row.get('detail_fetched_at')
-        raw['source'] = 'bir-history-residential'
-        raw['detail_special_price_eur'] = detail.get('Rassrochka10_cena')
-        current_special = current_bir_special_price(listing, str(row['id']))
-        raw['special_price_source'] = 'current_bir_listing'
-
-        items.append(BirListing(
-            object_key=str(row['id']),
-            building_name=row.get('house') or detail.get('nomerDoma'),
-            official_address=detail.get('adres') or detail.get('address'),
-            unit_no=(
-                str(detail.get('nomerPomeschenia'))
-                if detail.get('nomerPomeschenia') is not None
-                else str(listing.get('number'))
-                if listing.get('number') is not None
-                else None
-            ),
-            price_regular_eur=detail.get('cena'),
-            price_fast_eur=current_special,
-            area=detail.get('obschPloschad'),
-            rooms=detail.get('comnat'),
-            floor=detail.get('etaj'),
-            raw=raw,
-        ))
+        items.append(listing_from_history(row))
     return items, scan.get('checked_at')
 
 

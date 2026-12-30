@@ -119,6 +119,8 @@ jobs:
           HEADLESS: '1'
           SEND_SCREENSHOTS: '0'
           RADAR_RAW_COMPRESSION: '1'
+          RADAR_SHARED_BIR_EXPORT: '1'
+          GITHUB_TOKEN: ${{ github.token }}
         run: python -m radar.main
 
       - name: Check owner technical routing

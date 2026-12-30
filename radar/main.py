@@ -1,4 +1,4 @@
-import asyncio, json, secrets
+import asyncio, json, secrets, os
 import html, re
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -8,6 +8,7 @@ from .d1 import D1
 from .telegram import Telegram
 from .store import save_kufar, save_bir, current_kufar, InvalidKufarSnapshot
 from .source_snapshot import history_db, load_bir_snapshot, load_kufar_profile_snapshot
+from .shared_bir import publish_shared_bir
 from .audit import AuditSession, ignored_area_violation
 from .matcher import area_close
 from .navigation import CURRENT_BUTTON, MAIN_KEYBOARD, ensure_navigation
@@ -609,6 +610,14 @@ async def collect_bir(db,force=False):
     db.set_state('last_bir_count',str(len(items)))
     db.set_state('last_bir_source','bir-history-residential')
     db.set_state(BIR_CURRENT_SPECIAL_PRICE_STATE,'1')
+    # Reuse this already-loaded snapshot. An export failure must not stop
+    # Kufar; the existing independent verified Bir export remains available.
+    if os.getenv('RADAR_SHARED_BIR_EXPORT')=='1':
+        try:
+            result=publish_shared_bir(items,checked_at,os.getenv('GITHUB_TOKEN'))
+            print(f'BIR_SHARED_EXPORT {result} checked_at={checked_at} items={len(items)}')
+        except Exception as exc:
+            print(f'::warning::BIR_SHARED_EXPORT_FAILED type={type(exc).__name__}')
     return True
 
 async def collect_kufar(db,profile):
