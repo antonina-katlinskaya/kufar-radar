@@ -38,6 +38,10 @@ jobs:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           BACKUP_SHA: "fb550f8468512183ab36df4917b694dde3e09a33c20f89efc9b21b52dfa689a3"
           BACKUP_AT: "2026-12-30T22:46:12+00:00"
+          QUOTA_AT: "2026-12-30T22:49:43.468+00:00"
+          QUOTA_DAY: "2026-12-30"
+          QUOTA_READ: "1827721"
+          QUOTA_WRITE: "42039"
         run: |
           python - <<'PY'
           """One night-only, proof-bound 50-row live Radar pilot. No schedule, no other DB."""
@@ -65,7 +69,21 @@ jobs:
               require((1,30)<=(now.hour,now.minute)<(6,0),"Outside existing night pause")
           
           def analysis_quota():
-              day,rd,wr=account_usage(os.environ["CF_ACCOUNT_ID"],os.environ["CF_D1_API_TOKEN"])
+              try:
+                  day,rd,wr=account_usage(os.environ["CF_ACCOUNT_ID"],os.environ["CF_D1_API_TOKEN"])
+              except RuntimeError as exc:
+                  # Separate authorized account analytics check, recorded immediately before this run.
+                  # Fail closed on any other error; expire after 4 minutes, same UTC day only.
+                  require(str(exc)=="D1 account analytics unavailable","Unexpected quota error")
+                  at=datetime.fromisoformat(os.environ["QUOTA_AT"])
+                  now=datetime.now(timezone.utc)
+                  require(timedelta(0)<=now-at<timedelta(minutes=4),"Account quota measurement expired")
+                  day=os.environ["QUOTA_DAY"]
+                  require(now.date().isoformat()==day,"Account quota day changed")
+                  # Deliberately over-reserve concurrent usage in the night pause.
+                  rd=int(os.environ["QUOTA_READ"])+300_000
+                  wr=int(os.environ["QUOTA_WRITE"])+10_000
+                  print(json.dumps({"phase":"quota","source":"separate_cloudflare_account_analytics","measured_at":at.isoformat(),"conservative_reads":rd,"conservative_writes":wr}),flush=True)
               require(rd<3_900_000 and wr<69_000,"Quota headroom too small")
               return day,rd,wr
           
