@@ -188,7 +188,20 @@ export async function marketBatches(db,groups) {
  await flush();
  return 0;
 }
-async function scanMarket(env) {
+// Market hits prove presence for the exact ID, never disappearance from absence.
+export function marketPositiveObservation(old,adId,now) {
+  if(!old || String(old.ad_id)!==String(adId) || !String(old.profile_id||'').startsWith('account:'))
+    return {returned:false,refresh:false};
+  if(Number(old.present)===0)return {returned:true,refresh:false};
+  const last=Date.parse(old.last_seen),seen=Date.parse(now);
+  return {returned:false,refresh:!old._archived && Number(old.present)===1 && Number.isFinite(seen) &&
+    (!Number.isFinite(last)||seen-last>=7*24*60*60*1000)};
+}
+function refreshMarketSeen(db,old,now) {
+  return db.prepare('UPDATE kufar_ads_live SET last_seen=? WHERE ad_id=? AND profile_id=? AND present=1 AND last_seen IS ?')
+    .bind(now,old.ad_id,old.profile_id,old.last_seen);
+}
+export async function scanMarket(env) {
  const db=env.BIR_DB,now=new Date().toISOString(),scanId=crypto.randomUUID();let cursor=null,total=null,seen=0,mw=0,added=0,changed=0;
  try {
   const state=(await db.prepare("SELECT cursor,page_number FROM kufar_bridge_state WHERE profile_id='market'").first())||{cursor:null,page_number:MARKET_PAGES+1};
@@ -204,14 +217,16 @@ async function scanMarket(env) {
   for(const ad of ads.values()){const old=prior.get(String(ad.ad_id)),plan=marketAccountPlan(ad.account_id,old,accounts),profile=plan.profile,r=parsed(ad,profile),writes=[];
     if(!old){writes.push(db.prepare('INSERT INTO kufar_ads_live(ad_id,profile_id,observed_at,list_time,price_eur,price_byn,area,rooms,floor,address,title,url,raw_json,first_seen,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)').bind(r.id,profile,now,r.list_time,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),now,now));writes.push(event(db,r.id,now,scanId,'appeared'));proposals.push(r);added++;}
     else {const diffs=['price_eur','price_byn','area','rooms','floor','address','title'].filter(k=>String(old[k]??'')!==String(r[k]??''));addYearDifference(old,r,diffs);
-      if(fxSkipEnabled(env) && skipFxOnlyUpdate(old,r,diffs)){changed++;continue;}
-      if(old._archived&&(diffs.length||plan.register)){
-        if(diffs.length)writes.push(restorePackedAd(db,old,{observed_at:now,last_seen:now,price_eur:r.price_eur,price_byn:r.price_byn,area:r.area,rooms:r.rooms,floor:r.floor,address:r.address,title:r.title,url:r.url,raw_json:await packRaw(r.raw_json),present:1}));
+      const {returned,refresh}=marketPositiveObservation(old,r.id,now);
+       if(fxSkipEnabled(env) && skipFxOnlyUpdate(old,r,diffs)){if(refresh)groups.push({writes:[refreshMarketSeen(db,old,now)]});changed++;continue;}
+      if(old._archived&&(diffs.length||returned||plan.register)){
+        if(diffs.length||returned)writes.push(restorePackedAd(db,old,{observed_at:now,last_seen:now,price_eur:r.price_eur,price_byn:r.price_byn,area:r.area,rooms:r.rooms,floor:r.floor,address:r.address,title:r.title,url:r.url,raw_json:await packRaw(r.raw_json),present:1}));
         else writes.push(restorePackedAd(db,old));
-      } else if(diffs.length) {
+      } else if(diffs.length||returned) {
         writes.push(db.prepare('UPDATE kufar_ads_live SET observed_at=?,last_seen=?,price_eur=?,price_byn=?,area=?,rooms=?,floor=?,address=?,title=?,url=?,raw_json=?,present=1 WHERE ad_id=?').bind(now,now,r.price_eur,r.price_byn,r.area,r.rooms,r.floor,r.address,r.title,r.url,await packRaw(r.raw_json),r.id));
       }
-      if(diffs.length){for(const k of diffs)if(!fxSkipEnabled(env)||k!=='price_byn')writes.push(event(db,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(diffs.some(k=>['area','rooms','floor','address'].includes(k)))proposals.push(r);changed++;}
+      else if(refresh)writes.push(refreshMarketSeen(db,old,now));
+       if(diffs.length||returned){for(const k of diffs)if(!fxSkipEnabled(env)||k!=='price_byn')writes.push(event(db,r.id,now,scanId,'field_changed',k,JSON.stringify(old[k]??null),JSON.stringify(r[k]??null)));if(returned)writes.push(event(db,r.id,now,scanId,'returned'));if(returned||diffs.some(k=>['area','rooms','floor','address'].includes(k)))proposals.push(r);changed++;}
     }
     if(writes.length)groups.push({writes});
   }
