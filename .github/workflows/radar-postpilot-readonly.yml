@@ -1,0 +1,141 @@
+name: Radar 50 post-pilot check and 200-row read-only rehearsal
+on:
+  push:
+    branches: ["audit/radar-dedup-full-20261231"]
+    paths: [".github/workflows/radar-postpilot-readonly.yml"]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/audit/radar-dedup-full-20261231'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography pysqlite3==0.6.0 httpx==0.28.1
+      - name: Download encrypted backup and rollback journal
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p backup
+          gh release download radar-history-2026-12 -R "$GITHUB_REPOSITORY" -p radar-prepilot-20261230T224612Z-52855645269-fb550f8468512183.enc -D backup
+          gh release download radar-history-2026-12 -R "$GITHUB_REPOSITORY" -p radar-dedup-pilot-52856409768-a3e538e61ae1b1a6.enc -D backup
+          mv backup/radar-prepilot-20261230T224612Z-52855645269-fb550f8468512183.enc backup/radar.enc
+          mv backup/radar-dedup-pilot-52856409768-a3e538e61ae1b1a6.enc backup/journal.enc
+      - name: Read-only live verification and candidate plan
+        env:
+          CF_D1_API_TOKEN: ${{ secrets.CF_D1_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          BACKUP_SHA: fb550f8468512183ab36df4917b694dde3e09a33c20f89efc9b21b52dfa689a3
+          JOURNAL_SHA: a3e538e61ae1b1a62b246f46931d6afe48776364a6c103353c848af9861a0063
+        run: |
+          python - <<'PY'
+          import os,json,gzip,hashlib
+          from pathlib import Path
+          from datetime import datetime,timedelta,timezone
+          import httpx
+          import pysqlite3 as sqlite3
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from radar.radar_raw_storage import RADAR_DATABASE,REF_CATEGORY_KEYS,pointer_info,resolve_pointer,unpack_text
+          from radar.d1_dedup import partition,encode_plan,VERIFY
+          from radar.d1 import D1
+          from radar.backup_payloads import verify_payloads
+          
+          def decode(path,expected,prefix,aad):
+              raw=Path(path).read_bytes()
+              assert hashlib.sha256(raw).hexdigest()==expected and raw[:4]==prefix
+              key=hashlib.scrypt(os.environ["CF_D1_API_TOKEN"].encode(),salt=raw[4:20],n=2**17,r=8,p=1,maxmem=256*1024*1024,dklen=32)
+              return gzip.decompress(AESGCM(key).decrypt(raw[20:32],raw[32:],aad))
+          
+          class ReadOnly:
+              database_id=RADAR_DATABASE
+              def __init__(self):
+                  self.url=f"https://api.cloudflare.com/client/v4/accounts/{os.environ['CF_ACCOUNT_ID']}/d1/database/{RADAR_DATABASE}/query"
+                  self.headers={"Authorization":"Bearer "+os.environ["CF_D1_API_TOKEN"]}
+                  self.reads=0;self.writes=0
+              def _post(self,body):
+                  sql=body["sql"]
+                  assert sql.lstrip().upper().startswith("SELECT ") or sql==VERIFY
+                  with httpx.Client(timeout=40) as c:
+                      r=c.post(self.url,headers=self.headers,json=body)
+                  assert r.status_code<400,"D1 read failed"
+                  x=r.json()
+                  assert x["success"] and len(x["result"])==1 and x["result"][0]["success"]
+                  meta=x["result"][0]["meta"]
+                  assert type(meta["rows_read"]) is int and meta["rows_written"]==0
+                  self.reads+=meta["rows_read"]
+                  assert self.reads<=30000,"Read budget exceeded"
+                  return x["result"]
+              def q(self,sql,params=()):
+                  return self._post({"sql":sql,"params":list(params)})[0]["results"]
+          
+          def main():
+              journal=json.loads(decode("backup/journal.enc",os.environ["JOURNAL_SHA"],b"RDP1",b"radar-dedup-pilot-v1"))
+              assert journal["schema"]==1 and journal["database"]==RADAR_DATABASE and journal["backup_sha"]==os.environ["BACKUP_SHA"]
+              items=journal["items"];assert len(items)==50
+              ids=[x[0] for x in items];vids=[x[1] for x in items]
+              api=ReadOnly()
+              names=api.q("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'radar_ref_pin_%' ORDER BY name")
+              assert {x["name"] for x in names}=={"radar_ref_pin_delete_v1","radar_ref_pin_update_v1","radar_ref_pin_replace_v1"}
+              mark=",".join("?"*50)
+              cards={x["ad_id"]:x for x in api.q("SELECT ad_id,active,raw_json FROM kufar_ads WHERE ad_id IN ("+mark+")",ids)}
+              versions={x["id"]:x for x in api.q("SELECT id,ad_id,raw_json FROM kufar_versions WHERE id IN ("+mark+")",vids)}
+              assert len(cards)==len(versions)==50
+              retained=[];returned=changed=0
+              for owner,vid,original,pointer in items:
+                  row=cards[owner];v=versions[vid]
+                  assert v["ad_id"]==owner and v["raw_json"]==original,"Historical version changed"
+                  if row["raw_json"]==pointer:
+                      assert row["active"]==0
+                      assert resolve_pointer(pointer_info(pointer),v["raw_json"])==unpack_text(original)
+                      retained.append(dict(row))
+                  else:
+                      assert pointer_info(row["raw_json"]) is None,"Unexpected replacement pointer"
+                      if row["active"]==1:returned+=1
+                      else:changed+=1
+              D1._decode_radar_rows(api,retained)
+              originals={x[0]:unpack_text(x[2]) for x in items}
+              assert all(x["raw_json"]==originals[x["ad_id"]] for x in retained)
+              print(json.dumps({"phase":"postpilot","history_verified":50,"retained_references":len(retained),"reactivated":returned,"changed_inactive":changed,"reader_parity":len(retained),"pin_triggers":3,"rows_read":api.reads,"rows_written":0}),flush=True)
+          
+              # On the existing verified snapshot only: prepare 200 further candidates,
+              # never use this old snapshot as authority for a production write.
+              dump=decode("backup/radar.enc",os.environ["BACKUP_SHA"],b"RDR1",b"radar-backup-v1")
+              db=sqlite3.connect(":memory:");db.executescript(dump.decode());del dump
+              assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+              assert verify_payloads(db)["references_verified"]==0
+              cutoff=(datetime.now(timezone.utc)-timedelta(days=30)).isoformat()
+              candidates=db.execute("""SELECT a.ad_id,v.id,a.raw_json FROM kufar_ads a
+                JOIN kufar_versions v ON v.id=(SELECT id FROM kufar_versions vv WHERE vv.ad_id=a.ad_id ORDER BY vv.id DESC LIMIT 1)
+                AND v.ad_id=a.ad_id WHERE a.active=0 AND a.last_seen_at<? AND a.raw_json=v.raw_json COLLATE BINARY
+                AND NOT EXISTS(SELECT 1 FROM events e WHERE e.ad_id=a.ad_id AND e.active=1)
+                ORDER BY a.last_seen_at,a.ad_id LIMIT 1500""",(cutoff,))
+              plan=[];excluded=set(ids)
+              for owner,vid,old in candidates:
+                  if owner in excluded or not isinstance(old,str):continue
+                  obj=json.loads(old)
+                  if not isinstance(obj,dict) or pointer_info(old) is not None:continue
+                  ref={"_radar_ref_v":1,"version_id":vid,"sha256":hashlib.sha256(old.encode()).hexdigest()}
+                  ref.update({k:obj[k] for k in REF_CATEGORY_KEYS if k in obj})
+                  ptr=json.dumps(ref,ensure_ascii=False,separators=(",",":"))
+                  if len(ptr.encode())>=len(old.encode()):continue
+                  plan.append((owner,vid,old,ptr))
+                  if len(plan)==200:break
+              assert len(plan)==200
+              batches=list(partition(plan))
+              counts=[]
+              for batch in batches:
+                  body,n=encode_plan(batch)
+                  live=api.q(VERIFY,[body,0,0,0])
+                  assert len(live)==1
+                  counts.append({"planned":n,"eligible":live[0]["eligible"],"already_referenced":live[0]["verified"],"parameter_bytes":len(body.encode())})
+              print(json.dumps({"phase":"next_plan_read_only","planned":len(plan),"batches":counts,"logical_saving_bytes":sum(len(x[2].encode())-len(x[3].encode()) for x in plan),"total_rows_read":api.reads,"rows_written":0,"requires_new_verified_backup_and_night_window":True}),flush=True)
+              db.close()
+          main()
+          PY
+      - name: Remove encrypted runner copies
+        if: always()
+        run: rm -rf backup
